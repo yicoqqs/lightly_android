@@ -1,0 +1,4 @@
+storeFile=path/to/upload-key.jks
+storePassword=replace-locally
+keyAlias=upload
+keyPassword=replace-locally
