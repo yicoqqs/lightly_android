@@ -395,6 +395,19 @@ String escapeXml(String value) => value
 
 const _renderingService = 'urn:schemas-upnp-org:service:RenderingControl:1';
 
+final castPlaybackSpeeds = Map<double, String>.unmodifiable({
+  0.5: '1/2',
+  0.75: '3/4',
+  1.0: '1',
+  1.25: '5/4',
+  1.5: '3/2',
+  2.0: '2',
+});
+
+class CastPlaybackSpeedUnsupported implements Exception {
+  const CastPlaybackSpeedUnsupported();
+}
+
 /// Issues AVTransport SOAP calls against a discovered renderer.
 class DlnaController {
   DlnaController(this.device);
@@ -413,8 +426,10 @@ class DlnaController {
     'CurrentURIMetaData': _metadata(title: title, url: url, mime: mime),
   });
 
-  Future<void> play({Duration? from}) async {
-    await _action('Play', {'InstanceID': '0', 'Speed': '1'});
+  Future<void> play({Duration? from, double speed = 1}) async {
+    final transportSpeed = castPlaybackSpeeds[speed];
+    if (transportSpeed == null) throw ArgumentError.value(speed, 'speed');
+    await _action('Play', {'InstanceID': '0', 'Speed': transportSpeed});
     if (from != null && from > const Duration(seconds: 1)) {
       await Future<void>.delayed(const Duration(milliseconds: 700));
       try {
@@ -435,9 +450,24 @@ class DlnaController {
     'Target': _clock(position),
   });
 
-  Future<String> transportState() async {
+  Future<String> transportState() async => (await _transportInfo()).state;
+
+  Future<({String state, double? speed})> _transportInfo() async {
     final body = await _action('GetTransportInfo', {'InstanceID': '0'});
-    return _tag(body, 'CurrentTransportState')?.trim() ?? '';
+    final parts = _tag(body, 'CurrentSpeed')?.trim().split('/');
+    final numerator = double.tryParse(parts?.first ?? '');
+    final denominator = switch (parts?.length) {
+      1 => 1.0,
+      2 => double.tryParse(parts!.last),
+      _ => null,
+    };
+    final ratio = numerator == null || denominator == null
+        ? null
+        : numerator / denominator;
+    return (
+      state: _tag(body, 'CurrentTransportState')?.trim() ?? '',
+      speed: ratio != null && ratio.isFinite && ratio > 0 ? ratio : null,
+    );
   }
 
   Future<({Duration? position, Duration? duration})> positionInfo() async {
@@ -502,6 +532,9 @@ class DlnaController {
         .bind(response)
         .join()
         .timeout(const Duration(seconds: 8));
+    if (action == 'Play' && _tag(text, 'errorCode')?.trim() == '717') {
+      throw const CastPlaybackSpeedUnsupported();
+    }
     if (response.statusCode != 200) {
       final description =
           _unescape(_tag(text, 'errorDescription'))?.trim() ??
@@ -542,6 +575,21 @@ class DlnaController {
     final seconds = double.tryParse(parts[2]);
     if (hours == null || minutes == null || seconds == null) return null;
     return Duration(hours: hours, minutes: minutes, seconds: seconds.floor());
+  }
+}
+
+Future<double> _playAtSavedSpeed(
+  DlnaController controller,
+  double speed, {
+  Duration? from,
+}) async {
+  try {
+    await controller.play(from: from, speed: speed);
+    return speed;
+  } on CastPlaybackSpeedUnsupported {
+    if (speed == 1) rethrow;
+    await controller.play(from: from);
+    return 1;
   }
 }
 
@@ -607,6 +655,8 @@ class CastSession extends ChangeNotifier {
   Timer? _playbackWatch;
   bool _rendererReportedPlayback = false;
   bool _paused = false;
+  double _playbackSpeed = 1;
+  bool _changingPlaybackSpeed = false;
   String? _playlistError;
 
   CastDevice get device => _controller.device;
@@ -616,6 +666,7 @@ class CastSession extends ChangeNotifier {
   VideoPlaylist? get playlist => _playlist;
   String? get playlistError => _playlistError;
   bool get switching => _switching;
+  double get playbackSpeed => _playbackSpeed;
   bool get active =>
       !_stopped.isCompleted && identical(CastManager.instance.session, this);
   Future<void> get stopped => _stopped.future;
@@ -631,12 +682,44 @@ class CastSession extends ChangeNotifier {
   }
 
   Future<void> resume() async {
-    await _controller.play();
+    final speed = await _playAtSavedSpeed(_controller, _playbackSpeed);
+    _didPlay(speed);
+  }
+
+  void _didPlay(double speed) {
     _paused = false;
-    if (_playlistError != null && active && !switching) {
+    final speedChanged = speed != _playbackSpeed;
+    _playbackSpeed = speed;
+    if (!active || switching) return;
+    final hadPlaylistError = _playlistError != null;
+    if (hadPlaylistError) {
       _playlistError = null;
       CastManager.instance._watch(this);
-      notifyListeners();
+    }
+    if (speedChanged || hadPlaylistError) notifyListeners();
+  }
+
+  Future<void> setPlaybackSpeed(double speed) async {
+    if (!active || switching || _changingPlaybackSpeed) return;
+    final controller = _controller;
+    final server = _server;
+    _changingPlaybackSpeed = true;
+    try {
+      await controller.play(speed: speed);
+      double? reported;
+      try {
+        reported = (await controller._transportInfo()).speed;
+      } catch (_) {
+        // Some TVs acknowledge Play without implementing GetTransportInfo.
+      }
+      if (!active || switching || !identical(_server, server)) return;
+      final applied = reported ?? speed;
+      _didPlay(
+        castPlaybackSpeeds.containsKey(applied) ? applied : _playbackSpeed,
+      );
+      if (applied != speed) throw const CastPlaybackSpeedUnsupported();
+    } finally {
+      _changingPlaybackSpeed = false;
     }
   }
 
@@ -702,11 +785,22 @@ class CastSession extends ChangeNotifier {
 
   Future<String> transportState() async {
     final server = _server;
+    final speedBeforeRequest = _playbackSpeed;
     try {
-      final state = await _controller.transportState();
+      final info = await _controller._transportInfo();
+      final state = info.state;
       if (!identical(server, _server) || switching) return state;
       if (state == 'PLAYING') {
         _rendererReportedPlayback = true;
+        if (info.speed case final speed?
+            when active &&
+                !_changingPlaybackSpeed &&
+                _playbackSpeed == speedBeforeRequest &&
+                speed != _playbackSpeed &&
+                castPlaybackSpeeds.containsKey(speed)) {
+          _playbackSpeed = speed;
+          notifyListeners();
+        }
       }
       _recordTransport(switch (state) {
         'PLAYING' ||
@@ -770,11 +864,15 @@ class CastSession extends ChangeNotifier {
     Duration? firstEndedAt;
     final interval = Duration(seconds: _playlist == null ? 10 : 2);
     _playbackWatch = Timer.periodic(interval, (timer) async {
-      if (checking || switching || !active) return;
+      if (checking || switching || _changingPlaybackSpeed || !active) return;
       checking = true;
       try {
         final state = await transportState();
-        if (!identical(_playbackWatch, timer) || switching || !active) return;
+        if (!identical(_playbackWatch, timer) ||
+            switching ||
+            _changingPlaybackSpeed ||
+            !active)
+          return;
         unreachable = 0;
         final ended =
             state == 'NO_MEDIA_PRESENT' ||
@@ -796,7 +894,11 @@ class CastSession extends ChangeNotifier {
             // Some renderers omit the current position.
           }
         }
-        if (!identical(_playbackWatch, timer) || switching || !active) return;
+        if (!identical(_playbackWatch, timer) ||
+            switching ||
+            _changingPlaybackSpeed ||
+            !active)
+          return;
         // Bound the estimate to the first stop report. Some TVs clear their
         // clocks at EOF, and waiting for another report can't add play time.
         final clock = playingClock;
@@ -809,7 +911,7 @@ class CastSession extends ChangeNotifier {
             (clock != null &&
                 gap > Duration.zero &&
                 gap <= const Duration(seconds: 15) &&
-                _nearEnd(clock.position + gap));
+                _nearEnd(clock.position + gap * _playbackSpeed));
         final naturalEnd = ended && watchingPlaylist && !_paused && nearEnd;
         endedChecks = ended && (naturalEnd || !_server.isServing)
             ? endedChecks + 1
@@ -833,7 +935,11 @@ class CastSession extends ChangeNotifier {
       } catch (error) {
         endedChecks = 0;
         firstEndedAt = null;
-        if (!identical(_playbackWatch, timer) || switching || !active) return;
+        if (!identical(_playbackWatch, timer) ||
+            switching ||
+            _changingPlaybackSpeed ||
+            !active)
+          return;
         final lost = error is IOException || error is TimeoutException;
         unreachable = lost && !_server.isServing ? unreachable + 1 : 0;
         if (unreachable >= 3) onEnded(false);
@@ -996,7 +1102,8 @@ class CastManager {
         .._lastPosition = position
         .._lastTransport = null
         .._rendererReportedPlayback = false
-        .._paused = paused;
+        .._paused = paused
+        .._playbackSpeed = 1;
       expected._recordPlayback(appText('已切换投屏设备'));
       _watch(expected);
       unawaited(_saveDevice(device));
@@ -1085,22 +1192,27 @@ class CastManager {
           : Duration(
               milliseconds: session._playlistSession!.resumePosition(item.path),
             );
-      Future<void> startEpisode() async {
+      Future<double> startEpisode() async {
         await session._controller.setMedia(
           url: source.playUrl,
           title: item.name,
           mime: CastServer.contentTypeFor(_nameOf(source.playUrl)),
         );
-        await session._controller.play(from: resume);
+        return _playAtSavedSpeed(
+          session._controller,
+          session._playbackSpeed,
+          from: resume,
+        );
       }
 
+      double speed;
       try {
-        await startEpisode();
+        speed = await startEpisode();
       } catch (_) {
         if (!naturalEnd) rethrow;
         session._recordPlayback(appText('电视未接受下一集，重试一次'));
         await Future<void>.delayed(const Duration(milliseconds: 750));
-        await startEpisode();
+        speed = await startEpisode();
       }
       session._savePosition(position);
       session._server = next;
@@ -1112,6 +1224,7 @@ class CastManager {
       session._lastDuration = null;
       session._rendererReportedPlayback = false;
       session._paused = false;
+      session._playbackSpeed = speed;
       session._playlistError = null;
       if (naturalEnd)
         session._recordPlayback(appText('已自动续播第 {0} 项', [index + 1]));
@@ -1132,7 +1245,11 @@ class CastManager {
                 session._mime ??
                 CastServer.contentTypeFor(_nameOf(previous.playUrl)),
           );
-          await session._controller.play(from: session._lastPosition);
+          session._playbackSpeed = await _playAtSavedSpeed(
+            session._controller,
+            session._playbackSpeed,
+            from: session._lastPosition,
+          );
         } catch (_) {
           restoreFailed = true;
         }

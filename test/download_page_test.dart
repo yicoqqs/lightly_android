@@ -11,6 +11,7 @@ import 'package:lightly_android/download_settings.dart';
 import 'package:lightly_android/main.dart';
 import 'package:lightly_android/quick_transfer_page.dart';
 import 'package:lightly_android/task_history.dart';
+import 'package:lightly_android/video_playlist.dart';
 
 class _PageEngine extends DownloadEngine {
   final states = {'http-video': 'active', 'http-archive': 'waiting'};
@@ -374,6 +375,38 @@ void main() {
     File(
       '${video.path}${Platform.pathSeparator}说明.txt',
     ).writeAsStringSync('test');
+    final episode = File.fromUri(video.uri.resolve('第2集.mp4'))..createSync();
+    File.fromUri(video.uri.resolve('第10集.mp4')).createSync();
+    final playback = Completer<Map<String, Object?>>();
+    final discovery = Completer<Object?>();
+    final playCalls = <Map>[];
+    const transferMethods = MethodChannel('lightly/quick_transfer');
+    const transferEvents = MethodChannel('lightly/quick_transfer/events');
+    final transferCalls = <MethodCall>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(transferMethods, (call) async {
+      transferCalls.add(call);
+      return null;
+    });
+    messenger.setMockMethodCallHandler(transferEvents, (_) async => null);
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(transferMethods, null);
+      messenger.setMockMethodCallHandler(transferEvents, null);
+    });
+    messenger.setMockMethodCallHandler(androidDownloads, (call) async {
+      if (call.method == 'playMedia') {
+        playCalls.add(call.arguments as Map);
+        if (playCalls.length == 1) return playback.future;
+      }
+      if (call.method == 'setCastDiscoveryEnabled' &&
+          (call.arguments as Map)['enabled'] == true) {
+        return discovery.future;
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(androidDownloads, null),
+    );
     final store = DownloadSettingsStore.memory();
     store.save(DownloadSettings(directory: root.path, connections: 8));
     await tester.pumpWidget(
@@ -417,6 +450,97 @@ void main() {
     });
     await tester.pumpAndSettle();
     expect(find.text('说明.txt'), findsOneWidget);
+    expect(find.text('使用此文件夹'), findsOneWidget);
+
+    final castItem = find.text('投屏到电视');
+    await _openTaskMenu(tester, find.byTooltip('操作 第2集.mp4'));
+    expect(castItem, findsOneWidget);
+    expect(find.byIcon(Icons.cast), findsOneWidget);
+    expect(find.byIcon(Icons.bolt_rounded), findsOneWidget);
+    await tester.runAsync(() async {
+      await tester.tap(castItem);
+      final dialog = find.widgetWithText(AlertDialog, '投屏到电视');
+      for (var attempt = 0; attempt < 40; attempt++) {
+        await tester.pump(const Duration(milliseconds: 20));
+        if (dialog.evaluate().isNotEmpty) break;
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+    });
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.widgetWithText(AlertDialog, '投屏到电视'), findsOneWidget);
+    expect(playCalls, isEmpty);
+    await tester.tap(find.widgetWithText(TextButton, '关闭'));
+    await tester.pumpAndSettle();
+
+    await _openTaskMenu(tester, find.byTooltip('操作 说明.txt'));
+    expect(castItem, findsNothing);
+    await tester.tap(find.text('添加到快传'));
+    await tester.pumpAndSettle();
+    expect(transferCalls, isEmpty);
+    expect(find.text('已添加到快传发送清单'), findsOneWidget);
+    await tester.runAsync(() async {
+      await tester.tap(find.text('去发送'));
+      for (var attempt = 0; attempt < 40; attempt++) {
+        await tester.pump(const Duration(milliseconds: 20));
+        if (transferCalls.any((call) => call.method == 'addDownloadSources')) {
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('发送文件'), findsOneWidget);
+    expect(transferCalls.map((call) => call.method), [
+      'reset',
+      'addDownloadSources',
+    ]);
+    final entries = (transferCalls.last.arguments as Map)['entries'] as List;
+    expect(
+      FileSystemEntity.identicalSync(
+        (entries.single as Map)['path'] as String,
+        video.uri.resolve('说明.txt').toFilePath(),
+      ),
+      isTrue,
+    );
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('手机存储'), findsOneWidget);
+
+    await tester.tap(find.text('第2集.mp4'));
+    await tester.pump();
+    final opened = playCalls.single;
+    expect(
+      FileSystemEntity.identicalSync(opened['source'] as String, episode.path),
+      isTrue,
+    );
+    await tester.runAsync(() async {
+      const codec = StandardMethodCodec();
+      final snapshot = Completer<Object?>();
+      await messenger.handlePlatformMessage(
+        videoPlaylistChannel.name,
+        codec.encodeMethodCall(
+          MethodCall('list', {
+            'id': opened['playlistId'],
+            'source': opened['source'],
+          }),
+        ),
+        (message) => snapshot.complete(codec.decodeEnvelope(message!)),
+      );
+      final playlist = (await snapshot.future) as Map;
+      expect(playlist['names'], ['第2集.mp4', '第10集.mp4']);
+      expect(playlist['currentIndex'], 0);
+      expect(playlist['next'], isTrue);
+    });
+    playback.complete({'positionMs': 2500, 'playing': true, 'cast': true});
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.text('投屏到电视'), findsOneWidget);
+    await tester.tap(find.widgetWithText(TextButton, '关闭'));
+    await tester.pumpAndSettle();
+    discovery.complete();
+    expect(playCalls.last['positionMs'], 2500);
+    expect(playCalls.last['playlistId'], opened['playlistId']);
+
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
     expect(find.text('手机存储'), findsNothing);
@@ -566,6 +690,28 @@ void main() {
     expect(find.text('视频.ts'), findsOneWidget);
     expect(find.text('说明.txt'), findsNothing);
     expect(find.text('使用此文件夹'), findsNothing);
+    await _openTaskMenu(tester, find.byTooltip('操作 视频.ts'));
+    for (final label in [
+      '投屏到电视',
+      '添加到快传',
+      '复制',
+      '移动',
+      '重命名',
+      '分享',
+      '详细信息',
+      '删除',
+    ]) {
+      expect(find.text(label), findsOneWidget);
+    }
+    expect(find.byIcon(Icons.cast), findsOneWidget);
+    expect(find.byIcon(Icons.bolt_rounded), findsOneWidget);
+    await tester.tap(find.text('复制'));
+    await tester.pumpAndSettle();
+    expect(find.text('粘贴 1 项'), findsOneWidget);
+    await tester.tap(find.byTooltip('取消粘贴'));
+    await tester.pumpAndSettle();
+    expect(find.text('其他位置'), findsOneWidget);
+
     await tester.tap(find.text('视频.ts'));
     await tester.pumpAndSettle();
     expect(calls.single.method, 'playMedia');
@@ -587,6 +733,70 @@ void main() {
     final picked = calls.last.arguments as Map;
     expect(picked['source'], 'content://local/document/01');
     expect(picked['playlistId'], isA<int>());
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a native video request opens the shared player with its list', (
+    tester,
+  ) async {
+    const codec = StandardMethodCodec();
+    const first = 'content://local/document/01';
+    const second = 'content://local/document/02';
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final playback = Completer<void>();
+    Map? opened;
+    var queued = true;
+    messenger.setMockMethodCallHandler(videoPlaylistChannel, (call) async {
+      expect(call.method, 'takeVideoRequest');
+      if (!queued) return null;
+      queued = false;
+      return {
+        'source': first,
+        'name': '第1集.mp4',
+        'documents': [
+          {'uri': first, 'name': '第1集.mp4'},
+          {'uri': second, 'name': '第2集.mp4'},
+        ],
+      };
+    });
+    messenger.setMockMethodCallHandler(androidDownloads, (call) async {
+      if (call.method == 'playMedia') {
+        opened = call.arguments as Map;
+        await playback.future;
+      }
+      return null;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(videoPlaylistChannel, null);
+      messenger.setMockMethodCallHandler(androidDownloads, null);
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: DownloadHome(
+          downloadEngine: _PageEngine(),
+          historyStore: TaskHistoryStore.memory(),
+          settingsStore: DownloadSettingsStore.memory(),
+        ),
+      ),
+    );
+    await messenger.handlePlatformMessage(
+      videoPlaylistChannel.name,
+      codec.encodeMethodCall(const MethodCall('videoAvailable')),
+      (_) {},
+    );
+    await tester.pumpAndSettle();
+    expect(opened?['source'], first);
+    final snapshot = Completer<Object?>();
+    await messenger.handlePlatformMessage(
+      videoPlaylistChannel.name,
+      codec.encodeMethodCall(
+        MethodCall('next', {'id': opened!['playlistId'], 'source': first}),
+      ),
+      (message) => snapshot.complete(codec.decodeEnvelope(message!)),
+    );
+    expect(((await snapshot.future) as Map)['media']['path'], second);
+    playback.complete();
+    await tester.pumpAndSettle();
     await tester.pumpWidget(const SizedBox());
   });
 

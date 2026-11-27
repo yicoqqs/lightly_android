@@ -1047,6 +1047,103 @@ void main() {
     },
   );
 
+  testWidgets(
+    'browsing history deletes entries and persists a confirmed clear',
+    (tester) async {
+      var savedHistory = jsonEncode([
+        {'title': '第一条网页', 'url': 'https://example.com/first'},
+        {'title': '第二条网页', 'url': 'https://example.com/second'},
+        {'title': '第三条网页', 'url': 'https://example.org/third'},
+      ]);
+      var rejectSave = true;
+      messenger.setMockMethodCallHandler(androidDownloads, (call) async {
+        switch (call.method) {
+          case 'readBrowserData':
+            return {
+              'history': savedHistory,
+              'bookmarks': '[{"title":"已保存的书签","url":"https://example.net/"}]',
+            };
+          case 'saveBrowserData':
+            final arguments = call.arguments as Map;
+            if (arguments['commit'] == true) {
+              expect(arguments.keys, unorderedEquals(['history', 'commit']));
+              if (rejectSave) throw PlatformException(code: 'browser_data');
+            }
+            if (arguments['history'] case final String history) {
+              savedHistory = history;
+            }
+            return null;
+          default:
+            return null;
+        }
+      });
+
+      Future<void> openHistory() async {
+        await tester.pumpWidget(
+          const MaterialApp(
+            home: AndroidBrowserHome(
+              downloads: _emptyDownloads,
+              onDownload: _ignoreDownload,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byTooltip('浏览历史').hitTestable());
+        await tester.pumpAndSettle();
+      }
+
+      await openHistory();
+      final historyPage = find.byType(BrowserLibraryPage);
+      expect(historyPage, findsOneWidget);
+      expect(
+        tester.widget<BrowserLibraryPage>(historyPage).history.value,
+        hasLength(3),
+      );
+      final first = find.text('第一条网页');
+      expect(first, findsOneWidget);
+      final delete = find.descendant(
+        of: find.ancestor(of: first, matching: find.byType(ListTile)),
+        matching: find.byIcon(Icons.delete_outline),
+      );
+      await tester.tap(delete);
+      await tester.pumpAndSettle();
+      expect(first, findsOneWidget);
+      expect(find.text('无法保存浏览历史'), findsOneWidget);
+
+      rejectSave = false;
+      await tester.tap(delete);
+      await tester.pumpAndSettle();
+      expect(first, findsNothing);
+      expect(find.text('第二条网页'), findsOneWidget);
+      expect(jsonDecode(savedHistory), hasLength(2));
+
+      await tester.enterText(find.byType(TextField), '第二条');
+      await tester.pumpAndSettle();
+      expect(find.text('第三条网页'), findsNothing);
+      final clear = find.text('清除浏览历史');
+      await tester.tap(clear);
+      await tester.pumpAndSettle();
+      expect(find.text('将删除全部浏览历史。'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(jsonDecode(savedHistory), hasLength(2));
+
+      await tester.tap(clear);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('清空'));
+      await tester.pumpAndSettle();
+      expect(find.text('暂无浏览历史'), findsOneWidget);
+      expect(jsonDecode(savedHistory), isEmpty);
+
+      await tester.pumpWidget(const SizedBox());
+      await openHistory();
+      expect(find.text('暂无浏览历史'), findsOneWidget);
+      await tester.tap(find.text('书签'));
+      await tester.pumpAndSettle();
+      expect(find.text('已保存的书签'), findsOneWidget);
+    },
+  );
+
   testWidgets('bookmark library searches stored pages and opens folders', (
     tester,
   ) async {
@@ -1175,6 +1272,8 @@ void main() {
     addTearDown(() => directory.deleteSync(recursive: true));
     final profile = AndroidBrowserProfile(directory);
     final work = profile.createFolder('工作', null);
+    final history = ValueNotifier<List<AndroidBookmark>>(const []);
+    addTearDown(history.dispose);
     final reference = profile.createFolder('参考', work);
     final archive = profile.createFolder('留档', null);
     const original = 'https://example.com/original';
@@ -1187,7 +1286,7 @@ void main() {
         home: BrowserLibraryPage(
           profile: profile,
           fallback: const AndroidBookmarkLibrary(),
-          history: const [],
+          history: history,
           sync: null,
           onBookmarksChanged: () {},
         ),

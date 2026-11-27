@@ -59,6 +59,7 @@ class MainActivity : FlutterActivity() {
     private var castMulticastLock: WifiManager.MulticastLock? = null
     private val incomingLinks = ArrayDeque<String>()
     private val incomingPages = ArrayDeque<String>()
+    private val incomingVideos = ArrayDeque<Map<String, Any>>()
     private var downloadsRequested = false
     private val browserPreferences by lazy { getSharedPreferences("mobile-browser", MODE_PRIVATE) }
 
@@ -108,9 +109,7 @@ class MainActivity : FlutterActivity() {
                 }
                 val uri = intent.data?.takeIf { it.scheme == "content" } ?: return
                 val mime = intent.type ?: contentResolver.getType(uri) ?: return
-                if (mime == "application/pdf" || mime.startsWith("video/")) {
-                    startActivity(mediaIntent(uri, mime, displayName(uri)))
-                }
+                previewMedia(uri, mime, displayName(uri))
             }
         }
     }
@@ -147,6 +146,8 @@ class MainActivity : FlutterActivity() {
 
     private fun verifiedVideoDocument(uri: Uri): Uri {
         require(uri.scheme == "content")
+        // Our FileProvider restricts access to its configured download roots.
+        if (uri.authority == "$packageName.download_files") return uri
         if (checkUriPermission(uri, android.os.Process.myPid(), android.os.Process.myUid(),
                 Intent.FLAG_GRANT_READ_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED) return uri
         return verifiedStorageDocument(uri)
@@ -156,11 +157,29 @@ class MainActivity : FlutterActivity() {
     private fun publicDownloadPath(): String =
         Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).absolutePath
 
-    private fun openStorageFile(uri: Uri, mime: String, name: String?, share: Boolean) {
-        if (!share && (mime == "application/pdf" || mime.startsWith("video/"))) {
-            startActivity(mediaIntent(uri, mime, name))
-            return
+    private fun queueVideo(source: String, name: String?, documents: List<Pair<Uri, String>>? = null) {
+        if (incomingVideos.size >= 8) incomingVideos.removeFirst()
+        incomingVideos.addLast(buildMap {
+            put("source", source)
+            put("name", name ?: getString(R.string.video_playback))
+            if (documents != null) put("documents", documents.map { (uri, title) ->
+                mapOf("uri" to uri.toString(), "name" to title)
+            })
+        })
+        MobileMediaActivity.playlistChannel?.invokeMethod("videoAvailable", null)
+    }
+
+    private fun previewMedia(uri: Uri, mime: String, name: String?, source: String = uri.toString()): Boolean {
+        when {
+            mime == "application/pdf" -> startActivity(mediaIntent(uri, mime, name))
+            mime.startsWith("video/") -> queueVideo(source, name)
+            else -> return false
         }
+        return true
+    }
+
+    private fun openStorageFile(uri: Uri, mime: String, name: String?, share: Boolean, source: String = uri.toString()) {
+        if (!share && previewMedia(uri, mime, name, source)) return
         if (!share) {
             try {
                 startActivity(Intent(Intent.ACTION_VIEW).apply {
@@ -235,13 +254,18 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         searchKeyboardMotion = SearchKeyboardMotion(this, flutterEngine.dartExecutor.binaryMessenger)
-        quickTransfer = QuickTransfer(this, flutterEngine.dartExecutor.binaryMessenger, playVideo = { uri, name ->
-            startActivity(mediaIntent(uri, "video/*", name))
+        quickTransfer = QuickTransfer(this, flutterEngine.dartExecutor.binaryMessenger, playVideo = { uri, name, documents ->
+            queueVideo(uri.toString(), name, documents)
         }) {
             directPublicDownloadRoot?.resolve("lightly/Transfers")
         }
         MobileMediaActivity.playlistChannel =
-            MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "clear_download/video_playlist")
+            MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "clear_download/video_playlist").apply {
+                setMethodCallHandler { call, result ->
+                    if (call.method == "takeVideoRequest") result.success(incomingVideos.removeFirstOrNull())
+                    else result.notImplemented()
+                }
+            }
         browserCredentialVault = BrowserCredentialVault(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
         flutterEngine.platformViewsController.registry.registerViewFactory(
             "clear_download/mobile_browser",
@@ -488,8 +512,13 @@ class MainActivity : FlutterActivity() {
                     for (key in listOf("bookmarks", "history", "searchEngine", "searchHistory")) {
                         call.argument<String>(key)?.let { edit.putString(key, it) }
                     }
-                    edit.apply()
-                    result.success(null)
+                    if (call.argument<Boolean>("commit") == true) {
+                        if (edit.commit()) result.success(null)
+                        else result.error("browser_data", null, null)
+                    } else {
+                        edit.apply()
+                        result.success(null)
+                    }
                 } else if (call.method == "clearBrowserData") {
                     val edit = browserPreferences.edit().remove("bookmarks")
                     if (call.argument<Boolean>("history") == true) {
@@ -586,7 +615,7 @@ class MainActivity : FlutterActivity() {
                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                             putExtra(Intent.EXTRA_LOCAL_ONLY, true)
                             if (folder) {
-                                addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                                addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
                             } else {
                                 addCategory(Intent.CATEGORY_OPENABLE)
                                 type = "video/*"
@@ -617,7 +646,6 @@ class MainActivity : FlutterActivity() {
                         val playback = mediaIntent(uri, "video/*",
                             call.argument<String>("title"), call.argument<Int>("positionMs") ?: 0)
                             .putExtra("playbackUrl", call.argument<String>("playbackUrl"))
-                            .putExtra("canCast", true)
                             .putExtra("playlistId", call.argument<Int>("playlistId") ?: -1)
                             .putExtra("playing", call.argument<Boolean>("playing") ?: true)
                         startActivityForResult(playback, 4105)
@@ -631,7 +659,7 @@ class MainActivity : FlutterActivity() {
                         val uri = FileProvider.getUriForFile(this, "$packageName.download_files", file)
                         val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase())
                             ?: "application/octet-stream"
-                        openStorageFile(uri, mime, file.name, call.method == "shareDownload")
+                        openStorageFile(uri, mime, file.name, call.method == "shareDownload", source = file.path)
                         result.success(null)
                     } catch (_: Exception) {
                         result.error("file_unavailable", getString(R.string.could_not_open_the_download), null)
@@ -671,7 +699,8 @@ class MainActivity : FlutterActivity() {
                 try {
                     if (requestCode == 4110) {
                         val tree = verifiedVideoDocument(requireNotNull(data.data))
-                        contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        val grantedWrite = data.flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION or grantedWrite)
                         result.success(mapOf("uri" to tree.toString(),
                             "label" to DownloadDocuments.label(this, tree)))
                     } else {
@@ -703,9 +732,7 @@ class MainActivity : FlutterActivity() {
                 val uri = data?.data ?: return
                 if (resultCode != Activity.RESULT_OK || uri.scheme != "content") return
                 val mime = contentResolver.getType(uri) ?: return
-                if (mime == "application/pdf" || mime.startsWith("video/")) {
-                    startActivity(mediaIntent(uri, mime, displayName(uri)))
-                }
+                previewMedia(uri, mime, displayName(uri))
                 return
             }
             4105 -> {
@@ -798,6 +825,7 @@ class MainActivity : FlutterActivity() {
         quickTransfer?.close()
         quickTransfer = null
         if (castDocuments.isInitialized()) castDocuments.value.close()
+        MobileMediaActivity.playlistChannel?.setMethodCallHandler(null)
         MobileMediaActivity.playlistChannel = null
         webFullscreen.close()
         setCastDiscoveryEnabled(false)

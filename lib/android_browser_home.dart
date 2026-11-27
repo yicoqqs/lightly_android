@@ -118,7 +118,7 @@ class _AndroidBrowserHomeState extends State<AndroidBrowserHome>
   final _homeSearchCard = GlobalKey();
   final _tabs = [_Tab(0)];
   final _bookmarks = <_Page>[];
-  final _history = <_Page>[];
+  final _history = ValueNotifier<List<_Page>>(const []);
   final _visitedIcons = <String, Uint8List>{};
   final _searchHistory = <String>[];
   final _pending = Queue<BrowserDownloadRequest>();
@@ -206,6 +206,7 @@ class _AndroidBrowserHomeState extends State<AndroidBrowserHome>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _downloadsTransition.dispose();
+    _history.dispose();
     androidDownloads.setMethodCallHandler(null);
     _sync?.dispose();
     _web?.setMethodCallHandler(null);
@@ -267,7 +268,7 @@ class _AndroidBrowserHomeState extends State<AndroidBrowserHome>
     });
     if (mounted) {
       setState(() {
-        _history.clear();
+        _history.value = const [];
         _visitedIcons.clear();
         _searchHistory.clear();
         for (final tab in _tabs) {
@@ -331,7 +332,10 @@ class _AndroidBrowserHomeState extends State<AndroidBrowserHome>
               .take(_searchHistoryLimit),
         );
         if (_profile == null) _bookmarks.addAll(legacyBookmarks);
-        _history.addAll(_decodePages(data['history']).take(200));
+        _history.value = [
+          ..._history.value,
+          ..._decodePages(data['history']),
+        ].take(200).toList();
       });
       _refreshTabOverview();
       if (_profile case final profile?) {
@@ -371,13 +375,31 @@ class _AndroidBrowserHomeState extends State<AndroidBrowserHome>
     }
   }
 
-  void _savePages(String key, List<_Page> pages) => unawaited(
-    _saveData({
-      key: jsonEncode(
-        pages.map((page) => {'title': page.title, 'url': page.url}).toList(),
-      ),
-    }),
-  );
+  String _encodeHistory(List<_Page> pages) => jsonEncode([
+    for (final page in pages) {'title': page.title, 'url': page.url},
+  ]);
+
+  Future<void> _deleteHistory({String? url}) async {
+    if (!mounted || _sync?.clearingLocalData == true) return;
+    final previous = _history.value;
+    final updated = url == null
+        ? <_Page>[]
+        : previous.where((page) => page.url != url).toList();
+    if (updated.length == previous.length) return;
+    _history.value = updated;
+    try {
+      await androidDownloads.invokeMethod<void>('saveBrowserData', {
+        'history': _encodeHistory(updated),
+        'commit': true,
+      });
+    } on PlatformException {
+      if (mounted && identical(_history.value, updated)) {
+        _history.value = previous;
+        unawaited(_saveData({'history': _encodeHistory(previous)}));
+      }
+      rethrow;
+    }
+  }
 
   Future<void> _readAndroidRequests() async {
     if (!mounted) return;
@@ -736,10 +758,13 @@ class _AndroidBrowserHomeState extends State<AndroidBrowserHome>
         if (changed) _refreshTabOverview();
         if (visited) {
           if (_preferences.recordHistory && _sync?.clearingLocalData != true) {
-            _history.removeWhere((page) => page.url == url);
-            _history.insert(0, (title: tab.label, url: url, folder: null));
-            if (_history.length > 200) _history.removeLast();
-            _savePages('history', _history);
+            final pages = <_Page>[
+              (title: tab.label, url: url, folder: null),
+              for (final page in _history.value)
+                if (page.url != url) page,
+            ].take(200).toList();
+            _history.value = pages;
+            unawaited(_saveData({'history': _encodeHistory(pages)}));
           }
         }
       }
@@ -1337,6 +1362,7 @@ class _AndroidBrowserHomeState extends State<AndroidBrowserHome>
             ],
           ),
           history: _history,
+          onDeleteHistory: _deleteHistory,
           sync: _sync,
           showHistory: history,
           currentUrl: url,

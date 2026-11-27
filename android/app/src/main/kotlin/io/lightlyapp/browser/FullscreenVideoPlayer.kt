@@ -48,7 +48,7 @@ internal class FullscreenVideoPlayer(
     private val activity: Activity,
     uri: Uri,
     state: Bundle?,
-    onCast: (() -> Unit)?,
+    onCast: () -> Unit,
 ) {
     private val root = FrameLayout(activity).apply { setBackgroundColor(Color.BLACK) }
     private val video = VideoView(activity)
@@ -105,7 +105,7 @@ internal class FullscreenVideoPlayer(
     private val forwardButton = iconButton(R.drawable.player_forward, activity.getString(R.string.seek_forward_ten_seconds)) { skip(10_000) }
     private val volumeButton = iconButton(R.drawable.player_volume, activity.getString(R.string.mute)) { toggleMute() }
     private val rotateButton = iconButton(R.drawable.player_rotate, activity.getString(R.string.play_in_landscape)) { rotate() }
-    private val castButton = onCast?.let { iconButton(R.drawable.player_cast, activity.getString(R.string.cast_to_tv), it) }
+    private val castButton = iconButton(R.drawable.player_cast, activity.getString(R.string.cast_to_tv), onCast)
     private val speedButton = label(14f)
     private val loading = ProgressBar(activity).apply {
         contentDescription = activity.getString(R.string.loading_video)
@@ -242,7 +242,7 @@ internal class FullscreenVideoPlayer(
             addView(title, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(6) })
             playlistButton?.let { addView(it, LinearLayout.LayoutParams(dp(48), dp(48))) }
             addView(rotateButton, LinearLayout.LayoutParams(dp(48), dp(48)))
-            castButton?.let { addView(it, LinearLayout.LayoutParams(dp(48), dp(48))) }
+            addView(castButton, LinearLayout.LayoutParams(dp(48), dp(48)))
         }
         chrome.addView(toolbar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
 
@@ -626,7 +626,7 @@ internal class FullscreenVideoPlayer(
         speedButton.text = speedLabel(speed)
         speedButton.contentDescription = activity.getString(R.string.playback_speed_value, speedLabel(speed))
         playButton.isEnabled = player != null
-        castButton?.isEnabled = player != null
+        castButton.isEnabled = player != null
         rewindButton.isEnabled = durationMs > 0 && video.canSeekBackward()
         forwardButton.isEnabled = durationMs > 0 && video.canSeekForward()
         timeline.isEnabled = rewindButton.isEnabled || forwardButton.isEnabled

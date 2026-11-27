@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -39,6 +40,7 @@ class BrowserLibraryPage extends StatefulWidget {
     required this.history,
     required this.sync,
     required this.onBookmarksChanged,
+    this.onDeleteHistory,
     this.showHistory = false,
     this.currentUrl,
     this.onToggleCurrent,
@@ -47,7 +49,8 @@ class BrowserLibraryPage extends StatefulWidget {
 
   final AndroidBrowserProfile? profile;
   final AndroidBookmarkLibrary fallback;
-  final List<AndroidBookmark> history;
+  final ValueListenable<List<AndroidBookmark>> history;
+  final Future<void> Function({String? url})? onDeleteHistory;
   final BrowserSync? sync;
   final VoidCallback onBookmarksChanged;
   final bool showHistory;
@@ -68,10 +71,17 @@ class _BrowserLibraryPageState extends State<BrowserLibraryPage> {
   String? _folder;
   bool _editing = false;
   bool _readFailed = false;
+  bool _savingHistory = false;
 
   bool get _canEdit =>
       widget.profile != null &&
       !_readFailed &&
+      widget.sync?.clearingLocalData != true;
+
+  bool get _canDeleteHistory =>
+      widget.onDeleteHistory != null &&
+      !_savingHistory &&
+      widget.history.value.isNotEmpty &&
       widget.sync?.clearingLocalData != true;
 
   @override
@@ -81,13 +91,66 @@ class _BrowserLibraryPageState extends State<BrowserLibraryPage> {
     _appliedRevision = widget.sync?.appliedDataRevision;
     _resetRevision = widget.sync?.localDataRevision;
     widget.sync?.addListener(_onSync);
+    widget.history.addListener(_onHistoryChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant BrowserLibraryPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.history != widget.history) {
+      oldWidget.history.removeListener(_onHistoryChanged);
+      widget.history.addListener(_onHistoryChanged);
+    }
   }
 
   @override
   void dispose() {
     widget.sync?.removeListener(_onSync);
+    widget.history.removeListener(_onHistoryChanged);
     _search.dispose();
     super.dispose();
+  }
+
+  void _onHistoryChanged() {
+    if (_history) setState(() {});
+  }
+
+  Future<void> _deleteHistory({String? url}) async {
+    if (!_canDeleteHistory) return;
+    setState(() => _savingHistory = true);
+    try {
+      await widget.onDeleteHistory!(url: url);
+      if (mounted && url == null) _search.clear();
+    } on PlatformException {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(appText('无法保存浏览历史'))));
+      }
+    } finally {
+      if (mounted) setState(() => _savingHistory = false);
+    }
+  }
+
+  Future<void> _clearHistory() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(appText('清除浏览历史？')),
+        content: Text(appText('将删除全部浏览历史。')),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: Text(appText('取消')),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: Text(appText('清空')),
+          ),
+        ],
+      ),
+    );
+    if (mounted && confirmed == true) await _deleteHistory();
   }
 
   void _loadLibrary() {
@@ -520,7 +583,7 @@ class _BrowserLibraryPageState extends State<BrowserLibraryPage> {
               .toList();
     final entries = _history
         ? <AndroidSavedBookmark>[
-            for (final item in widget.history.where(
+            for (final item in widget.history.value.where(
               (page) => matches(page.title, page.url),
             ))
               (id: item.url, title: item.title, url: item.url, folder: null),
@@ -594,6 +657,21 @@ class _BrowserLibraryPageState extends State<BrowserLibraryPage> {
             );
           }
           final item = entries[index - folders.length];
+          if (_history) {
+            return _siteRow(
+              item.url,
+              item.title,
+              trailing: widget.onDeleteHistory == null
+                  ? null
+                  : IconButton(
+                      tooltip: appText('删除此记录'),
+                      icon: const Icon(Icons.delete_outline),
+                      onPressed: _canDeleteHistory
+                          ? () => _deleteHistory(url: item.url)
+                          : null,
+                    ),
+            );
+          }
           void onSelected(_BookmarkAction action) =>
               _bookmarkAction(item, action);
           return _siteRow(
@@ -650,20 +728,33 @@ class _BrowserLibraryPageState extends State<BrowserLibraryPage> {
         top: false,
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 5),
-          child: Row(
-            children: [
-              action(appText('新建文件夹'), _canEdit ? _editFolder : null),
-              action(
-                sync?.busy == true ? appText('同步中…') : appText('立即同步'),
-                sync == null || sync.busy ? null : _syncNow,
-                detail: lastSync == null ? null : formatSyncTime(lastSync),
-              ),
-              action(
-                _editing ? appText('完成') : appText('编辑'),
-                _canEdit ? () => setState(() => _editing = !_editing) : null,
-              ),
-            ],
-          ),
+          child: _history
+              ? Center(
+                  heightFactor: 1,
+                  child: TextButton.icon(
+                    onPressed: _canDeleteHistory ? _clearHistory : null,
+                    icon: const Icon(Icons.delete_sweep_outlined),
+                    label: Text(appText('清除浏览历史')),
+                  ),
+                )
+              : Row(
+                  children: [
+                    action(appText('新建文件夹'), _canEdit ? _editFolder : null),
+                    action(
+                      sync?.busy == true ? appText('同步中…') : appText('立即同步'),
+                      sync == null || sync.busy ? null : _syncNow,
+                      detail: lastSync == null
+                          ? null
+                          : formatSyncTime(lastSync),
+                    ),
+                    action(
+                      _editing ? appText('完成') : appText('编辑'),
+                      _canEdit
+                          ? () => setState(() => _editing = !_editing)
+                          : null,
+                    ),
+                  ],
+                ),
         ),
       ),
     );
@@ -787,7 +878,7 @@ class _BrowserLibraryPageState extends State<BrowserLibraryPage> {
             ),
           ),
         ),
-        bottomNavigationBar: _history ? null : _footer(colors),
+        bottomNavigationBar: _footer(colors),
       ),
     );
   }

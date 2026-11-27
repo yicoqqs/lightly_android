@@ -44,13 +44,10 @@ class MobileMediaActivity : Activity() {
         if (intent.type == "application/pdf") {
             openPdf(uri)
         } else {
-            val onCast: (() -> Unit)? = if (intent.getBooleanExtra("canCast", false)) {
-                {
-                    castRequested = true
-                    finish()
-                }
-            } else null
-            video = FullscreenVideoPlayer(this, uri, state, onCast)
+            video = FullscreenVideoPlayer(this, uri, state) {
+                castRequested = true
+                finish()
+            }
         }
     }
 

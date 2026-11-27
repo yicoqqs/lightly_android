@@ -740,6 +740,7 @@ void main() {
             : [
                 {'name': '说明.txt', 'folder': false, 'bytes': 42},
                 {'name': '片段.mp4', 'folder': false, 'bytes': 73},
+                {'name': '续集.mp4', 'folder': false, 'bytes': 81},
               ];
       }
       if (call.method == 'playTransferVideo' && !folderLocated) {
@@ -803,6 +804,12 @@ void main() {
     expect(preview.last.arguments, {
       'receiptId': 7,
       'path': ['资料', '片段.mp4'],
+      'playlist': [
+        {
+          'receiptId': 7,
+          'path': ['资料', '续集.mp4'],
+        },
+      ],
     });
   });
 

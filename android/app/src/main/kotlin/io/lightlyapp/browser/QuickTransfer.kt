@@ -61,7 +61,7 @@ import javax.net.ssl.SSLSocket
 internal class QuickTransfer(
     private val activity: Activity,
     messenger: BinaryMessenger,
-    private val playVideo: (Uri, String) -> Unit,
+    private val playVideo: (Uri, String, List<Pair<Uri, String>>) -> Unit,
     private val defaultFolder: () -> File?,
 ) : Closeable {
     private val network = QuickTransferNetwork(activity)
@@ -471,11 +471,19 @@ internal class QuickTransfer(
             try {
                 val (uri, name) = mediaSource(call)
                 if (call.method == "playTransferVideo") {
+                    val playlist = buildList {
+                        add(uri to name)
+                        val entries = call.argument<List<Map<String, Any?>>>("playlist").orEmpty()
+                        for (entry in entries.take(QuickTransferProtocol.maxEntries - 1)) {
+                            runCatching { mediaSource(MethodCall(call.method, entry)) }
+                                .getOrNull()?.let(::add)
+                        }
+                    }.distinctBy { it.first }
                     main.post {
                         if (activity.isFinishing || activity.isDestroyed) {
                             result.error("file_unavailable", null, null)
                         } else {
-                            runCatching { playVideo(uri, name) }
+                            runCatching { playVideo(uri, name, playlist) }
                                 .onSuccess { result.success(null) }
                                 .onFailure { result.error("file_unavailable", null, null) }
                         }
@@ -545,6 +553,11 @@ internal class QuickTransfer(
     }
 
     private fun downloadSelection(entry: Map<String, Any?>): QuickTransferStorage.Selection {
+        (entry["uri"] as? String)?.let { source ->
+            val uri = Uri.parse(source)
+            require(uri.scheme == "content")
+            return QuickTransferStorage.Selection(uri, folder = false)
+        }
         val root = File(requireNotNull(entry["path"] as? String)).canonicalFile
         val children = linkedMapOf<File, MutableSet<File>>()
         val paths = entry["files"] as? List<*>

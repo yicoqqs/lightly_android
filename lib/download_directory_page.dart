@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import 'android_storage.dart';
 import 'download_settings.dart';
+import 'file_action_menu.dart';
 import 'file_icon.dart';
 import 'storage_file_operations.dart';
 import 'task_folder.dart';
@@ -34,7 +35,23 @@ enum _StorageLocation {
   String get label => appText(_label);
 }
 
-enum _FileAction { copy, move, rename, delete, details, share }
+enum _FileAction {
+  cast,
+  quickTransfer,
+  copy,
+  move,
+  rename,
+  delete,
+  details,
+  share,
+}
+
+typedef DirectoryVideoAction =
+    Future<void> Function(
+      String source,
+      String name,
+      List<VideoPlaylistItem>? documents,
+    );
 
 class DownloadDirectoryPage extends StatefulWidget {
   const DownloadDirectoryPage({
@@ -42,6 +59,8 @@ class DownloadDirectoryPage extends StatefulWidget {
     required this.directory,
     this.onOpenFile,
     this.onPlayVideo,
+    this.onCastVideo,
+    this.onAddToQuickTransfer,
     this.onBrowseOtherVideos,
     this.onVideoFolderChanged,
     this.isInUse,
@@ -50,16 +69,15 @@ class DownloadDirectoryPage extends StatefulWidget {
     this.publicDirectory,
     this.publicOnly = false,
     this.selectFolder = true,
+    this.videoOnly = false,
   });
 
   final Directory directory;
   final Future<void> Function(String path)? onOpenFile;
-  final Future<void> Function(
-    String source,
-    String name,
-    List<VideoPlaylistItem>? documents,
-  )?
-  onPlayVideo;
+  final DirectoryVideoAction? onPlayVideo;
+  final DirectoryVideoAction? onCastVideo;
+  final void Function(BuildContext context, List<String> files)?
+  onAddToQuickTransfer;
   final Future<void> Function()? onBrowseOtherVideos;
   final ValueChanged<DownloadDirectorySelection>? onVideoFolderChanged;
   final bool Function(FileSystemEntity entry)? isInUse;
@@ -68,6 +86,7 @@ class DownloadDirectoryPage extends StatefulWidget {
   final Directory? publicDirectory;
   final bool publicOnly;
   final bool selectFolder;
+  final bool videoOnly;
 
   @override
   State<DownloadDirectoryPage> createState() => _DownloadDirectoryPageState();
@@ -94,6 +113,7 @@ class _DirectoryEntry {
   final int size;
   final bool folder;
   final String? treeUri;
+  String? get source => entity?.path ?? treeUri;
   String get key => entity?.path ?? treeUri ?? name;
   bool get canManage => entity != null || treeUri != null;
   Future<int?>? _childCount;
@@ -152,7 +172,7 @@ class _DownloadDirectoryPageState extends State<DownloadDirectoryPage> {
 
   String? get _tree => _treeTrail.lastOrNull;
   bool get _busy => _creating || _managing;
-  bool get _pickingVideo => widget.onPlayVideo != null;
+  bool get _pickingVideo => widget.videoOnly;
   bool get _isPublic => _location == _StorageLocation.phone;
   bool get _readsPublicFiles =>
       _isPublic && AndroidStorage.directPublicDownloads == _root.path;
@@ -589,26 +609,9 @@ class _DownloadDirectoryPageState extends State<DownloadDirectoryPage> {
   }
 
   Future<void> _openEntry(_DirectoryEntry entry, {bool share = false}) async {
-    if (widget.onPlayVideo case final play?) {
-      final source = entry.entity?.path ?? entry.treeUri;
-      if (source == null || _busy) return;
-      setState(() => _managing = true);
-      try {
-        final documents = entry.treeUri == null
-            ? null
-            : [
-                for (final sibling in await _entries)
-                  if (sibling.treeUri case final uri?
-                      when !sibling.folder && isPlaylistVideo(sibling.name))
-                    (path: uri, name: sibling.name),
-              ];
-        if (mounted) await play(source, entry.name, documents);
-      } finally {
-        if (mounted) {
-          setState(() => _managing = false);
-          await _refresh();
-        }
-      }
+    if (widget.onPlayVideo case final play?
+        when !share && isPlaylistVideo(entry.name)) {
+      await _runVideoAction(entry, play);
       return;
     }
     try {
@@ -630,6 +633,33 @@ class _DownloadDirectoryPageState extends State<DownloadDirectoryPage> {
       }
     } on PlatformException {
       if (mounted) _message(share ? appText('无法分享文件') : appText('无法打开文件'));
+    }
+  }
+
+  Future<void> _runVideoAction(
+    _DirectoryEntry entry,
+    DirectoryVideoAction action,
+  ) async {
+    final source = entry.source;
+    if (source == null || _busy) return;
+    setState(() => _managing = true);
+    try {
+      final documents = entry.treeUri == null
+          ? null
+          : [
+              for (final sibling in await _entries)
+                if (sibling.treeUri case final uri?
+                    when !sibling.folder && isPlaylistVideo(sibling.name))
+                  (path: uri, name: sibling.name),
+            ];
+      if (mounted) await action(source, entry.name, documents);
+    } on PlatformException {
+      if (mounted) _message(appText('无法打开此视频'));
+    } finally {
+      if (mounted) {
+        setState(() => _managing = false);
+        await _refresh();
+      }
     }
   }
 
@@ -735,6 +765,15 @@ class _DownloadDirectoryPageState extends State<DownloadDirectoryPage> {
     if (_busy) return;
     final entry = entries.first;
     switch (action) {
+      case _FileAction.cast:
+        if (widget.onCastVideo case final cast?) {
+          await _runVideoAction(entry, cast);
+        }
+      case _FileAction.quickTransfer:
+        widget.onAddToQuickTransfer?.call(
+          context,
+          entries.map((entry) => entry.source!).toList(),
+        );
       case _FileAction.details:
         await _details(entry);
       case _FileAction.share:
@@ -834,20 +873,52 @@ class _DownloadDirectoryPageState extends State<DownloadDirectoryPage> {
 
   List<PopupMenuEntry<_FileAction>> _actions(List<_DirectoryEntry> entries) {
     final single = entries.length == 1 ? entries.single : null;
+    final canManage = entries.every((entry) => entry.canManage);
+    final canCast =
+        widget.onCastVideo != null &&
+        single != null &&
+        !single.folder &&
+        single.canManage &&
+        isPlaylistVideo(single.name);
+    final canQuickTransfer =
+        widget.onAddToQuickTransfer != null &&
+        entries.every((entry) => !entry.folder && entry.canManage);
+    PopupMenuItem<_FileAction> item(
+      _FileAction action,
+      String label,
+      IconData icon,
+    ) => fileActionMenuItem(action, appText(label), icon);
     return [
-      if (entries.every((entry) => entry.canManage)) ...[
-        PopupMenuItem(value: _FileAction.copy, child: Text(appText('复制'))),
-        PopupMenuItem(value: _FileAction.move, child: Text(appText('移动'))),
+      if (canCast) item(_FileAction.cast, '投屏到电视', Icons.cast),
+      if (canQuickTransfer)
+        item(_FileAction.quickTransfer, '添加到快传', Icons.bolt_rounded),
+      if (canCast || canQuickTransfer) const PopupMenuDivider(height: 6),
+      if (canManage) ...[
+        item(_FileAction.copy, '复制', Icons.copy_outlined),
+        item(_FileAction.move, '移动', Icons.drive_file_move_outlined),
         if (single != null)
-          PopupMenuItem(value: _FileAction.rename, child: Text(appText('重命名'))),
-        PopupMenuItem(value: _FileAction.delete, child: Text(appText('删除'))),
+          item(_FileAction.rename, '重命名', Icons.edit_outlined),
+        if (single?.folder == false)
+          item(_FileAction.share, '分享', Icons.share_outlined),
       ],
-      if (single?.folder == false && single!.canManage)
-        PopupMenuItem(value: _FileAction.share, child: Text(appText('分享'))),
-      if (single != null)
-        PopupMenuItem(value: _FileAction.details, child: Text(appText('详细信息'))),
+      if (single != null) item(_FileAction.details, '详细信息', Icons.info_outline),
+      if (canManage) ...[
+        const PopupMenuDivider(height: 6),
+        item(_FileAction.delete, '删除', Icons.delete_outline),
+      ],
     ];
   }
+
+  Widget _actionMenu(String tooltip, List<_DirectoryEntry> entries) =>
+      PopupMenuButton<_FileAction>(
+        tooltip: tooltip,
+        enabled: !_busy,
+        color: Theme.of(context).colorScheme.surface,
+        surfaceTintColor: Colors.transparent,
+        shape: fileActionMenuShape,
+        itemBuilder: (_) => _actions(entries),
+        onSelected: (action) => _runAction(action, entries),
+      );
 
   Widget _entryTile(_DirectoryEntry entry, ColorScheme colors) {
     final time = entry.modified;
@@ -883,14 +954,9 @@ class _DownloadDirectoryPageState extends State<DownloadDirectoryPage> {
                   ? date
                   : '$date · ${formatTransferBytes(entry.size)}',
             ),
-      trailing: _pickingVideo || _selection.isNotEmpty
+      trailing: _selection.isNotEmpty
           ? null
-          : PopupMenuButton<_FileAction>(
-              tooltip: appText('操作 {0}', [entry.name]),
-              enabled: !_busy,
-              itemBuilder: (_) => _actions([entry]),
-              onSelected: (action) => _runAction(action, [entry]),
-            ),
+          : _actionMenu(appText('操作 {0}', [entry.name]), [entry]),
       onLongPress: _pickingVideo ? null : () => _toggleSelection(entry),
       onTap: _busy
           ? null
@@ -1018,13 +1084,7 @@ class _DownloadDirectoryPageState extends State<DownloadDirectoryPage> {
                 onPressed: _busy ? null : _selectAll,
                 icon: const Icon(Icons.select_all_rounded),
               ),
-              PopupMenuButton<_FileAction>(
-                tooltip: appText('所选项目操作'),
-                enabled: !_busy,
-                itemBuilder: (_) => _actions(_selection.values.toList()),
-                onSelected: (action) =>
-                    _runAction(action, _selection.values.toList()),
-              ),
+              _actionMenu(appText('所选项目操作'), _selection.values.toList()),
             ] else ...[
               if (locations.length > 1)
                 PopupMenuButton<_StorageLocation>(
@@ -1126,18 +1186,7 @@ class _DownloadDirectoryPageState extends State<DownloadDirectoryPage> {
                         ),
                     ],
                   ),
-                  if (_pickingVideo) ...[
-                    TextButton.icon(
-                      onPressed: _busy ? null : _browseVideoFolder,
-                      icon: const Icon(Icons.drive_folder_upload_outlined),
-                      label: Text(appText('打开文件夹')),
-                    ),
-                    TextButton.icon(
-                      onPressed: _busy ? null : widget.onBrowseOtherVideos,
-                      icon: const Icon(Icons.folder_open_outlined),
-                      label: Text(appText('其他位置')),
-                    ),
-                  ] else if (transfer != null) ...[
+                  if (transfer != null) ...[
                     IconButton(
                       tooltip: appText('取消粘贴'),
                       onPressed: _busy
@@ -1150,6 +1199,17 @@ class _DownloadDirectoryPageState extends State<DownloadDirectoryPage> {
                       child: Text(
                         appText('粘贴 {0} 项', [transfer.entries.length]),
                       ),
+                    ),
+                  ] else if (_pickingVideo) ...[
+                    TextButton.icon(
+                      onPressed: _busy ? null : _browseVideoFolder,
+                      icon: const Icon(Icons.drive_folder_upload_outlined),
+                      label: Text(appText('打开文件夹')),
+                    ),
+                    TextButton.icon(
+                      onPressed: _busy ? null : widget.onBrowseOtherVideos,
+                      icon: const Icon(Icons.folder_open_outlined),
+                      label: Text(appText('其他位置')),
                     ),
                   ] else if (widget.selectFolder)
                     FilledButton(

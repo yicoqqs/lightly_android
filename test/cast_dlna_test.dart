@@ -179,13 +179,15 @@ void main() {
     final manager = CastManager.instance;
     addTearDown(manager.stop);
     final actions = <String>[];
+    final playSpeeds = <String>[];
+    var reportedSpeed = '1';
     var state = 'STOPPED';
     var clock = '00:00:15';
     var failedPlays = 0;
     var rejectNextPlay = false;
     final sampledNearEnd = Completer<void>();
     renderer.listen((request) async {
-      await request.drain<void>();
+      final body = await utf8.decoder.bind(request).join();
       final action = request.headers
           .value('SOAPACTION')!
           .replaceAll('"', '')
@@ -199,13 +201,27 @@ void main() {
         await request.response.close();
         return;
       }
-      if (action == 'Play') state = 'PLAYING';
+      if (action == 'Play') {
+        final speed = RegExp(r'<Speed>([^<]+)</Speed>').firstMatch(body)![1]!;
+        playSpeeds.add(speed);
+        if (speed == '2') {
+          request.response
+            ..statusCode = HttpStatus.internalServerError
+            ..write('<UPnPError><errorCode>717</errorCode></UPnPError>');
+          await request.response.close();
+          return;
+        }
+        if (speed != '3/4') reportedSpeed = speed;
+        state = 'PLAYING';
+      }
+      if (action == 'Pause') state = 'PAUSED_PLAYBACK';
       final observeNearEnd =
           action == 'GetPositionInfo' &&
           state == 'PLAYING' &&
           clock == '00:00:54';
       request.response.write(
         '<response><CurrentTransportState>$state</CurrentTransportState>'
+        '<CurrentSpeed>$reportedSpeed</CurrentSpeed>'
         '<TrackDuration>${state == 'NO_MEDIA_PRESENT' ? '00:00:00' : '00:01:00'}</TrackDuration>'
         '<RelTime>$clock</RelTime>'
         '</response>',
@@ -238,12 +254,24 @@ void main() {
     ]);
     final firstUrl = session.mediaUrl;
     final playlist = session.playlist!;
+    expect(session.playbackSpeed, 1.0);
+    await session.setPlaybackSpeed(1.5);
+    expect(session.playbackSpeed, 1.5);
+    final rejected = throwsA(isA<CastPlaybackSpeedUnsupported>());
+    await expectLater(session.setPlaybackSpeed(2), rejected);
+    await expectLater(session.setPlaybackSpeed(0.75), rejected);
+    expect(session.playbackSpeed, 1.5);
+    await session.pause();
+    await session.resume();
+    expect(playSpeeds, ['1', '3/2', '2', '3/4', '3/2']);
+    expect(actions, isNot(contains('Seek')));
     await session.playPlaylistItem(playlist.adjacent(forward: true)!);
     expect(manager.activeSession.value, same(session));
     expect(session.mediaUrl, isNot(firstUrl));
     expect(session.media, files[1].path);
     expect(positions[files[0].path], 15000);
     expect(actions, contains('Seek'));
+    expect(playSpeeds.last, '3/2');
     expect(playlist.adjacent(forward: false), 0);
 
     Future<void> waitForEpisode(File file) async {
@@ -305,7 +333,6 @@ void main() {
     expect(playlist.currentIndex, 0);
   });
 
-
   test('hands off a paused cast and keeps the original on failure', () async {
     final original = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => original.close(force: true));
@@ -326,7 +353,10 @@ void main() {
       var state = 'STOPPED';
       server.listen((request) async {
         final body = await utf8.decoder.bind(request).join();
-        final action = request.headers.value('SOAPACTION')!.split('#').last
+        final action = request.headers
+            .value('SOAPACTION')!
+            .split('#')
+            .last
             .replaceAll('"', '');
         actions.add('$name:$action');
         final response = request.response;
@@ -400,20 +430,25 @@ void main() {
     expect(session.mediaUrl, isNot(originalUrl));
     expect(castUri, session.mediaUrl);
     expect(seekTarget, '00:00:23');
-    expect(actions, containsAllInOrder([
-      'replacement:SetAVTransportURI',
-      'replacement:Play',
-      'replacement:Seek',
-      'replacement:Pause',
-      'original:Stop',
-    ]));
+    expect(
+      actions,
+      containsAllInOrder([
+        'replacement:SetAVTransportURI',
+        'replacement:Play',
+        'replacement:Seek',
+        'replacement:Pause',
+        'original:Stop',
+      ]),
+    );
     expect(await session.transportState(), 'PAUSED_PLAYBACK');
 
     final client = HttpClient();
     addTearDown(() => client.close(force: true));
     final request = await client.getUrl(Uri.parse(castUri));
     expect(await (await request.close()).expand((chunk) => chunk).toList(), [
-      1, 2, 3,
+      1,
+      2,
+      3,
     ]);
     await manager.stop(expected: session);
     expect(manager.session, isNull);

@@ -205,9 +205,16 @@ Future<void> _playVideo(
   BuildContext context,
   QuickTransferThumbnails thumbnails,
   QuickTransferMediaItem item,
+  List<QuickTransferMediaItem> videos,
 ) async {
   try {
-    await _readMedia<void>(context, thumbnails, 'playTransferVideo', item);
+    await _readMedia<void>(context, thumbnails, 'playTransferVideo', item, {
+      if (videos.length > 1)
+        'playlist': [
+          for (final video in videos)
+            if (video.key != item.key) video.source,
+        ],
+    });
   } on PlatformException catch (error) {
     if (context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -229,12 +236,14 @@ Future<T?> _readMedia<T>(
   BuildContext context,
   QuickTransferThumbnails thumbnails,
   String action,
-  QuickTransferMediaItem item,
-) async {
+  QuickTransferMediaItem item, [
+  Map<String, Object?> options = const {},
+]) async {
   final methods = thumbnails.methods;
   final source = item.source;
+  final arguments = {...source, ...options};
   try {
-    return await methods.invokeMethod<T>(action, source);
+    return await methods.invokeMethod<T>(action, arguments);
   } on PlatformException catch (error) {
     if (!context.mounted) return null;
     if (error.code != 'transfer_folder_required') rethrow;
@@ -262,7 +271,7 @@ Future<T?> _readMedia<T>(
     );
     if (!context.mounted || found != true) return null;
     thumbnails.retry(item.key);
-    return methods.invokeMethod<T>(action, source);
+    return methods.invokeMethod<T>(action, arguments);
   }
 }
 
@@ -283,6 +292,9 @@ class _QuickTransferGallery extends StatefulWidget {
 
 class _QuickTransferGalleryState extends State<_QuickTransferGallery> {
   late final _pages = PageController(initialPage: widget.start);
+  late final _videos = widget.items
+      .where((item) => item.media == QuickTransferMedia.video)
+      .toList(growable: false);
   late int _position = widget.start;
   final _photos = <int, Future<MemoryImage?>>{};
   bool _zoomed = false;
@@ -353,6 +365,7 @@ class _QuickTransferGalleryState extends State<_QuickTransferGallery> {
                     key: ValueKey(slide.key),
                     thumbnails: widget.thumbnails,
                     item: slide,
+                    videos: _videos,
                     active: index == _position,
                   )
                 : _PhotoSlide(
@@ -551,11 +564,13 @@ class _VideoSlide extends StatefulWidget {
     super.key,
     required this.thumbnails,
     required this.item,
+    required this.videos,
     required this.active,
   });
 
   final QuickTransferThumbnails thumbnails;
   final QuickTransferMediaItem item;
+  final List<QuickTransferMediaItem> videos;
   final bool active;
 
   @override
@@ -569,7 +584,7 @@ class _VideoSlideState extends State<_VideoSlide> {
   Future<void> _play() async {
     setState(() => _launching = true);
     try {
-      await _playVideo(context, widget.thumbnails, widget.item);
+      await _playVideo(context, widget.thumbnails, widget.item, widget.videos);
     } finally {
       if (mounted) setState(() => _launching = false);
     }

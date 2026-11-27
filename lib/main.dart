@@ -27,6 +27,7 @@ import 'download_directory_page.dart';
 import 'download_settings.dart';
 import 'douyin_video.dart';
 import 'douyin_video_dialog.dart';
+import 'file_action_menu.dart';
 import 'github_download.dart';
 import 'hls_download.dart';
 import 'hls_download_options.dart';
@@ -560,6 +561,7 @@ class _DownloadHomeState extends State<DownloadHome> {
   ({int free, int total})? _downloadStorage;
   final tasks = <DownloadTask>[];
   final _quickTransferDownloads = <DownloadTask>{};
+  final _quickTransferFiles = <String>{};
   final batchSelection = <DownloadTask>{};
   bool batchMode = false;
   bool batchBusy = false;
@@ -574,6 +576,7 @@ class _DownloadHomeState extends State<DownloadHome> {
   final _hlsJobs = <DownloadTask, _HlsDownloadJob>{};
   final _videoPlaylists = <int, VideoPlaylistSession>{};
   int _nextVideoPlaylist = 0;
+  bool _readingVideoRequests = false;
   Timer? poller;
   late final AppLifecycleListener _historyLifecycle;
   bool polling = false;
@@ -625,10 +628,17 @@ class _DownloadHomeState extends State<DownloadHome> {
   @override
   void initState() {
     super.initState();
+    videoPlaylistChannel.setMethodCallHandler((call) async {
+      if (call.method == 'videoAvailable') {
+        unawaited(_readVideoRequests());
+        return null;
+      }
+      final id = (call.arguments as Map?)?['id'];
+      return _videoPlaylists[id]?.handle(call);
+    });
     if (Platform.isAndroid) {
-      videoPlaylistChannel.setMethodCallHandler((call) async {
-        final id = (call.arguments as Map?)?['id'];
-        return _videoPlaylists[id]?.handle(call);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        unawaited(_readVideoRequests());
       });
     }
     _historyLifecycle = AppLifecycleListener(
@@ -1057,17 +1067,43 @@ class _DownloadHomeState extends State<DownloadHome> {
 
   Future<void> _castAndroidVideo(DownloadTask task) async {
     final output = task.outputPath;
-    final file = output == null ? null : _taskFile(task, output);
-    if (file == null || !file.existsSync()) {
+    if (output == null) {
       _mobileMessage(appText('找不到下载的视频'));
       return;
     }
+    await _castLocalVideo(
+      _taskFile(task, output).absolute.path,
+      task.displayName,
+      null,
+      task: task,
+    );
+  }
+
+  Future<void> _castLocalVideo(
+    String source,
+    String name,
+    List<VideoPlaylistItem>? documents, {
+    DownloadTask? task,
+  }) async {
+    final file = File(source);
+    if (file.isAbsolute) {
+      final exists = await file.exists().onError<FileSystemException>(
+        (_, _) => false,
+      );
+      if (!mounted) return;
+      if (!exists) {
+        _mobileMessage(appText('找不到下载的视频'));
+        return;
+      }
+      task ??= _taskForLocalVideo(source);
+    }
+    if (!mounted) return;
     await showAndroidCast(
       context,
-      media: file.path,
-      title: task.displayName,
-      position: Duration(milliseconds: task.playbackPositionMs),
-      playlistSession: _newVideoPlaylist(),
+      media: source,
+      title: name,
+      position: Duration(milliseconds: task?.playbackPositionMs ?? 0),
+      playlistSession: _newVideoPlaylist(documents: documents),
     );
   }
 
@@ -1801,16 +1837,14 @@ class _DownloadHomeState extends State<DownloadHome> {
       unawaited(job.transfer.closePreview());
     }
     taskSearchController.dispose();
-    if (Platform.isAndroid) {
-      videoPlaylistChannel.setMethodCallHandler(null);
-      _videoPlaylists.clear();
-      if (_androidBackgroundActive) {
-        unawaited(
-          androidDownloads
-              .invokeMethod<void>('setBackgroundDownload', {'active': false})
-              .catchError((Object _) {}),
-        );
-      }
+    videoPlaylistChannel.setMethodCallHandler(null);
+    _videoPlaylists.clear();
+    if (Platform.isAndroid && _androidBackgroundActive) {
+      unawaited(
+        androidDownloads
+            .invokeMethod<void>('setBackgroundDownload', {'active': false})
+            .catchError((Object _) {}),
+      );
     }
     engine.dispose();
     super.dispose();
@@ -2293,6 +2327,9 @@ class _DownloadHomeState extends State<DownloadHome> {
           folder: DownloadFolder(relative: publicRelative ?? appRelative ?? ''),
           selectFolder: false,
           onOpenFile: _openDownloadFile,
+          onPlayVideo: _playLocalVideo,
+          onCastVideo: _castLocalVideo,
+          onAddToQuickTransfer: _addStorageFilesToQuickTransfer,
           isInUse: _storageEntryInUse,
         ),
       ),
@@ -2334,6 +2371,10 @@ class _DownloadHomeState extends State<DownloadHome> {
           publicStorage: lastLocation?.publicStorage ?? _usePublicDownloads,
           publicDirectory: publicPath == null ? null : Directory(publicPath),
           onPlayVideo: _playLocalVideo,
+          onCastVideo: _castLocalVideo,
+          onAddToQuickTransfer: _addStorageFilesToQuickTransfer,
+          isInUse: _storageEntryInUse,
+          videoOnly: true,
           onBrowseOtherVideos: _browseOtherVideos,
           onVideoFolderChanged: (selection) => unawaited(
             _saveDownloadSettings(
@@ -2361,10 +2402,39 @@ class _DownloadHomeState extends State<DownloadHome> {
         name,
         position: 0,
         canContinue: () => mounted,
-        documents: documents,
+        documents:
+            documents ??
+            (File(source).isAbsolute && isPlaylistVideo(name)
+                ? null
+                : [(path: source, name: name)]),
       );
     } on PlatformException {
       _mobileMessage(appText('无法打开此视频'));
+    }
+  }
+
+  Future<void> _readVideoRequests() async {
+    if (!mounted || _readingVideoRequests) return;
+    _readingVideoRequests = true;
+    try {
+      while (mounted) {
+        final request = await videoPlaylistChannel
+            .invokeMapMethod<String, Object?>('takeVideoRequest');
+        if (!mounted || request == null) return;
+        final documents = (request['documents'] as List?)?.map((item) {
+          final video = item as Map;
+          return (path: video['uri'] as String, name: video['name'] as String);
+        }).toList();
+        await _playLocalVideo(
+          request['source'] as String,
+          request['name'] as String,
+          documents,
+        );
+      }
+    } on PlatformException {
+      _mobileMessage(appText('无法打开此视频'));
+    } finally {
+      _readingVideoRequests = false;
     }
   }
 
@@ -2469,6 +2539,9 @@ class _DownloadHomeState extends State<DownloadHome> {
                   ? null
                   : Directory(publicPath),
               onOpenFile: _openDownloadFile,
+              onPlayVideo: _playLocalVideo,
+              onCastVideo: _castLocalVideo,
+              onAddToQuickTransfer: _addStorageFilesToQuickTransfer,
               isInUse: _storageEntryInUse,
             ),
           ),
@@ -3879,13 +3952,29 @@ class _DownloadHomeState extends State<DownloadHome> {
       return;
     }
     _quickTransferDownloads.add(task);
+    _showQuickTransferAdded(context);
+  }
+
+  void _addStorageFilesToQuickTransfer(
+    BuildContext origin,
+    List<String> files,
+  ) {
+    _quickTransferFiles.addAll(files);
+    _showQuickTransferAdded(origin);
+  }
+
+  void _showQuickTransferAdded(BuildContext origin) {
     _mobileMessage(
       appText('已添加到快传发送清单'),
       action: SnackBarAction(
         label: appText('去发送'),
         onPressed: () {
-          if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
-          Navigator.of(context).push<void>(
+          if (!mounted ||
+              !origin.mounted ||
+              ModalRoute.of(origin)?.isCurrent != true) {
+            return;
+          }
+          Navigator.of(origin).push<void>(
             MaterialPageRoute(
               builder: (_) => QuickTransferPage(
                 startInSendMode: true,
@@ -3901,8 +3990,22 @@ class _DownloadHomeState extends State<DownloadHome> {
   Future<List<Map<String, Object?>>> _takeQuickTransferDownloads() async {
     final selected = _quickTransferDownloads.toList();
     _quickTransferDownloads.clear();
+    final files = _quickTransferFiles.toList();
+    _quickTransferFiles.clear();
     final entries = <Map<String, Object?>>[];
     var unavailable = false;
+    for (final source in files) {
+      if (Uri.tryParse(source)?.scheme == 'content') {
+        entries.add({'uri': source});
+      } else {
+        final file = File(source).absolute;
+        if (await file.exists().onError<FileSystemException>((_, _) => false)) {
+          entries.add({'path': file.path});
+        } else {
+          unavailable = true;
+        }
+      }
+    }
     for (final task in selected) {
       if (!tasks.contains(task) || !_hasFinalFile(task)) continue;
       final file = _taskFile(task, task.outputPath!).absolute;
@@ -3964,24 +4067,13 @@ class _DownloadHomeState extends State<DownloadHome> {
       String label,
       IconData icon, {
       bool enabled = true,
-    }) => PopupMenuItem(
-      value: action,
-      enabled: enabled,
-      height: 34,
-      child: Row(
-        children: [
-          Icon(icon, size: 16),
-          const SizedBox(width: 10),
-          Text(label, style: const TextStyle(fontSize: 13)),
-        ],
-      ),
-    );
+    }) => fileActionMenuItem(action, label, icon, enabled: enabled);
     final action = await showMenu<String>(
       context: context,
       position: position,
       color: Theme.of(context).colorScheme.surface,
       surfaceTintColor: Colors.transparent,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+      shape: fileActionMenuShape,
       items: [
         if (showsTaskPlayback(task))
           item(

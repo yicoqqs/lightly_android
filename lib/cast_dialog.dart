@@ -597,6 +597,8 @@ class _CastRemotePageState extends State<CastRemotePage> {
     });
     try {
       await action();
+    } on CastPlaybackSpeedUnsupported {
+      if (mounted) setState(() => _error = appText('电视不支持所选播放倍速'));
     } catch (_) {
       if (mounted) setState(() => _error = appText('电视未响应，请重试'));
     } finally {
@@ -637,6 +639,32 @@ class _CastRemotePageState extends State<CastRemotePage> {
     final seconds = (value.inSeconds % 60).toString().padLeft(2, '0');
     return '$minutes:$seconds';
   }
+
+  Widget _speedButton(CastSession session, bool busy) => MenuAnchor(
+    menuChildren: [
+      for (final speed in castPlaybackSpeeds.keys)
+        MenuItemButton(
+          leadingIcon: SizedBox(
+            width: 18,
+            child: speed == session.playbackSpeed
+                ? const Icon(Icons.check_rounded, size: 18)
+                : null,
+          ),
+          onPressed: () => _run(() => session.setPlaybackSpeed(speed)),
+          child: Text('$speed×'),
+        ),
+    ],
+    builder: (context, menu, _) => Tooltip(
+      message: appText('倍速播放'),
+      child: OutlinedButton.icon(
+        onPressed: busy || !session.active
+            ? null
+            : () => menu.isOpen ? menu.close() : menu.open(),
+        icon: const Icon(Icons.speed_rounded),
+        label: Text('${session.playbackSpeed}×'),
+      ),
+    ),
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -796,19 +824,30 @@ class _CastRemotePageState extends State<CastRemotePage> {
                       ),
                     ],
                   ),
-                  if (playlist != null) ...[
-                    const SizedBox(height: 12),
-                    OutlinedButton.icon(
-                      onPressed: busy ? null : _showPlaylist,
-                      icon: const Icon(Icons.playlist_play),
-                      label: Text(
-                        appText('播放列表 · {0}/{1}', [
-                          playlist.currentIndex + 1,
-                          playlist.items.length,
-                        ]),
-                      ),
-                    ),
-                  ],
+                  const SizedBox(height: 12),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    children: [
+                      if (playlist != null) ...[
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            onPressed: busy ? null : _showPlaylist,
+                            icon: const Icon(Icons.playlist_play),
+                            label: Text(
+                              appText('播放列表 · {0}/{1}', [
+                                playlist.currentIndex + 1,
+                                playlist.items.length,
+                              ]),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                      ],
+                      _speedButton(session, busy),
+                    ],
+                  ),
                   if (_hasVolume) ...[
                     const SizedBox(height: 16),
                     Row(
