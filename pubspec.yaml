@@ -1,7 +1,7 @@
 name: lightly_android
 description: Standalone mobile browser and download manager.
 publish_to: none
-version: 0.1.40+41
+version: 1.0.1+42
 environment:
   sdk: '>=3.10.0 <4.0.0'
 dependencies:
