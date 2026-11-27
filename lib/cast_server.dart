@@ -1,6 +1,12 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
+
+import 'android_storage.dart';
+import 'hls_download.dart';
+import 'video_http.dart';
+import 'app_language.dart';
 
 /// Serves one media item to a TV on the local network.
 ///
@@ -14,16 +20,27 @@ class CastServer {
     this._token,
     this._media,
     this._page,
+    this._browserUserAgent,
     this._name,
     this._localAddress,
+    this._document,
+    this._offline,
   );
 
   final HttpServer _server;
   final String _token;
   final String _media;
   final String _page;
+  final String? _browserUserAgent;
   final String _name;
   final String _localAddress;
+  final _CastDocument? _document;
+  final OfflineHlsVideo? _offline;
+  int _activeRequests = 0;
+  final _elapsed = Stopwatch()..start();
+  int _mediaRequests = 0;
+  int _mediaErrors = 0;
+  int? _lastMediaRequest;
   final HttpClient _client = HttpClient()
     ..connectionTimeout = const Duration(seconds: 8)
     ..autoUncompress = false;
@@ -33,16 +50,50 @@ class CastServer {
     required String page,
     required String title,
     required String host,
+    String? userAgent,
+  }) => _start(
+    media: media,
+    page: page,
+    name: _mediaName(title, media),
+    host: host,
+    userAgent: userAgent,
+  );
+
+  static Future<CastServer> _start({
+    required String media,
+    required String page,
+    required String name,
+    required String host,
+    String? userAgent,
   }) async {
-    final server = await HttpServer.bind(InternetAddress.anyIPv4, 0);
     final localAddress = await _resolveLocalAddress(host);
+    final document = Uri.tryParse(media)?.scheme == 'content'
+        ? await _CastDocument.open(media)
+        : null;
+    final file = File(media);
+    final offline = file.isAbsolute ? await OfflineHlsVideo.open(file) : null;
+    final HttpServer server;
+    try {
+      server = await HttpServer.bind(
+        host == '127.0.0.1' || host == 'localhost'
+            ? InternetAddress.loopbackIPv4
+            : InternetAddress.anyIPv4,
+        0,
+      );
+    } catch (_) {
+      await document?.close();
+      rethrow;
+    }
     final instance = CastServer._(
       server,
       _newToken(),
       media,
       page,
-      _mediaName(title, media),
+      userAgent,
+      name,
       localAddress,
+      document,
+      offline,
     );
     server.listen(instance._handle, onError: (Object _) {});
     return instance;
@@ -58,9 +109,27 @@ class CastServer {
 
   String get localAddress => _localAddress;
 
+  Future<CastServer> forDevice(String host) => _start(
+    media: _media,
+    page: _page,
+    name: _name,
+    host: host,
+    userAgent: _browserUserAgent,
+  );
+  bool get isServing => _activeRequests > 0;
+  String get diagnostics => appText('视频请求 {0} 次，异常 {1} 次，最近一次在第 {2} 秒', [
+    _mediaRequests,
+    _mediaErrors,
+    _lastMediaRequest ?? '—',
+  ]);
+
   Future<void> close() async {
     _client.close(force: true);
-    await _server.close(force: true);
+    try {
+      await _server.close(force: true);
+    } finally {
+      await _document?.close();
+    }
   }
 
   static String _newToken() {
@@ -111,7 +180,7 @@ class CastServer {
         ? name.split('.').last.toLowerCase()
         : '';
     return switch (extension) {
-      'mp4' || 'm4v' => 'video/mp4',
+      'mp4' || 'm4v' || 'm4s' => 'video/mp4',
       'mkv' => 'video/x-matroska',
       'webm' => 'video/webm',
       'mov' => 'video/quicktime',
@@ -173,13 +242,12 @@ class CastServer {
         }
       }
     }
-    final private = addresses
-        .where((address) => _isPrivate(address.address))
-        .toList()
-      ..sort((a, b) => _addressRank(b.address) - _addressRank(a.address));
+    final private =
+        addresses.where((address) => _isPrivate(address.address)).toList()
+          ..sort((a, b) => _addressRank(b.address) - _addressRank(a.address));
     if (private.isNotEmpty) return private.first.address;
     if (addresses.isNotEmpty) return addresses.first.address;
-    throw StateError('找不到可供电视访问的局域网地址，请检查网络连接');
+    throw StateError(appText('找不到可供电视访问的局域网地址，请检查网络连接'));
   }
 
   static bool _sameSubnet(String a, String b) {
@@ -193,6 +261,8 @@ class CastServer {
   }
 
   Future<void> _handle(HttpRequest request) async {
+    _activeRequests++;
+    var authorized = false;
     try {
       if (request.method != 'GET' && request.method != 'HEAD') {
         request.response.statusCode = HttpStatus.methodNotAllowed;
@@ -210,6 +280,26 @@ class CastServer {
         await request.response.close();
         return;
       }
+      authorized = true;
+      _mediaRequests++;
+      _lastMediaRequest = _elapsed.elapsed.inSeconds;
+      if (_offline case final offline?) {
+        final file = segments.length == 3 && segments[2] == _name
+            ? offline.manifest
+            : await offline.resolve(segments.skip(2).toList());
+        if (file == null) {
+          request.response.statusCode = HttpStatus.notFound;
+          await request.response.close();
+        } else {
+          await _serveRange(
+            request,
+            await file.length(),
+            file.openRead,
+            contentType: contentTypeFor(file.uri.pathSegments.last),
+          );
+        }
+        return;
+      }
       if (segments.length >= 3 && segments[2] == 'proxy') {
         final encoded = request.uri.queryParameters['u'];
         final target = encoded == null ? null : _decodeTarget(encoded);
@@ -218,22 +308,28 @@ class CastServer {
           await request.response.close();
           return;
         }
-        await _proxy(request, target);
+        await _serveRemote(request, target);
         return;
       }
+      final document = _document;
       final file = File(_media);
-      if (await file.exists()) {
+      if (document != null) {
+        await _serveRange(request, document.length, document.openRead);
+      } else if (await file.exists()) {
         await _serveFile(request, file);
       } else {
         await _serveRemote(request, Uri.parse(_media));
       }
     } catch (_) {
+      if (authorized) _mediaErrors++;
       try {
         request.response.statusCode = HttpStatus.internalServerError;
         await request.response.close();
       } catch (_) {
         // The TV may already have closed the connection.
       }
+    } finally {
+      _activeRequests--;
     }
   }
 
@@ -252,26 +348,34 @@ class CastServer {
     scheme: 'http',
     host: _localAddress,
     port: _server.port,
-    pathSegments: ['cast', _token, 'proxy'],
+    pathSegments: [
+      'cast',
+      _token,
+      'proxy',
+      target.pathSegments.lastOrNull ?? 'media',
+    ],
     queryParameters: {
       'u': base64UrlEncode(utf8.encode(target.toString())).replaceAll('=', ''),
     },
   ).toString();
 
-  void _applyUpstreamHeaders(HttpClientRequest request) {
-    request.headers.set(HttpHeaders.userAgentHeader, _userAgent);
-    if (_page.isNotEmpty) {
-      request.headers.set(HttpHeaders.refererHeader, _page);
-    }
-  }
-
   static const _userAgent =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36';
 
-  Future<void> _serveFile(HttpRequest request, File file) async {
-    final length = await file.length();
-    final range = _parseRange(request.headers.value(HttpHeaders.rangeHeader), length);
+  Future<void> _serveFile(HttpRequest request, File file) async =>
+      _serveRange(request, await file.length(), file.openRead);
+
+  Future<void> _serveRange(
+    HttpRequest request,
+    int length,
+    Stream<List<int>> Function(int start, int end) openRead, {
+    String? contentType,
+  }) async {
+    final range = _parseRange(
+      request.headers.value(HttpHeaders.rangeHeader),
+      length,
+    );
     final response = request.response;
     if (range == null) {
       response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
@@ -281,11 +385,12 @@ class CastServer {
     }
     final (start, end) = range;
     final partial = request.headers.value(HttpHeaders.rangeHeader) != null;
-    response.statusCode = partial
-        ? HttpStatus.partialContent
-        : HttpStatus.ok;
+    response.statusCode = partial ? HttpStatus.partialContent : HttpStatus.ok;
     response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
-    response.headers.set(HttpHeaders.contentTypeHeader, contentTypeFor(_name));
+    response.headers.set(
+      HttpHeaders.contentTypeHeader,
+      contentType ?? contentTypeFor(_name),
+    );
     response.headers.set(HttpHeaders.contentLengthHeader, '${end - start}');
     if (partial) {
       response.headers.set(
@@ -297,20 +402,9 @@ class CastServer {
       await response.close();
       return;
     }
-    final handle = await file.open();
     try {
-      await handle.setPosition(start);
-      var remaining = end - start;
-      const chunk = 256 * 1024;
-      while (remaining > 0) {
-        final bytes = await handle.read(remaining < chunk ? remaining : chunk);
-        if (bytes.isEmpty) break;
-        response.add(bytes);
-        remaining -= bytes.length;
-      }
-      await response.flush();
+      await response.addStream(openRead(start, end));
     } finally {
-      await handle.close();
       await response.close();
     }
   }
@@ -321,20 +415,47 @@ class CastServer {
       await _servePlaylist(request, target);
       return;
     }
-    await _proxy(request, target, contentType: contentTypeFor(_name));
+    final type = contentTypeFor(target.path);
+    await _proxy(
+      request,
+      target,
+      contentType:
+          type == 'application/octet-stream' && target.toString() == _media
+          ? contentTypeFor(_name)
+          : type,
+    );
   }
 
   Future<void> _servePlaylist(HttpRequest request, Uri target) async {
-    final upstream = await _client.getUrl(target);
-    _applyUpstreamHeaders(upstream);
-    final response = await upstream.close();
+    final (:url, :response) = await requestVideo(
+      _client,
+      target,
+      referer: _page,
+      userAgent: _browserUserAgent ?? _userAgent,
+      timeout: const Duration(seconds: 15),
+    );
     if (response.statusCode < 200 || response.statusCode >= 300) {
       request.response.statusCode = HttpStatus.badGateway;
       await request.response.close();
       await response.drain<void>();
       return;
     }
-    final source = await utf8.decoder.bind(response).join();
+    await _respondWithPlaylist(request, url, response);
+  }
+
+  Future<void> _respondWithPlaylist(
+    HttpRequest request,
+    Uri target,
+    HttpClientResponse response,
+  ) async {
+    final bytes = <int>[];
+    await for (final chunk in response.timeout(const Duration(seconds: 15))) {
+      if (bytes.length + chunk.length > 1024 * 1024) {
+        throw FormatException(appText('播放列表过大'));
+      }
+      bytes.addAll(chunk);
+    }
+    final source = utf8.decode(bytes);
     final rewritten = _rewritePlaylist(source, target);
     final body = utf8.encode(rewritten);
     request.response.statusCode = HttpStatus.ok;
@@ -342,7 +463,10 @@ class CastServer {
       HttpHeaders.contentTypeHeader,
       'application/vnd.apple.mpegurl',
     );
-    request.response.headers.set(HttpHeaders.contentLengthHeader, '${body.length}');
+    request.response.headers.set(
+      HttpHeaders.contentLengthHeader,
+      '${body.length}',
+    );
     if (request.method == 'HEAD') {
       await request.response.close();
       return;
@@ -379,11 +503,23 @@ class CastServer {
     Uri target, {
     String? contentType,
   }) async {
-    final upstream = await _client.openUrl(request.method, target);
-    _applyUpstreamHeaders(upstream);
-    final range = request.headers.value(HttpHeaders.rangeHeader);
-    if (range != null) upstream.headers.set(HttpHeaders.rangeHeader, range);
-    final response = await upstream.close();
+    final (:url, :response) = await requestVideo(
+      _client,
+      target,
+      method: request.method,
+      referer: _page,
+      userAgent: _browserUserAgent ?? _userAgent,
+      range: request.headers.value(HttpHeaders.rangeHeader),
+      timeout: const Duration(seconds: 15),
+    );
+    final mime = response.headers.contentType?.mimeType.toLowerCase();
+    if (request.method == 'GET' &&
+        response.statusCode == HttpStatus.ok &&
+        (mime == 'application/vnd.apple.mpegurl' ||
+            mime == 'application/x-mpegurl')) {
+      await _respondWithPlaylist(request, url, response);
+      return;
+    }
     final out = request.response;
     out.statusCode = response.statusCode;
     for (final name in const [
@@ -445,4 +581,39 @@ class CastServer {
   /// Exposed for tests: rewrite playlist URIs to go through this server.
   String rewritePlaylistForTest(String source, Uri base) =>
       _rewritePlaylist(source, base);
+}
+
+class _CastDocument {
+  _CastDocument(this.id, this.length);
+
+  final int id;
+  final int length;
+
+  static Future<_CastDocument> open(String uri) async {
+    final result = await androidDownloads.invokeMapMethod<String, int>(
+      'openCastDocument',
+      {'uri': uri},
+    );
+    if (result == null) throw FileSystemException(appText('无法读取视频'));
+    return _CastDocument(result['id']!, result['length']!);
+  }
+
+  Stream<List<int>> openRead(int start, int end) async* {
+    var offset = start;
+    while (offset < end) {
+      final size = min(end - offset, 512 * 1024);
+      final bytes = await androidDownloads.invokeMethod<Uint8List>(
+        'readCastDocument',
+        {'id': id, 'offset': offset, 'length': size},
+      );
+      if (bytes == null || bytes.isEmpty || bytes.length > size) {
+        throw FileSystemException(appText('无法读取视频'));
+      }
+      offset += bytes.length;
+      yield bytes;
+    }
+  }
+
+  Future<void> close() =>
+      androidDownloads.invokeMethod<void>('closeCastDocument', {'id': id});
 }

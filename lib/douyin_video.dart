@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
+import 'app_language.dart';
 
 class DouyinLink {
   const DouyinLink._(this.uri);
@@ -82,7 +83,7 @@ class DouyinLink {
         if (link.uri.host == 'www.douyin.com') return link.uri;
         current = link.uri;
       }
-      throw const FormatException('无法展开抖音短链接，请试试完整作品链接');
+      throw FormatException(appText('无法展开抖音短链接，请试试完整作品链接'));
     } finally {
       client.close(force: true);
     }
@@ -116,22 +117,22 @@ class DouyinVideo {
     void Function()? onReadingWork,
   }) async {
     if (!Platform.isWindows && !Platform.isAndroid) {
-      throw const FormatException('当前平台暂未接入抖音解析');
+      throw FormatException(appText('当前平台暂未接入抖音解析'));
     }
     final work = await link.resolveWork().timeout(const Duration(seconds: 15));
     if (!work.path.startsWith('/video/')) {
-      throw const FormatException('当前支持抖音视频作品，图文作品暂不支持');
+      throw FormatException(appText('当前支持抖音视频作品，图文作品暂不支持'));
     }
-    if (cancelled()) throw const FormatException('解析已取消');
+    if (cancelled()) throw FormatException(appText('解析已取消'));
     onReadingWork?.call();
     final script = await rootBundle.loadString('assets/douyin_video.js');
-    if (cancelled()) throw const FormatException('解析已取消');
+    if (cancelled()) throw FormatException(appText('解析已取消'));
     final result = await _channel.invokeMethod<String>('resolve', {
       'requestId': requestId,
       'url': work.toString(),
       'script': script,
     });
-    if (result == null) throw const FormatException('没有找到可下载的视频');
+    if (result == null) throw FormatException(appText('没有找到可下载的视频'));
     return fromJson(jsonDecode(result));
   }
 
@@ -143,7 +144,7 @@ class DouyinVideo {
 
   static DouyinVideo fromJson(Object? json) {
     if (json is! Map<String, dynamic>) {
-      throw const FormatException('没有找到可下载的视频');
+      throw FormatException(appText('没有找到可下载的视频'));
     }
     final byResolution =
         <int, ({DouyinQuality option, int bitrate, bool avc})>{};
@@ -190,14 +191,16 @@ class DouyinVideo {
                 .firstOrNull
           : null;
       final url = fallback ?? firstVariant;
-      if (url == null) throw const FormatException('抖音返回了无法下载的媒体地址');
+      if (url == null) throw FormatException(appText('抖音返回了无法下载的媒体地址'));
       options.add((url: url, width: 0, height: 0));
     }
     final title = json['title'];
     final author = json['author'];
     return DouyinVideo(
       options,
-      title is String && title.trim().isNotEmpty ? title.trim() : '抖音视频',
+      title is String && title.trim().isNotEmpty
+          ? title.trim()
+          : appText('抖音视频'),
       author is String ? author.trim() : '',
     );
   }

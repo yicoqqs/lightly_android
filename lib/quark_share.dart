@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'cloud_share.dart';
+import 'app_language.dart';
 
 class QuarkShareException implements Exception {
   const QuarkShareException(this.message);
@@ -27,6 +28,7 @@ class QuarkShareEntry {
     required this.isDirectory,
     required this.size,
     required this.token,
+    this.parentId = '0',
   });
 
   final String id;
@@ -34,11 +36,21 @@ class QuarkShareEntry {
   final bool isDirectory;
   final int size;
   final String token;
+  final String parentId;
 }
 
 typedef QuarkQuota = ({int used, int total});
 
-class QuarkShareClient {
+abstract interface class SharePreviewClient {
+  Future<QuarkShareSession> open(CloudShare share, {String? passcode});
+  Future<List<QuarkShareEntry>> list(
+    QuarkShareSession session, {
+    String directory = '0',
+  });
+  void close();
+}
+
+class QuarkShareClient implements SharePreviewClient {
   QuarkShareClient({Uri? endpoint, this.cookie})
     : _endpoint = endpoint ?? Uri.https('drive-pc.quark.cn');
 
@@ -47,11 +59,12 @@ class QuarkShareClient {
   final String? cookie;
   final _http = HttpClient()..connectionTimeout = _timeout;
 
+  @override
   void close() => _http.close(force: true);
 
   Future<QuarkQuota> quota() async {
     if (cookie?.isNotEmpty != true) {
-      throw const QuarkShareException('请先连接夸克账号');
+      throw QuarkShareException(appText('请先连接夸克账号'));
     }
     final data = await _request(
       'member',
@@ -60,7 +73,7 @@ class QuarkShareClient {
     final used = int.tryParse('${data['use_capacity']}');
     final total = int.tryParse('${data['total_capacity']}');
     if (used == null || used < 0 || total == null || total <= 0) {
-      throw const QuarkShareException('夸克未返回有效的容量数据');
+      throw QuarkShareException(appText('夸克未返回有效的容量数据'));
     }
     return (used: used, total: total);
   }
@@ -76,14 +89,15 @@ class QuarkShareClient {
         response['success'] != true ||
         nickname is! String ||
         nickname.trim().isEmpty) {
-      throw const QuarkShareException('夸克未确认登录，请重新登录并导入当前 Cookie');
+      throw QuarkShareException(appText('夸克未确认登录，请重新登录并导入当前 Cookie'));
     }
     return nickname.trim();
   }
 
+  @override
   Future<QuarkShareSession> open(CloudShare share, {String? passcode}) async {
     if (share.platform != CloudPlatform.quark) {
-      throw ArgumentError('分享链接必须来自夸克网盘');
+      throw ArgumentError(appText('分享链接必须来自夸克网盘'));
     }
     final data = await _request(
       'share/sharepage/token',
@@ -95,12 +109,13 @@ class QuarkShareClient {
     );
     final token = data['stoken'];
     if (token is! String || token.isEmpty) {
-      throw const QuarkShareException('未获取到夸克分享凭证');
+      throw QuarkShareException(appText('未获取到夸克分享凭证'));
     }
     final title = data['title'];
     return QuarkShareSession(share.id, token, title is String ? title : '');
   }
 
+  @override
   Future<List<QuarkShareEntry>> list(
     QuarkShareSession session, {
     String directory = '0',
@@ -120,7 +135,7 @@ class QuarkShareClient {
 
   Future<List<QuarkShareEntry>> listCloud({String directory = '0'}) {
     if (cookie == null || cookie!.isEmpty) {
-      throw const QuarkShareException('请先连接夸克账号');
+      throw QuarkShareException(appText('请先连接夸克账号'));
     }
     return _listPages('file/sort', {
       'uc_param_str': '',
@@ -146,7 +161,7 @@ class QuarkShareClient {
       );
       final list = data['list'];
       if (list is! List) {
-        throw const QuarkShareException('夸克响应缺少文件列表');
+        throw QuarkShareException(appText('夸克响应缺少文件列表'));
       }
       final previousCount = entries.length;
       for (final item in list.whereType<Map<String, dynamic>>()) {
@@ -176,7 +191,7 @@ class QuarkShareClient {
       }
       if (entries.length == previousCount) return entries.values.toList();
     }
-    throw const QuarkShareException('目录超出可预览的分页上限');
+    throw QuarkShareException(appText('目录超出可预览的分页上限'));
   }
 
   Future<Map<String, dynamic>> _request(
@@ -192,18 +207,18 @@ class QuarkShareClient {
     if (status != 200 || decoded['status'] != 200) {
       if (cookie != null &&
           (status == 401 || status == 403 || decoded['code'] == 31001)) {
-        throw const QuarkShareException('夸克会话不可用，请在「我的网盘」重新连接');
+        throw QuarkShareException(appText('夸克会话不可用，请在「我的网盘」重新连接'));
       }
       final message = decoded['message'];
       throw QuarkShareException(
         message is String && message.isNotEmpty
             ? message
-            : '无法读取夸克分享（HTTP $status）',
+            : appText('无法读取夸克分享（HTTP {0}）', [status]),
       );
     }
     final data = decoded['data'];
     if (data is! Map<String, dynamic>) {
-      throw const QuarkShareException('夸克响应缺少分享数据');
+      throw QuarkShareException(appText('夸克响应缺少分享数据'));
     }
     return data;
   }
@@ -239,10 +254,12 @@ class QuarkShareClient {
     try {
       decoded = jsonDecode(text);
     } on FormatException {
-      throw QuarkShareException('夸克返回了无法识别的响应（HTTP ${response.statusCode}）');
+      throw QuarkShareException(
+        appText('夸克返回了无法识别的响应（HTTP {0}）', [response.statusCode]),
+      );
     }
     if (decoded is! Map<String, dynamic>) {
-      throw const QuarkShareException('夸克响应格式有误');
+      throw QuarkShareException(appText('夸克响应格式有误'));
     }
     return (response.statusCode, decoded);
   }

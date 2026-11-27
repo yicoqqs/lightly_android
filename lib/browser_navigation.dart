@@ -1,36 +1,6 @@
-const browserDownloadsTab = -1;
+import 'app_language.dart';
 
-/// Selection of browser and application tabs, independent of the renderer.
-class BrowserNavigation {
-  int _active = 0;
-  int _lastWebTab = 0;
-  bool _downloadsOpen = false;
-
-  int get active => _active;
-  int get lastWebTab => _lastWebTab;
-  bool get downloadsOpen => _downloadsOpen;
-  bool get showingDownloads => _active == browserDownloadsTab;
-
-  void select(int tab) {
-    _active = tab;
-    if (tab >= 0) _lastWebTab = tab;
-    if (showingDownloads) _downloadsOpen = true;
-  }
-
-  void replaceWebTab(int oldTab, int newTab) {
-    if (_lastWebTab == oldTab) _lastWebTab = newTab;
-    if (_active == oldTab) _active = newTab;
-  }
-
-  int? preferredWebTab(Iterable<int> openTabs) =>
-      openTabs.contains(_lastWebTab) ? _lastWebTab : openTabs.lastOrNull;
-
-  /// Returns the tab to select if the Downloads tab was in the foreground.
-  int? closeDownloads(Iterable<int> openWebTabs) {
-    _downloadsOpen = false;
-    return showingDownloads ? preferredWebTab(openWebTabs) : null;
-  }
-}
+const browserTabLimit = 12;
 
 Uri? browserWebAddress(String? value) {
   final uri = value == null ? null : Uri.tryParse(value);
@@ -42,7 +12,32 @@ Uri? browserWebAddress(String? value) {
       : null;
 }
 
-Uri? resolveBrowserInput(String input) {
+enum BrowserSearchEngine {
+  baidu('百度', 'www.baidu.com', '/s', 'wd'),
+  wikipedia('维基百科', 'zh.wikipedia.org', '/wiki/Special:Search', 'search'),
+  bing('Bing', 'www.bing.com', '/search', 'q'),
+  duckDuckGo('DuckDuckGo', 'duckduckgo.com', '/', 'q'),
+  google('Google', 'www.google.com', '/search', 'q'),
+  perplexity('Perplexity', 'www.perplexity.ai', '/search', 'q');
+
+  const BrowserSearchEngine(this._label, this._host, this._path, this._query);
+
+  final String _label;
+  String get label => appText(_label);
+  final String _host;
+  final String _path;
+  final String _query;
+
+  static BrowserSearchEngine restore(Object? value) =>
+      values.where((engine) => engine.name == value).firstOrNull ?? bing;
+
+  Uri search(String keywords) => Uri.https(_host, _path, {_query: keywords});
+}
+
+Uri? resolveBrowserInput(
+  String input, {
+  BrowserSearchEngine engine = BrowserSearchEngine.bing,
+}) {
   final value = input.trim();
   if (value.isEmpty) return null;
   final explicit = browserWebAddress(value);
@@ -54,5 +49,5 @@ Uri? resolveBrowserInput(String input) {
       return inferred;
     }
   }
-  return Uri.https('www.bing.com', '/search', {'q': value});
+  return engine.search(value);
 }

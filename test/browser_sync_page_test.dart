@@ -133,7 +133,7 @@ void main() {
         isEmpty,
       );
       expect(find.text('断开同步'), findsOneWidget);
-      expect(find.text('已断开同步，本机书签、浏览历史和密码已清除，设置已恢复默认'), findsOneWidget);
+      expect(find.text('已断开同步，本机同步数据和登录会话已清除，设置已恢复默认'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     },
   );

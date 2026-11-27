@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 
 import 'bookmark_store.dart';
+import 'download_settings.dart';
 
 typedef ProfileResetNotice = ({String directory, String revision});
 final browserProfileResets = ValueNotifier<ProfileResetNotice?>(null);
@@ -45,7 +46,18 @@ String resetLocalBrowserFiles(
       'recordHistory': true,
     },
     'bookmarks-bar.json': false,
-    'settings.json': downloadSettings,
+    'settings.json': {
+      for (final entry in downloadSettings.entries)
+        if (!Platform.isAndroid ||
+            (entry.key != 'directory' &&
+                !DownloadSettings.androidOptionKeys.contains(entry.key)))
+          entry.key: entry.value,
+    },
+    if (Platform.isAndroid)
+      DownloadSettings.androidOptionsFile: {
+        for (final key in DownloadSettings.androidOptionKeys)
+          key: downloadSettings[key],
+      },
   };
   for (final entry in defaults.entries) {
     final file = File('${root.path}/${entry.key}');

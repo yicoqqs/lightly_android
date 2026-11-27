@@ -17,7 +17,7 @@ class DownloadForegroundService : Service() {
         val channel = "download_tasks"
         if (Build.VERSION.SDK_INT >= 26) {
             manager.createNotificationChannel(
-                NotificationChannel(channel, "下载任务", NotificationManager.IMPORTANCE_LOW),
+                NotificationChannel(channel, getString(R.string.download_task), NotificationManager.IMPORTANCE_LOW),
             )
         }
         val openApp = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java)
@@ -28,8 +28,8 @@ class DownloadForegroundService : Service() {
             else @Suppress("DEPRECATION") Notification.Builder(this)
         startForeground(4108, builder
             .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle("轻 · 正在下载")
-            .setContentText("点此查看下载任务")
+            .setContentTitle(getString(R.string.downloading_app_title))
+            .setContentText(getString(R.string.tap_to_view_downloads))
             .setContentIntent(openApp)
             .setOnlyAlertOnce(true)
             .setOngoing(true)

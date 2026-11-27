@@ -47,6 +47,7 @@ android {
     }
 
     sourceSets.getByName("main").jniLibs.srcDir(rootProject.layout.projectDirectory.dir("../build/android-engine"))
+    sourceSets.getByName("main").assets.srcDir(rootProject.layout.projectDirectory.dir("../build/ffmpeg-assets"))
     packaging.jniLibs.useLegacyPackaging = true
 }
 
@@ -54,6 +55,12 @@ kotlin {
     compilerOptions {
         jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
     }
+}
+
+dependencies {
+    implementation("androidx.webkit:webkit:1.9.0")
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    implementation("com.google.zxing:core:3.5.4")
 }
 
 flutter {

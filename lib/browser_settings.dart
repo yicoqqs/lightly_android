@@ -7,8 +7,12 @@ import 'bookmark_store.dart';
 import 'browser_passwords.dart';
 import 'browser_sync.dart';
 import 'browser_sync_page.dart';
+import 'lightly_palette.dart';
+import 'app_language.dart';
 
 class BrowserPreferences {
+  static const _desktopSitePrefix = 'desktopSite:';
+
   const BrowserPreferences({
     this.homeUrl,
     this.openHomeInNewTabs = false,
@@ -35,39 +39,79 @@ class BrowserPreferences {
   static BrowserPreferences load(File? file) {
     if (file == null) return const BrowserPreferences();
     try {
-      final data = jsonDecode(file.readAsStringSync());
-      if (data is Map<String, dynamic>) {
-        final storedUrl = data['homeUrl'];
-        final url = storedUrl is String ? parseHomeUrl(storedUrl) : null;
-        return BrowserPreferences(
-          homeUrl: url,
-          openHomeInNewTabs: url != null && data['openHomeInNewTabs'] == true,
-          recordHistory: data['recordHistory'] != false,
-        );
-      }
+      final data = _read(file);
+      final storedUrl = data['homeUrl'];
+      final url = storedUrl is String ? parseHomeUrl(storedUrl) : null;
+      return BrowserPreferences(
+        homeUrl: url,
+        openHomeInNewTabs: url != null && data['openHomeInNewTabs'] == true,
+        recordHistory: data['recordHistory'] != false,
+      );
     } on FileSystemException {
       return const BrowserPreferences();
-    } on FormatException {
-      return const BrowserPreferences();
     }
-    return const BrowserPreferences();
   }
 
   void save(File? file) {
     if (file == null) return;
-    withProfileFileWriteLock(file, () {
-      final temporary = File('${file.path}.$pid.tmp');
-      temporary.writeAsStringSync(
-        jsonEncode({
-          'homeUrl': homeUrl,
-          'openHomeInNewTabs': openHomeInNewTabs,
-          'recordHistory': recordHistory,
-        }),
-        flush: true,
-      );
-      temporary.renameSync(file.path);
+    _update(file, (data) {
+      data['homeUrl'] = homeUrl;
+      data['openHomeInNewTabs'] = openHomeInNewTabs;
+      data['recordHistory'] = recordHistory;
     });
   }
+
+  static Set<String> loadDesktopSites(File file) =>
+      _enabledDesktopSites(_read(file));
+
+  static Set<String> saveDesktopSite(File file, String site, bool enabled) =>
+      _enabledDesktopSites(
+        _update(file, (data) {
+          data['$_desktopSitePrefix$site'] = enabled;
+        }),
+      );
+
+  static void importDesktopSites(File file, Iterable<String> sites) {
+    _update(file, (data) {
+      for (final site in sites) {
+        data.putIfAbsent('$_desktopSitePrefix$site', () => true);
+      }
+    });
+  }
+
+  // Each site is a settings field so different sites can sync independently.
+  static Set<String> _enabledDesktopSites(Map<String, dynamic> data) => {
+    for (final entry in data.entries)
+      if (entry.key.startsWith(_desktopSitePrefix) && entry.value == true)
+        entry.key.substring(_desktopSitePrefix.length),
+  };
+
+  static Map<String, dynamic> _read(File file) {
+    try {
+      final data = jsonDecode(file.readAsStringSync());
+      return data is Map<String, dynamic> ? data : {};
+    } on PathNotFoundException {
+      return {};
+    } on FormatException {
+      return {};
+    }
+  }
+
+  static Map<String, dynamic> _update(
+    File file,
+    void Function(Map<String, dynamic>) change,
+  ) => withProfileFileWriteLock(file, () {
+    final data = _read(file);
+    final before = jsonEncode(data);
+    change(data);
+    final after = jsonEncode(data);
+    if (after != before) {
+      final temporary = File('${file.path}.$pid.tmp');
+      temporary.writeAsStringSync(after, flush: true);
+      temporary.renameSync(file.path);
+    }
+    return data;
+  });
 }
 
 enum BrowserPrivacyPage {
@@ -152,7 +196,7 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
   void _saveHome() {
     final url = BrowserPreferences.parseHomeUrl(_home.text);
     if (url == null && _home.text.trim().isNotEmpty) {
-      setState(() => _homeError = '请输入有效的 HTTP 或 HTTPS 网址');
+      setState(() => _homeError = appText('请输入有效的 HTTP 或 HTTPS 网址'));
       return;
     }
     if (widget.onSave(
@@ -166,14 +210,14 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
       setState(() => _homeError = null);
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(const SnackBar(content: Text('主页设置已保存')));
+      ).showSnackBar(SnackBar(content: Text(appText('主页设置已保存'))));
     }
   }
 
-  static const _accent = Color(0xff6441aa);
-  static const _ink = Color(0xff2f2540);
-  static const _muted = Color(0xff625970);
-  static const _line = Color(0xffe7e0ed);
+  static const _accent = LightlyPalette.primary;
+  static const _ink = LightlyPalette.ink;
+  static const _muted = LightlyPalette.mutedInk;
+  static const _line = LightlyPalette.outline;
 
   Widget _card(IconData icon, String title, List<Widget> children) => Container(
     padding: const EdgeInsets.all(20),
@@ -183,7 +227,7 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
       borderRadius: BorderRadius.circular(18),
       boxShadow: const [
         BoxShadow(
-          color: Color(0x0a342646),
+          color: Color(0x0a322724),
           blurRadius: 12,
           offset: Offset(0, 4),
         ),
@@ -199,7 +243,7 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
               Container(
                 padding: const EdgeInsets.all(8),
                 decoration: BoxDecoration(
-                  color: const Color(0xfff1eafa),
+                  color: LightlyPalette.primaryContainer,
                   borderRadius: BorderRadius.circular(10),
                 ),
                 child: Icon(icon, color: _accent, size: 19),
@@ -230,11 +274,11 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
       keyboardType: TextInputType.url,
       onSubmitted: (_) => _saveHome(),
       decoration: InputDecoration(
-        labelText: '主页网址',
+        labelText: appText('主页网址'),
         hintText: 'https://example.com',
         errorText: _homeError,
         filled: true,
-        fillColor: const Color(0xfffcfafd),
+        fillColor: LightlyPalette.surface,
         border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
       ),
     );
@@ -244,11 +288,11 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
         minimumSize: const Size(0, 46),
       ),
       onPressed: _saveHome,
-      child: const Text('保存主页'),
+      child: Text(appText('保存主页')),
     );
-    return _card(Icons.home_outlined, '主页', [
-      const Text(
-        '点击主页按钮时打开此网址。启动浏览器和新建标签页时打开下方所选的页面。',
+    return _card(Icons.home_outlined, appText('主页'), [
+      Text(
+        appText('选择「空白页」会显示「轻」的首页，选择「自定义主页」会打开保存的网址。'),
         style: TextStyle(color: _muted, height: 1.5),
       ),
       const SizedBox(height: 14),
@@ -279,7 +323,7 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
       ),
       InputDecorator(
         decoration: InputDecoration(
-          labelText: '启动浏览器和新标签页',
+          labelText: appText('启动、主页按钮和新标签页'),
           border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
         ),
         child: DropdownButtonHideUnderline(
@@ -288,9 +332,9 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
             isExpanded: true,
             borderRadius: BorderRadius.circular(12),
             value: preferences.openHomeInNewTabs,
-            items: const [
-              DropdownMenuItem(value: false, child: Text('空白页')),
-              DropdownMenuItem(value: true, child: Text('主页')),
+            items: [
+              DropdownMenuItem(value: false, child: Text(appText('空白页'))),
+              DropdownMenuItem(value: true, child: Text(appText('自定义主页'))),
             ],
             onChanged: preferences.homeUrl == null
                 ? null
@@ -311,11 +355,11 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
   }
 
   Widget _activityCard(BrowserPreferences preferences) =>
-      _card(Icons.history, '活动', [
+      _card(Icons.history, appText('活动'), [
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
-          title: const Text('记录浏览历史'),
-          subtitle: const Text('关闭后仍可查看已有记录'),
+          title: Text(appText('记录浏览历史')),
+          subtitle: Text(appText('关闭后仍可查看已有记录')),
           value: preferences.recordHistory,
           onChanged: (value) => widget.onSave(
             BrowserPreferences(
@@ -331,7 +375,7 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
           child: TextButton.icon(
             onPressed: widget.onOpenHistory,
             icon: const Icon(Icons.arrow_forward, size: 17),
-            label: const Text('管理浏览历史'),
+            label: Text(appText('管理浏览历史')),
           ),
         ),
       ]);
@@ -341,32 +385,32 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
     final items = [
       (
         Icons.delete_outline,
-        '删除浏览数据',
-        '清除浏览历史、Cookie 和网页缓存',
+        appText('删除浏览数据'),
+        appText('清除浏览历史、Cookie 和网页缓存'),
         BrowserPrivacyPage.clearBrowsingData,
       ),
       (
         Icons.rule_outlined,
-        '隐私保护指南',
-        '逐步检查隐私和安全设置',
+        appText('隐私保护指南'),
+        appText('逐步检查隐私和安全设置'),
         BrowserPrivacyPage.privacyGuide,
       ),
       (
         Icons.cookie_outlined,
-        '第三方 Cookie',
-        '管理跨网站 Cookie 和例外规则',
+        appText('第三方 Cookie'),
+        appText('管理跨网站 Cookie 和例外规则'),
         BrowserPrivacyPage.thirdPartyCookies,
       ),
       (
         Icons.lock_outline,
-        '安全',
-        '管理 HTTPS 安全连接设置',
+        appText('安全'),
+        appText('管理 HTTPS 安全连接设置'),
         BrowserPrivacyPage.security,
       ),
       (
         Icons.tune,
-        '网站设置',
-        '管理位置、摄像头、麦克风和弹出式窗口等权限',
+        appText('网站设置'),
+        appText('管理位置、摄像头、麦克风和弹出式窗口等权限'),
         BrowserPrivacyPage.siteSettings,
       ),
     ];
@@ -375,7 +419,7 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
       child: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 760),
-          child: _card(Icons.shield_outlined, '隐私与安全', [
+          child: _card(Icons.shield_outlined, appText('隐私与安全'), [
             for (final (index, item) in items.indexed) ...[
               if (index > 0) const Divider(height: 1, color: _line),
               ListTile(
@@ -405,7 +449,7 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
         onPressed: () => setState(() => _section = section),
         style: TextButton.styleFrom(
           alignment: Alignment.centerLeft,
-          backgroundColor: selected ? const Color(0xffeee6f8) : null,
+          backgroundColor: selected ? LightlyPalette.primaryContainer : null,
           foregroundColor: selected ? _accent : _muted,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(12),
@@ -419,9 +463,10 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
 
   @override
   Widget build(BuildContext context) {
+    Localizations.maybeLocaleOf(context);
     final preferences = widget.preferences;
     return ColoredBox(
-      color: const Color(0xfff8f6fa),
+      color: LightlyPalette.surfaceLow,
       child: LayoutBuilder(
         builder: (context, constraints) {
           final compact = constraints.maxWidth < 680;
@@ -442,7 +487,7 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         Text(
-                          '主页与活动',
+                          appText('主页与活动'),
                           style: Theme.of(context).textTheme.headlineSmall
                               ?.copyWith(
                                 color: _ink,
@@ -491,22 +536,22 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
           final homeSection = _sectionButton(
             section: 'home',
             icon: Icons.home_outlined,
-            label: '主页与活动',
+            label: appText('主页与活动'),
           );
           final passwordSection = _sectionButton(
             section: 'passwords',
             icon: Icons.key_outlined,
-            label: '密码管理',
+            label: appText('密码管理'),
           );
           final privacySection = _sectionButton(
             section: 'privacy',
             icon: Icons.shield_outlined,
-            label: '隐私与安全',
+            label: appText('隐私与安全'),
           );
           final syncSection = _sectionButton(
             section: 'sync',
             icon: Icons.sync_outlined,
-            label: '同步',
+            label: appText('同步'),
           );
           if (compact) {
             return Column(
@@ -538,7 +583,10 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Text('设置', style: Theme.of(context).textTheme.titleLarge),
+                      Text(
+                        appText('设置'),
+                        style: Theme.of(context).textTheme.titleLarge,
+                      ),
                       const SizedBox(height: 18),
                       homeSection,
                       const SizedBox(height: 4),

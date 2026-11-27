@@ -7,11 +7,12 @@ import 'package:flutter/services.dart';
 
 import 'android_storage.dart';
 import 'quark_share.dart';
+import 'app_language.dart';
 
 class DownloadTaskNotFound implements Exception {
   const DownloadTaskNotFound();
   @override
-  String toString() => '下载引擎中已不存在此任务';
+  String toString() => appText('下载引擎中已不存在此任务');
 }
 
 /// One Rust process handles HTTP, magnet links, and torrent files.
@@ -85,7 +86,7 @@ class DownloadEngine {
     final binary = File(
       override ?? '${AndroidStorage.nativeLibraries}/libclear_http_engine.so',
     );
-    if (!await binary.exists()) throw StateError('程序目录缺少 Rust 下载引擎');
+    if (!await binary.exists()) throw StateError(appText('程序目录缺少 Rust 下载引擎'));
     final stateDir = Directory(
       Platform.environment['CLEAR_DOWNLOAD_ENGINE_STATE_DIR'] ??
           Platform.environment['CLEAR_DOWNLOAD_HTTP_STATE_DIR'] ??
@@ -104,7 +105,7 @@ class DownloadEngine {
       ], mode: ProcessStartMode.detached);
       _ownedPid = process.pid;
     } on ProcessException {
-      throw StateError('无法启动 Rust 下载引擎');
+      throw StateError(appText('无法启动 Rust 下载引擎'));
     }
     Object? lastError;
     for (var attempt = 0; attempt < 40; attempt++) {
@@ -120,6 +121,21 @@ class DownloadEngine {
         } on StateError {
           // Reconnecting the account can repair an invalid stored session.
         }
+        try {
+          final uc = await androidQuarkLogin.invokeMapMethod<String, String>(
+            'readUcAccount',
+          );
+          if (uc != null) {
+            await _callAt(_port, 'setUcAccount', [
+              uc['nickname'],
+              uc['cookie'],
+            ]);
+          }
+        } on PlatformException {
+          // UC can still preview and download as a guest.
+        } on StateError {
+          // An expired or invalid session can be reconnected from settings.
+        }
         return;
       } catch (error) {
         lastError = error;
@@ -128,19 +144,27 @@ class DownloadEngine {
     }
     if (_ownedPid case final pid?) Process.killPid(pid);
     _ownedPid = null;
-    throw StateError('Rust 下载引擎未响应：$lastError');
+    throw StateError(appText('Rust 下载引擎未响应：{0}', [lastError]));
   }
 
-  Future<void> _syncAndroidQuarkSession() async {
-    final name = await androidQuarkLogin.invokeMethod<String>('account');
-    final cookie = await androidQuarkLogin.invokeMethod<String>(
-      'previewCookie',
-    );
-    if (name == null || cookie == null || cookie.isEmpty) {
-      await _callAt(_port, 'clearQuarkAccount');
-    } else {
-      await _callAt(_port, 'setQuarkAccount', [name, cookie]);
-    }
+  Future<void> _androidQuarkUpdate = Future.value();
+
+  Future<void> _syncAndroidQuarkSession() {
+    final update = _androidQuarkUpdate.then((_) async {
+      final account = await androidQuarkLogin.invokeMapMethod<String, String>(
+        'readSyncAccount',
+      );
+      if (account == null) {
+        await _callAt(_port, 'clearQuarkAccount');
+      } else {
+        await _callAt(_port, 'setQuarkAccount', [
+          account['nickname'],
+          account['cookie'],
+        ]);
+      }
+    });
+    _androidQuarkUpdate = update.then<void>((_) {}, onError: (Object _) {});
+    return update;
   }
 
   Future<void> updateAndroidQuarkSession() async {
@@ -187,6 +211,8 @@ class DownloadEngine {
         seconds: switch (method) {
           'resolveMagnet' => 65,
           'resolveQuarkShareLink' => 25,
+          'previewCloudShare' => 60,
+          'validateUcAccount' => 20,
           _ => 10,
         },
       ),
@@ -201,9 +227,9 @@ class DownloadEngine {
             as Map<String, dynamic>;
     if (body['error'] != null) {
       final message =
-          (body['error'] as Map?)?['message']?.toString() ?? '请检查任务状态';
+          (body['error'] as Map?)?['message']?.toString() ?? appText('请检查任务状态');
       if (message.trim() == '任务不存在') throw const DownloadTaskNotFound();
-      throw StateError('下载引擎操作失败：$message');
+      throw StateError(appText('下载引擎操作失败：{0}', [message]));
     }
     return body['result'];
   }
@@ -214,12 +240,17 @@ class DownloadEngine {
     int connections = 8,
     String? sha256,
     String? filename,
+    String? referer,
+    String? userAgent,
   }) async {
     final options = <String, String>{
       if (directory != null) 'dir': directory,
       'split': '${connections.clamp(1, 32)}',
       if (sha256 != null && sha256.isNotEmpty) 'sha256': sha256,
       if (filename != null && filename.isNotEmpty) 'out': filename,
+      if (referer != null) 'videoReferer': referer,
+      if (userAgent != null && userAgent.isNotEmpty)
+        'videoUserAgent': userAgent,
     };
     return await call('addUri', [
           [source],
@@ -292,6 +323,31 @@ class DownloadEngine {
             _quarkFileInfo(session, file),
           ])
           as String;
+
+  Future<String> addCloudShareFile(
+    String source, {
+    required String directory,
+    required int connections,
+    required String passcode,
+    required QuarkShareEntry file,
+  }) async =>
+      await call('addCloudShareFile', [
+            [source],
+            {'dir': directory, 'split': '${connections.clamp(1, 32)}'},
+            _cloudShareFile(file, passcode),
+          ])
+          as String;
+
+  static Map<String, Object> _cloudShareFile(
+    QuarkShareEntry file,
+    String passcode,
+  ) => {
+    'id': file.id,
+    'name': file.name,
+    'size': file.size,
+    'directory': file.parentId,
+    'passcode': passcode,
+  };
 
   Future<String> resolveQuarkShareLink(
     String source,

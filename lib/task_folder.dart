@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'app_language.dart';
 
 Future<Directory> createDownloadSubdirectory(
   Directory root,
@@ -29,7 +30,7 @@ Future<Directory> createDownloadSubdirectory(
     await child.create();
     current = await child.resolveSymbolicLinks();
     if (!normalize(current).startsWith(rootPrefix)) {
-      throw FileSystemException('目录指向下载位置之外', child.path);
+      throw FileSystemException(appText('目录指向下载位置之外'), child.path);
     }
   }
   return Directory(current);

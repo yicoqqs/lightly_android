@@ -18,7 +18,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import org.json.JSONObject
 
-internal class BrowserCredentialVault(context: Context, messenger: BinaryMessenger) {
+internal class BrowserCredentialVault(private val context: Context, messenger: BinaryMessenger) {
     companion object {
         private val worker = Executors.newSingleThreadExecutor()
     }
@@ -83,7 +83,7 @@ internal class BrowserCredentialVault(context: Context, messenger: BinaryMesseng
                     }
                     ui.post { result.success(value) }
                 } catch (_: Exception) {
-                    ui.post { result.error("credential_store", "无法读写本机浏览器凭据", null) }
+                    ui.post { result.error("credential_store", context.getString(R.string.could_not_access_saved_browser_credentials), null) }
                 }
             }
         }

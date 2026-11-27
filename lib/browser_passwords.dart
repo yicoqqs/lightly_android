@@ -6,6 +6,9 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'lightly_palette.dart';
+import 'app_language.dart';
+
 typedef BrowserLogin = ({String id, String site, String username});
 
 const _credentials = MethodChannel('clear_download/browser_passwords');
@@ -138,19 +141,19 @@ class _BrowserPasswordsPageState extends State<BrowserPasswordsPage> {
       context: context,
       useRootNavigator: false,
       builder: (context) => AlertDialog(
-        title: const Text('删除已保存的密码？'),
+        title: Text(appText('删除已保存的密码？')),
         content: Text('${login.site}\n${login.username}'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
-            child: const Text('取消'),
+            child: Text(appText('取消')),
           ),
           FilledButton(
             style: FilledButton.styleFrom(
               backgroundColor: Theme.of(context).colorScheme.error,
             ),
             onPressed: () => Navigator.pop(context, true),
-            child: const Text('删除'),
+            child: Text(appText('删除')),
           ),
         ],
       ),
@@ -163,13 +166,14 @@ class _BrowserPasswordsPageState extends State<BrowserPasswordsPage> {
       if (mounted) {
         ScaffoldMessenger.of(
           context,
-        ).showSnackBar(const SnackBar(content: Text('无法删除密码，请重试')));
+        ).showSnackBar(SnackBar(content: Text(appText('无法删除密码，请重试'))));
       }
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    Localizations.maybeLocaleOf(context);
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final visible = _entries
@@ -196,7 +200,7 @@ class _BrowserPasswordsPageState extends State<BrowserPasswordsPage> {
                 spacing: 12,
                 children: [
                   Text(
-                    '密码管理',
+                    appText('密码管理'),
                     style: theme.textTheme.headlineSmall?.copyWith(
                       fontWeight: FontWeight.w700,
                     ),
@@ -208,7 +212,7 @@ class _BrowserPasswordsPageState extends State<BrowserPasswordsPage> {
                       FilledButton.icon(
                         onPressed: _loading || _loadFailed ? null : _openEditor,
                         icon: const Icon(Icons.add, size: 18),
-                        label: const Text('添加密码'),
+                        label: Text(appText('添加密码')),
                       ),
                     ],
                   ),
@@ -216,7 +220,7 @@ class _BrowserPasswordsPageState extends State<BrowserPasswordsPage> {
               ),
               const SizedBox(height: 6),
               Text(
-                '密码保存在此设备，可按站点或账号搜索。',
+                appText('密码保存在此设备，可按站点或账号搜索。'),
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: colors.onSurfaceVariant,
                 ),
@@ -228,7 +232,7 @@ class _BrowserPasswordsPageState extends State<BrowserPasswordsPage> {
                     setState(() => _query = value.trim().toLowerCase()),
                 decoration: InputDecoration(
                   isDense: true,
-                  hintText: '搜索站点或账号',
+                  hintText: appText('搜索站点或账号'),
                   prefixIcon: const Icon(Icons.search),
                   filled: true,
                   fillColor: colors.surface,
@@ -245,7 +249,7 @@ class _BrowserPasswordsPageState extends State<BrowserPasswordsPage> {
                     child: InputChip(
                       avatar: const Icon(Icons.language, size: 16),
                       label: Text(site, overflow: TextOverflow.ellipsis),
-                      deleteButtonTooltipMessage: '显示所有站点',
+                      deleteButtonTooltipMessage: appText('显示所有站点'),
                       onDeleted: () => setState(() => _site = null),
                     ),
                   ),
@@ -259,10 +263,10 @@ class _BrowserPasswordsPageState extends State<BrowserPasswordsPage> {
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            const Text('无法读取 Windows 凭据'),
+                            Text(appText('无法读取 Windows 凭据')),
                             TextButton(
                               onPressed: _load,
-                              child: const Text('重试'),
+                              child: Text(appText('重试')),
                             ),
                           ],
                         ),
@@ -282,10 +286,10 @@ class _BrowserPasswordsPageState extends State<BrowserPasswordsPage> {
                             const SizedBox(height: 10),
                             Text(
                               _query.isNotEmpty
-                                  ? '没有匹配的密码'
+                                  ? appText('没有匹配的密码')
                                   : _site != null
-                                  ? '当前站点还没有保存的密码'
-                                  : '还没有保存的密码',
+                                  ? appText('当前站点还没有保存的密码')
+                                  : appText('还没有保存的密码'),
                             ),
                           ],
                         ),
@@ -308,7 +312,7 @@ class _BrowserPasswordsPageState extends State<BrowserPasswordsPage> {
                                 width: 40,
                                 height: 40,
                                 decoration: BoxDecoration(
-                                  color: const Color(0xfff0e9f8),
+                                  color: LightlyPalette.primaryContainer,
                                   borderRadius: BorderRadius.circular(12),
                                 ),
                                 padding: const EdgeInsets.all(9),
@@ -324,7 +328,7 @@ class _BrowserPasswordsPageState extends State<BrowserPasswordsPage> {
                               ),
                               subtitle: Text(
                                 login.username.isEmpty
-                                    ? '未保存账号'
+                                    ? appText('未保存账号')
                                     : login.username,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
@@ -332,20 +336,21 @@ class _BrowserPasswordsPageState extends State<BrowserPasswordsPage> {
                               onTap: () => _openEditor(login),
                               trailing: Theme(
                                 data: theme.copyWith(
-                                  hoverColor: const Color(0xfff1eafa),
-                                  focusColor: const Color(0xffeee5f8),
-                                  splashColor: const Color(0xffe7daf5),
+                                  hoverColor: LightlyPalette.surfaceLow,
+                                  focusColor: LightlyPalette.primaryContainer,
+                                  splashColor: LightlyPalette.primary
+                                      .withValues(alpha: .14),
                                 ),
                                 child: PopupMenuButton<String>(
-                                  tooltip: '密码操作',
+                                  tooltip: appText('密码操作'),
                                   color: Colors.white,
                                   surfaceTintColor: Colors.transparent,
-                                  shadowColor: const Color(0x243b254f),
+                                  shadowColor: const Color(0x24322724),
                                   elevation: 6,
                                   shape: RoundedRectangleBorder(
                                     borderRadius: BorderRadius.circular(14),
                                     side: const BorderSide(
-                                      color: Color(0xffe8e1ef),
+                                      color: LightlyPalette.outline,
                                     ),
                                   ),
                                   onSelected: (action) {
@@ -355,7 +360,7 @@ class _BrowserPasswordsPageState extends State<BrowserPasswordsPage> {
                                       _delete(login);
                                     }
                                   },
-                                  itemBuilder: (_) => const [
+                                  itemBuilder: (_) => [
                                     PopupMenuItem(
                                       value: 'edit',
                                       child: Row(
@@ -363,13 +368,13 @@ class _BrowserPasswordsPageState extends State<BrowserPasswordsPage> {
                                           Icon(
                                             Icons.edit_outlined,
                                             size: 18,
-                                            color: Color(0xff6441aa),
+                                            color: LightlyPalette.primary,
                                           ),
                                           SizedBox(width: 12),
                                           Text(
-                                            '查看或编辑',
+                                            appText('查看或编辑'),
                                             style: TextStyle(
-                                              color: Color(0xff32283d),
+                                              color: LightlyPalette.ink,
                                             ),
                                           ),
                                         ],
@@ -386,7 +391,7 @@ class _BrowserPasswordsPageState extends State<BrowserPasswordsPage> {
                                           ),
                                           SizedBox(width: 12),
                                           Text(
-                                            '删除',
+                                            appText('删除'),
                                             style: TextStyle(
                                               color: Color(0xffae3545),
                                             ),
@@ -473,7 +478,7 @@ class _LoginDialogState extends State<_LoginDialog> {
           entry.site == site &&
           entry.username == username,
     )) {
-      setState(() => _message = '此站点已保存同一账号，请编辑已有记录');
+      setState(() => _message = appText('此站点已保存同一账号，请编辑已有记录'));
       return;
     }
     setState(() {
@@ -490,7 +495,7 @@ class _LoginDialogState extends State<_LoginDialog> {
       });
       if (mounted) Navigator.pop(context, true);
     } on PlatformException {
-      if (mounted) setState(() => _message = '无法保存密码，请重试');
+      if (mounted) setState(() => _message = appText('无法保存密码，请重试'));
     } finally {
       if (mounted) setState(() => _saving = false);
     }
@@ -500,14 +505,15 @@ class _LoginDialogState extends State<_LoginDialog> {
     if (_password.text.isEmpty) return;
     try {
       await Clipboard.setData(ClipboardData(text: _password.text));
-      if (mounted) setState(() => _message = '密码已复制到系统剪贴板');
+      if (mounted) setState(() => _message = appText('密码已复制到系统剪贴板'));
     } on PlatformException {
-      if (mounted) setState(() => _message = '无法复制密码');
+      if (mounted) setState(() => _message = appText('无法复制密码'));
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    Localizations.maybeLocaleOf(context);
     final canEdit = !_loading && !_readFailed && !_saving;
     return PopScope(
       canPop: !_saving,
@@ -521,13 +527,20 @@ class _LoginDialogState extends State<_LoginDialog> {
             Container(
               padding: const EdgeInsets.all(10),
               decoration: BoxDecoration(
-                color: const Color(0xfff0e9f8),
+                color: LightlyPalette.primaryContainer,
                 borderRadius: BorderRadius.circular(12),
               ),
-              child: const Icon(Icons.key_outlined, color: Color(0xff6441aa)),
+              child: const Icon(
+                Icons.key_outlined,
+                color: LightlyPalette.primary,
+              ),
             ),
             const SizedBox(width: 12),
-            Expanded(child: Text(widget.login == null ? '添加密码' : '查看或编辑密码')),
+            Expanded(
+              child: Text(
+                widget.login == null ? appText('添加密码') : appText('查看或编辑密码'),
+              ),
+            ),
           ],
         ),
         scrollable: true,
@@ -542,27 +555,31 @@ class _LoginDialogState extends State<_LoginDialog> {
                   controller: _site,
                   enabled: canEdit,
                   autofocus: widget.login == null,
-                  decoration: const InputDecoration(
+                  decoration: InputDecoration(
                     prefixIcon: Icon(Icons.language_outlined),
-                    labelText: '站点',
+                    labelText: appText('站点'),
                     hintText: 'https://example.com',
                   ),
                   validator: (value) {
                     final origin = _origin(value ?? '');
-                    return origin == null ? '请输入有效的 HTTP 或 HTTPS 网址' : null;
+                    return origin == null
+                        ? appText('请输入有效的 HTTP 或 HTTPS 网址')
+                        : null;
                   },
                 ),
                 const SizedBox(height: 18),
                 TextFormField(
                   controller: _username,
                   enabled: canEdit,
-                  decoration: const InputDecoration(
+                  decoration: InputDecoration(
                     prefixIcon: Icon(Icons.person_outline),
-                    labelText: '账号（可选）',
+                    labelText: appText('账号（可选）'),
                   ),
                   validator: (value) {
                     final username = (value ?? '').trim();
-                    return username.length > 513 ? '账号最多 513 个字符' : null;
+                    return username.length > 513
+                        ? appText('账号最多 513 个字符')
+                        : null;
                   },
                 ),
                 const SizedBox(height: 18),
@@ -574,9 +591,9 @@ class _LoginDialogState extends State<_LoginDialog> {
                   enableSuggestions: false,
                   decoration: InputDecoration(
                     prefixIcon: const Icon(Icons.lock_outline),
-                    labelText: '密码',
+                    labelText: appText('密码'),
                     suffixIcon: IconButton(
-                      tooltip: _revealed ? '隐藏密码' : '显示密码',
+                      tooltip: _revealed ? appText('隐藏密码') : appText('显示密码'),
                       onPressed: canEdit
                           ? () => setState(() => _revealed = !_revealed)
                           : null,
@@ -587,17 +604,18 @@ class _LoginDialogState extends State<_LoginDialog> {
                   ),
                   validator: (value) {
                     final password = value ?? '';
-                    if (password.isEmpty) return '请输入密码';
-                    if (utf8.encode(password).length > 2560) return '密码过长';
+                    if (password.isEmpty) return appText('请输入密码');
+                    if (utf8.encode(password).length > 2560)
+                      return appText('密码过长');
                     return null;
                   },
                 ),
                 if (_loading)
                   const LinearProgressIndicator()
                 else if (_readFailed)
-                  const Padding(
+                  Padding(
                     padding: EdgeInsets.only(top: 12),
-                    child: Text('无法读取密码，请关闭后重试'),
+                    child: Text(appText('无法读取密码，请关闭后重试')),
                   ),
                 if (widget.login != null && canEdit)
                   Align(
@@ -605,7 +623,7 @@ class _LoginDialogState extends State<_LoginDialog> {
                     child: TextButton.icon(
                       onPressed: _copyPassword,
                       icon: const Icon(Icons.copy_outlined, size: 16),
-                      label: const Text('复制密码'),
+                      label: Text(appText('复制密码')),
                     ),
                   ),
                 if (_message case final message?)
@@ -617,11 +635,11 @@ class _LoginDialogState extends State<_LoginDialog> {
         actions: [
           TextButton(
             onPressed: _saving ? null : () => Navigator.pop(context),
-            child: const Text('取消'),
+            child: Text(appText('取消')),
           ),
           FilledButton(
             onPressed: canEdit ? _save : null,
-            child: Text(_saving ? '正在保存…' : '保存'),
+            child: Text(_saving ? appText('正在保存…') : appText('保存')),
           ),
         ],
       ),
@@ -688,20 +706,23 @@ class _PasswordSiteIconState extends State<_PasswordSiteIcon> {
   );
 
   @override
-  Widget build(BuildContext context) => FutureBuilder<Uint8List?>(
-    future: _icon,
-    builder: (context, snapshot) {
-      final bytes = snapshot.data;
-      if (snapshot.connectionState != ConnectionState.done || bytes == null) {
-        return _fallback();
-      }
-      return Image.memory(
-        bytes,
-        width: 22,
-        height: 22,
-        excludeFromSemantics: true,
-        errorBuilder: (_, _, _) => _fallback(),
-      );
-    },
-  );
+  Widget build(BuildContext context) {
+    Localizations.maybeLocaleOf(context);
+    return FutureBuilder<Uint8List?>(
+      future: _icon,
+      builder: (context, snapshot) {
+        final bytes = snapshot.data;
+        if (snapshot.connectionState != ConnectionState.done || bytes == null) {
+          return _fallback();
+        }
+        return Image.memory(
+          bytes,
+          width: 22,
+          height: 22,
+          excludeFromSemantics: true,
+          errorBuilder: (_, _, _) => _fallback(),
+        );
+      },
+    );
+  }
 }

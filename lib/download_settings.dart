@@ -13,18 +13,102 @@ bool isValidDownloadDirectory(String path) {
 bool _windowsDirectory(String path) =>
     RegExp(r'^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)').hasMatch(path);
 
+bool isDownloadFolderName(String name) =>
+    name.trim().isNotEmpty &&
+    !name.startsWith('.') &&
+    !name.endsWith('.') &&
+    !RegExp(r'[<>:"/\\|?*\x00-\x1f]').hasMatch(name);
+
+class DownloadFolder {
+  const DownloadFolder({this.relative = '', this.treeUri, this.label});
+
+  final String relative;
+  final String? treeUri;
+  final String? label;
+
+  factory DownloadFolder.fromJson(Object? data) {
+    if (data is! Map) return const DownloadFolder();
+    final relative = data['relative'];
+    final tree = data['treeUri'];
+    final label = data['label'];
+    if (tree is String &&
+        Uri.tryParse(tree)?.scheme == 'content' &&
+        label is String &&
+        label.isNotEmpty) {
+      return DownloadFolder(treeUri: tree, label: label);
+    }
+    return DownloadFolder(
+      relative:
+          relative is String && relative.split('/').every(isDownloadFolderName)
+          ? relative
+          : '',
+    );
+  }
+
+  Map<String, Object?> toJson() => {
+    if (relative.isNotEmpty) 'relative': relative,
+    if (treeUri != null) 'treeUri': treeUri,
+    if (label != null) 'label': label,
+  };
+}
+
+typedef DownloadDirectorySelection = ({
+  DownloadFolder folder,
+  bool publicStorage,
+});
+
 class DownloadSettings {
+  static const androidOptionsFile = 'android-download-options.json';
+  static const androidOptionKeys = {
+    'wifiOnly',
+    'convertHlsToMp4',
+    'notifyOnCompletion',
+    'saveToPublicDownloads',
+    'androidDownloadFolder',
+    'localVideoFolder',
+  };
   const DownloadSettings({
     required this.directory,
     required this.connections,
     this.httpLimitKiB = 0,
     this.taskLimit = 3,
+    this.wifiOnly = false,
+    this.notifyOnCompletion = true,
+    this.saveToPublicDownloads = false,
+    this.folder = const DownloadFolder(),
+    this.localVideoFolder,
   });
 
   final String directory;
   final int connections;
   final int httpLimitKiB;
   final int taskLimit;
+  final bool wifiOnly;
+  final bool notifyOnCompletion;
+  final bool saveToPublicDownloads;
+  final DownloadFolder folder;
+  final DownloadDirectorySelection? localVideoFolder;
+
+  DownloadSettings copyWith({
+    int? connections,
+    int? httpLimitKiB,
+    int? taskLimit,
+    bool? wifiOnly,
+    bool? notifyOnCompletion,
+    bool? saveToPublicDownloads,
+    DownloadFolder? folder,
+    DownloadDirectorySelection? localVideoFolder,
+  }) => DownloadSettings(
+    directory: directory,
+    connections: connections ?? this.connections,
+    httpLimitKiB: httpLimitKiB ?? this.httpLimitKiB,
+    taskLimit: taskLimit ?? this.taskLimit,
+    wifiOnly: wifiOnly ?? this.wifiOnly,
+    notifyOnCompletion: notifyOnCompletion ?? this.notifyOnCompletion,
+    saveToPublicDownloads: saveToPublicDownloads ?? this.saveToPublicDownloads,
+    folder: folder ?? this.folder,
+    localVideoFolder: localVideoFolder ?? this.localVideoFolder,
+  );
 
   factory DownloadSettings.defaults() {
     if (Platform.isAndroid) {
@@ -47,6 +131,7 @@ class DownloadSettings {
     final connections = data['connections'];
     final limit = data['httpLimitKiB'];
     final taskLimit = data['taskLimit'] ?? data['httpTaskLimit'];
+    final localVideo = data['localVideoFolder'];
     return DownloadSettings(
       directory:
           !Platform.isAndroid && directory is String && directory.isNotEmpty
@@ -59,6 +144,16 @@ class DownloadSettings {
       taskLimit: taskLimit is int && taskLimit >= 1 && taskLimit <= 16
           ? taskLimit
           : defaults.taskLimit,
+      wifiOnly: data['wifiOnly'] == true,
+      notifyOnCompletion: data['notifyOnCompletion'] != false,
+      saveToPublicDownloads: data['saveToPublicDownloads'] == true,
+      folder: DownloadFolder.fromJson(data['androidDownloadFolder']),
+      localVideoFolder: localVideo is Map && localVideo['folder'] is Map
+          ? (
+              folder: DownloadFolder.fromJson(localVideo['folder']),
+              publicStorage: localVideo['publicStorage'] == true,
+            )
+          : null,
     );
   }
 
@@ -67,6 +162,15 @@ class DownloadSettings {
     'connections': connections,
     'httpLimitKiB': httpLimitKiB,
     'taskLimit': taskLimit,
+    'wifiOnly': wifiOnly,
+    'notifyOnCompletion': notifyOnCompletion,
+    'saveToPublicDownloads': saveToPublicDownloads,
+    'androidDownloadFolder': folder.toJson(),
+    if (localVideoFolder case final localVideo?)
+      'localVideoFolder': {
+        'folder': localVideo.folder.toJson(),
+        'publicStorage': localVideo.publicStorage,
+      },
   };
 }
 
@@ -94,11 +198,21 @@ class DownloadSettingsStore {
   }
 
   DownloadSettings load() {
-    if (file == null) return _memory ?? DownloadSettings.defaults();
-    if (!file!.existsSync()) return DownloadSettings.defaults();
-    final decoded = jsonDecode(file!.readAsStringSync());
+    final target = file;
+    if (target == null) return _memory ?? DownloadSettings.defaults();
+    final decoded = target.existsSync()
+        ? jsonDecode(target.readAsStringSync())
+        : <String, dynamic>{};
     if (decoded is! Map) throw const FormatException('Invalid settings');
-    return DownloadSettings.fromJson(Map<String, dynamic>.from(decoded));
+    final data = Map<String, dynamic>.from(decoded);
+    if (Platform.isAndroid) {
+      final options = _readForSync(_androidOptions(target));
+      for (final key in DownloadSettings.androidOptionKeys) {
+        data.remove(key);
+        if (options.containsKey(key)) data[key] = options[key];
+      }
+    }
+    return DownloadSettings.fromJson(data);
   }
 
   void save(DownloadSettings settings) {
@@ -114,13 +228,25 @@ class DownloadSettingsStore {
         return;
       }
       // Preserve the other platform's path and any settings this version does
-      // not edit. Android always saves downloads in its own application folder.
+      // not edit. Android keeps its download destination in local options.
       final saved = _readForSync(target);
+      final optionsFile = _androidOptions(target);
+      final options = {
+        for (final key in DownloadSettings.androidOptionKeys)
+          key: data.remove(key),
+      };
       data.remove('directory');
-      _removeAndroidPath(saved);
-      _write(target, {...saved, ...data});
+      final updated = {...saved, ...data};
+      _removeAndroidPath(updated);
+      if (jsonEncode(updated) != jsonEncode(saved)) _write(target, updated);
+      if (jsonEncode(options) != jsonEncode(_readForSync(optionsFile))) {
+        _write(optionsFile, options);
+      }
     });
   }
+
+  File _androidOptions(File target) =>
+      File('${target.parent.path}/${DownloadSettings.androidOptionsFile}');
 
   /// Older Android builds stored their app-specific path in settings.json.
   void migrateAndroidDirectory() {

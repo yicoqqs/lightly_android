@@ -1,6 +1,8 @@
 .dart_tool/
 .flutter-plugins-dependencies
 .idea/
+.DS_Store
+Thumbs.db
 *.iml
 build/
 dist/
@@ -12,4 +14,16 @@ android/key.properties
 android/app/src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java
 *.keystore
 *.jks
+*.pem
+*.key
+*.p12
+*.pfx
+.env
+.env.*
+!.env.example
+*.apk
+*.aab
 *.log
+
+# Local instructions for the owner's test devices.
+/AGENTS.md

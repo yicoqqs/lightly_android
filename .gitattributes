@@ -1,0 +1,7 @@
+*.sh text eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+/android/gradlew text eol=lf
+
+# Keep the vendored filter lists as distributed upstream.
+/android/app/src/main/assets/ad_filter/easylist*.txt -text -whitespace

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'file_icon.dart';
 import 'file_preview_list.dart';
 import 'transfer_format.dart';
+import 'app_language.dart';
 
 typedef BtFileSelection = ({String torrent, List<int> indices});
 
@@ -34,6 +35,7 @@ class _BtFileDialogState extends State<BtFileDialog> {
 
   @override
   Widget build(BuildContext context) {
+    Localizations.maybeLocaleOf(context);
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     return FutureBuilder(
@@ -67,7 +69,7 @@ class _BtFileDialogState extends State<BtFileDialog> {
                         ),
                       ),
                       IconButton(
-                        tooltip: '关闭预览',
+                        tooltip: appText('关闭预览'),
                         onPressed: () => Navigator.pop(context),
                         icon: const Icon(Icons.close),
                       ),
@@ -90,12 +92,12 @@ class _BtFileDialogState extends State<BtFileDialog> {
                             const SizedBox(width: 8),
                             Expanded(
                               child: Text(
-                                '文件列表',
+                                appText('文件列表'),
                                 style: theme.textTheme.titleSmall,
                               ),
                             ),
                             Text(
-                              '${files.length} 项',
+                              appText('{0} 项', [files.length]),
                               style: theme.textTheme.labelMedium,
                             ),
                           ],
@@ -122,7 +124,7 @@ class _BtFileDialogState extends State<BtFileDialog> {
                                   loading
                                       ? widget.loading
                                       : snapshot.error?.toString() ??
-                                            '没有可下载的文件',
+                                            appText('没有可下载的文件'),
                                   textAlign: TextAlign.center,
                                   maxLines: 4,
                                   overflow: TextOverflow.ellipsis,
@@ -147,7 +149,7 @@ class _BtFileDialogState extends State<BtFileDialog> {
                     children: [
                       TextButton(
                         onPressed: () => Navigator.pop(context),
-                        child: const Text('取消'),
+                        child: Text(appText('取消')),
                       ),
                       FilledButton(
                         onPressed: torrent == null || _selected.isEmpty
@@ -156,7 +158,7 @@ class _BtFileDialogState extends State<BtFileDialog> {
                                 torrent: torrent,
                                 indices: _selected.toList()..sort(),
                               )),
-                        child: Text('下载已选文件（${_selected.length}）'),
+                        child: Text(appText('下载已选文件（{0}）', [_selected.length])),
                       ),
                     ],
                   ),
@@ -201,7 +203,7 @@ class _BtFileDialogState extends State<BtFileDialog> {
       subtitle: Text(formatTransferBytes(file['length'] as int)),
       onTap: () => select(!selected),
       trailing: Checkbox(
-        semanticLabel: '选择 $path',
+        semanticLabel: appText('选择 {0}', [path]),
         value: selected,
         onChanged: select,
       ),

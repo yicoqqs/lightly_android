@@ -1,12 +1,13 @@
 import 'package:flutter/material.dart';
 
+import 'lightly_palette.dart';
+import 'app_language.dart';
+
 enum BrowserCommand {
-  back('后退', Icons.arrow_back),
-  reload('刷新', Icons.refresh),
   home('主页', Icons.home_outlined),
   newTab('新建标签页', Icons.add),
-  downloads('打开下载标签页', Icons.download_outlined),
-  menu('浏览器菜单', Icons.more_vert);
+  downloads('打开下载', Icons.download_outlined),
+  menu('网页菜单', Icons.menu_rounded);
 
   const BrowserCommand(this.label, this.icon);
   final String label;
@@ -14,10 +15,10 @@ enum BrowserCommand {
 }
 
 class BrowserChrome {
-  static const surface = Color(0xfff0f7f3);
-  static const ink = Color(0xff173b33);
-  static const accent = Color(0xff00745c);
-  static const outline = Color(0xffd5e6dd);
+  static const surface = LightlyPalette.surfaceLow;
+  static const ink = LightlyPalette.ink;
+  static const accent = LightlyPalette.primary;
+  static const outline = LightlyPalette.outline;
 }
 
 class BrowserActionButton extends StatelessWidget {
@@ -27,71 +28,108 @@ class BrowserActionButton extends StatelessWidget {
     required this.onPressed,
     this.compact = false,
     this.selected,
+    this.badgeCount = 0,
   });
 
   final BrowserCommand command;
   final VoidCallback? onPressed;
   final bool compact;
   final bool? selected;
+  final int badgeCount;
 
   @override
-  Widget build(BuildContext context) => IconButton(
-    tooltip: command.label,
-    visualDensity: compact ? VisualDensity.compact : VisualDensity.standard,
-    color: BrowserChrome.ink,
-    isSelected: selected,
-    style: selected == true
-        ? IconButton.styleFrom(backgroundColor: const Color(0xffc8eee0))
-        : null,
-    icon: Icon(command.icon, size: compact ? 18 : 24),
-    onPressed: onPressed,
-  );
+  Widget build(BuildContext context) {
+    Localizations.maybeLocaleOf(context);
+    final icon = Icon(command.icon, size: compact ? 18 : 24);
+    return IconButton(
+      tooltip: appText(command.label),
+      visualDensity: compact ? VisualDensity.compact : VisualDensity.standard,
+      color: BrowserChrome.ink,
+      isSelected: selected,
+      style: selected == true
+          ? IconButton.styleFrom(
+              backgroundColor: LightlyPalette.primaryContainer,
+            )
+          : null,
+      icon: badgeCount > 0
+          ? Semantics(
+              label: appText('{0} 项未完成下载', [badgeCount]),
+              excludeSemantics: true,
+              child: Badge.count(
+                count: badgeCount,
+                maxCount: 99,
+                backgroundColor: BrowserChrome.accent,
+                textColor: LightlyPalette.colors.onPrimary,
+                child: icon,
+              ),
+            )
+          : icon,
+      onPressed: onPressed,
+    );
+  }
 }
 
 class BrowserAddressField extends StatelessWidget {
   const BrowserAddressField({
     super.key,
     required this.controller,
-    required this.focusNode,
+    this.focusNode,
     required this.onSubmitted,
     this.compact = false,
+    this.inSearchCard = false,
+    this.autofocus = false,
+    this.onActivate,
+    this.inputAction = TextInputAction.go,
     this.leading,
     this.trailing,
   });
 
   final TextEditingController controller;
-  final FocusNode focusNode;
+  final FocusNode? focusNode;
   final ValueChanged<String> onSubmitted;
   final bool compact;
+  final bool inSearchCard;
+  final bool autofocus;
+  final VoidCallback? onActivate;
+  final TextInputAction inputAction;
   final Widget? leading;
   final Widget? trailing;
 
   @override
   Widget build(BuildContext context) {
-    final border = OutlineInputBorder(
-      borderRadius: BorderRadius.circular(24),
-      borderSide: const BorderSide(color: BrowserChrome.outline),
-    );
+    Localizations.maybeLocaleOf(context);
+    final border = inSearchCard
+        ? InputBorder.none
+        : OutlineInputBorder(
+            borderRadius: BorderRadius.circular(24),
+            borderSide: const BorderSide(color: BrowserChrome.outline),
+          );
     return TextField(
       controller: controller,
       focusNode: focusNode,
       onSubmitted: onSubmitted,
+      autofocus: autofocus,
+      onTap: onActivate,
+      readOnly: onActivate != null,
+      canRequestFocus: onActivate == null,
+      enableInteractiveSelection: onActivate == null,
       autocorrect: false,
-      enableSuggestions: false,
-      keyboardType: TextInputType.url,
-      textInputAction: TextInputAction.go,
+      keyboardType: TextInputType.text,
+      textInputAction: inputAction,
       textAlignVertical: TextAlignVertical.center,
       cursorColor: BrowserChrome.accent,
       style: TextStyle(fontSize: compact ? 13 : 15),
       decoration: InputDecoration(
-        hintText: '搜索或输入网址',
+        hintText: appText('搜索或输入网址'),
         hintStyle: TextStyle(
           fontSize: compact ? 13 : 14,
-          color: const Color(0xff486158),
+          color: LightlyPalette.mutedInk,
         ),
         prefixIcon:
             leading ??
-            const Icon(Icons.search, size: 20, color: BrowserChrome.ink),
+            (inSearchCard
+                ? null
+                : const Icon(Icons.search, size: 20, color: BrowserChrome.ink)),
         prefixIconConstraints: compact
             ? const BoxConstraints.tightFor(width: 41)
             : null,
@@ -99,10 +137,12 @@ class BrowserAddressField extends StatelessWidget {
         suffixIconConstraints: compact
             ? const BoxConstraints.tightFor(width: 34, height: 30)
             : null,
-        filled: true,
-        fillColor: const Color(0xfff9fdfb),
+        filled: !inSearchCard,
+        fillColor: LightlyPalette.surface,
         isDense: true,
-        contentPadding: compact
+        contentPadding: inSearchCard
+            ? const EdgeInsets.fromLTRB(8, 14, 8, 14)
+            : compact
             ? const EdgeInsets.only(right: 12)
             : const EdgeInsets.symmetric(vertical: 10),
         enabledBorder: border,

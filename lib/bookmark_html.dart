@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'app_language.dart';
 
 typedef BookmarkHtmlEntry = ({
   String id,
@@ -51,7 +52,7 @@ parseBookmarkHtml(String source) {
     r'<!DOCTYPE\s+NETSCAPE-Bookmark-file-1\s*>',
     caseSensitive: false,
   ).hasMatch(source)) {
-    throw const FormatException('请选择浏览器导出的书签 HTML 文件');
+    throw FormatException(appText('请选择浏览器导出的书签 HTML 文件'));
   }
   final tokens = RegExp(
     r"""<!--[^]*?-->|<(?:(/)?DL\b[^>]*|H3\b[^>]*>([^]*?)</H3\s*|A\s+((?:"[^"]*"|'[^']*'|[^"'<>])*)>([^]*?)</A\s*)>""",

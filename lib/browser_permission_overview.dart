@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'app_language.dart';
 
 class BrowserPermissionOverview extends StatefulWidget {
   const BrowserPermissionOverview({
@@ -49,9 +50,9 @@ class _BrowserPermissionOverviewState extends State<BrowserPermissionOverview> {
         });
       }
     } on PlatformException {
-      if (mounted) setState(() => _error = '无法读取网站权限规则');
+      if (mounted) setState(() => _error = appText('无法读取网站权限规则'));
     } on MissingPluginException {
-      if (mounted) setState(() => _error = '当前版本无法读取网站权限规则');
+      if (mounted) setState(() => _error = appText('当前版本无法读取网站权限规则'));
     }
   }
 
@@ -69,9 +70,9 @@ class _BrowserPermissionOverviewState extends State<BrowserPermissionOverview> {
       });
       if (mounted) await _refresh();
     } on PlatformException {
-      if (mounted) setState(() => _error = '无法撤销此规则，请刷新后重试');
+      if (mounted) setState(() => _error = appText('无法撤销此规则，请刷新后重试'));
     } on MissingPluginException {
-      if (mounted) setState(() => _error = '当前版本无法撤销此规则');
+      if (mounted) setState(() => _error = appText('当前版本无法撤销此规则'));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -84,6 +85,7 @@ class _BrowserPermissionOverviewState extends State<BrowserPermissionOverview> {
 
   @override
   Widget build(BuildContext context) {
+    Localizations.maybeLocaleOf(context);
     final visible =
         (_rules ?? []).where((row) {
           return (_permission.isEmpty || row['permission'] == _permission) &&
@@ -93,14 +95,14 @@ class _BrowserPermissionOverviewState extends State<BrowserPermissionOverview> {
         );
 
     return AlertDialog(
-      title: const Text('网站权限总览'),
+      title: Text(appText('网站权限总览')),
       content: SizedBox(
         width: 540,
         height: 390,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            const Text('撤销规则后，该网站将使用浏览器默认权限。'),
+            Text(appText('撤销规则后，该网站将使用浏览器默认权限。')),
             Wrap(
               spacing: 20,
               children: [
@@ -108,21 +110,27 @@ class _BrowserPermissionOverviewState extends State<BrowserPermissionOverview> {
                   value: _permission,
                   onChanged: (value) => setState(() => _permission = value!),
                   items: [
-                    const DropdownMenuItem(value: '', child: Text('所有权限')),
+                    DropdownMenuItem(value: '', child: Text(appText('所有权限'))),
                     for (final permission in _labels.entries)
                       DropdownMenuItem(
                         value: permission.key,
-                        child: Text(permission.value),
+                        child: Text(appText(permission.value)),
                       ),
                   ],
                 ),
                 DropdownButton<String>(
                   value: _decision,
                   onChanged: (value) => setState(() => _decision = value!),
-                  items: const [
-                    DropdownMenuItem(value: '', child: Text('所有状态')),
-                    DropdownMenuItem(value: 'allow', child: Text('已允许')),
-                    DropdownMenuItem(value: 'block', child: Text('已阻止')),
+                  items: [
+                    DropdownMenuItem(value: '', child: Text(appText('所有状态'))),
+                    DropdownMenuItem(
+                      value: 'allow',
+                      child: Text(appText('已允许')),
+                    ),
+                    DropdownMenuItem(
+                      value: 'block',
+                      child: Text(appText('已阻止')),
+                    ),
                   ],
                 ),
               ],
@@ -136,16 +144,20 @@ class _BrowserPermissionOverviewState extends State<BrowserPermissionOverview> {
               ),
             Expanded(
               child: visible.isEmpty
-                  ? Center(child: Text(_rules == null ? '' : '没有符合条件的权限规则'))
+                  ? Center(
+                      child: Text(_rules == null ? '' : appText('没有符合条件的权限规则')),
+                    )
                   : ListView.builder(
                       itemCount: visible.length,
                       itemBuilder: (_, index) {
                         final row = visible[index];
                         final site = _site(row['pattern'] as String);
-                        final permission = _labels[row['permission']];
+                        final permission = appText(
+                          _labels[row['permission']] ?? '',
+                        );
                         final state = row['decision'] == 'allow'
-                            ? '已允许'
-                            : '已阻止';
+                            ? appText('已允许')
+                            : appText('已阻止');
                         return ListTile(
                           contentPadding: EdgeInsets.zero,
                           title: Text(site),
@@ -154,7 +166,7 @@ class _BrowserPermissionOverviewState extends State<BrowserPermissionOverview> {
                             onPressed: _busy || row['writable'] != true
                                 ? null
                                 : () => _remove(row),
-                            child: const Text('撤销规则'),
+                            child: Text(appText('撤销规则')),
                           ),
                         );
                       },
@@ -164,10 +176,13 @@ class _BrowserPermissionOverviewState extends State<BrowserPermissionOverview> {
         ),
       ),
       actions: [
-        TextButton(onPressed: _busy ? null : _refresh, child: const Text('刷新')),
+        TextButton(
+          onPressed: _busy ? null : _refresh,
+          child: Text(appText('刷新')),
+        ),
         TextButton(
           onPressed: _busy ? null : () => Navigator.pop(context),
-          child: const Text('关闭'),
+          child: Text(appText('关闭')),
         ),
       ],
     );

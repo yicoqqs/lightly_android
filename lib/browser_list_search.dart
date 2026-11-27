@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'app_language.dart';
 
 List<String> browserSearchTerms(String query) => query
     .trim()
@@ -48,50 +49,54 @@ class BrowserListSearch extends StatelessWidget {
   }
 
   @override
-  Widget build(BuildContext context) => CallbackShortcuts(
-    bindings: {
-      if (onMove != null) ...{
-        const SingleActivator(LogicalKeyboardKey.arrowUp): () => onMove!(-1),
-        const SingleActivator(LogicalKeyboardKey.arrowDown): () => onMove!(1),
+  Widget build(BuildContext context) {
+    Localizations.maybeLocaleOf(context);
+    return CallbackShortcuts(
+      bindings: {
+        if (onMove != null) ...{
+          const SingleActivator(LogicalKeyboardKey.arrowUp): () => onMove!(-1),
+          const SingleActivator(LogicalKeyboardKey.arrowDown): () => onMove!(1),
+        },
+        if (onPageMove != null) ...{
+          const SingleActivator(LogicalKeyboardKey.pageUp): () =>
+              onPageMove!(-1),
+          const SingleActivator(LogicalKeyboardKey.pageDown): () =>
+              onPageMove!(1),
+        },
+        if (onMoveToEdge != null) ...{
+          const SingleActivator(LogicalKeyboardKey.home, control: true): () =>
+              onMoveToEdge!(false),
+          const SingleActivator(LogicalKeyboardKey.end, control: true): () =>
+              onMoveToEdge!(true),
+        },
+        const SingleActivator(LogicalKeyboardKey.escape): () {
+          if (controller.text.isEmpty) {
+            onEmptyEscape?.call();
+          } else {
+            _clear();
+          }
+        },
       },
-      if (onPageMove != null) ...{
-        const SingleActivator(LogicalKeyboardKey.pageUp): () => onPageMove!(-1),
-        const SingleActivator(LogicalKeyboardKey.pageDown): () =>
-            onPageMove!(1),
-      },
-      if (onMoveToEdge != null) ...{
-        const SingleActivator(LogicalKeyboardKey.home, control: true): () =>
-            onMoveToEdge!(false),
-        const SingleActivator(LogicalKeyboardKey.end, control: true): () =>
-            onMoveToEdge!(true),
-      },
-      const SingleActivator(LogicalKeyboardKey.escape): () {
-        if (controller.text.isEmpty) {
-          onEmptyEscape?.call();
-        } else {
-          _clear();
-        }
-      },
-    },
-    child: TextField(
-      controller: controller,
-      focusNode: focusNode,
-      autofocus: autofocus,
-      onSubmitted: (_) => onOpenFirst(),
-      onChanged: onChanged,
-      decoration: InputDecoration(
-        hintText: hint,
-        suffixIcon: ValueListenableBuilder<TextEditingValue>(
-          valueListenable: controller,
-          builder: (_, value, _) => value.text.isEmpty
-              ? const SizedBox.shrink()
-              : IconButton(
-                  tooltip: '清除搜索',
-                  onPressed: _clear,
-                  icon: const Icon(Icons.close),
-                ),
+      child: TextField(
+        controller: controller,
+        focusNode: focusNode,
+        autofocus: autofocus,
+        onSubmitted: (_) => onOpenFirst(),
+        onChanged: onChanged,
+        decoration: InputDecoration(
+          hintText: hint,
+          suffixIcon: ValueListenableBuilder<TextEditingValue>(
+            valueListenable: controller,
+            builder: (_, value, _) => value.text.isEmpty
+                ? const SizedBox.shrink()
+                : IconButton(
+                    tooltip: appText('清除搜索'),
+                    onPressed: _clear,
+                    icon: const Icon(Icons.close),
+                  ),
+          ),
         ),
       ),
-    ),
-  );
+    );
+  }
 }

@@ -90,7 +90,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(NavigationDestination, '设置'));
+      await tester.tap(find.text('下载设置'));
       await tester.pumpAndSettle();
       expect(find.text('D:/old-downloads'), findsOneWidget);
       store.save(DownloadSettings.defaults());

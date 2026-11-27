@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'browser_permission_overview.dart';
+import 'app_language.dart';
 
 Uri? siteDataOrigin(String input) {
   final value = input.trim();
@@ -101,14 +102,14 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
       if (mounted) {
         setState(() {
           _loadingSites = false;
-          _status = '无法读取 Cookie 网站列表';
+          _status = appText('无法读取 Cookie 网站列表');
         });
       }
     } on MissingPluginException {
       if (mounted) {
         setState(() {
           _loadingSites = false;
-          _status = '当前版本无法读取 Cookie 网站列表';
+          _status = appText('当前版本无法读取 Cookie 网站列表');
         });
       }
     }
@@ -192,9 +193,9 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
       );
       if (mounted) await _readCookieExceptions();
     } on PlatformException {
-      if (mounted) setState(() => _status = '无法更新此网站的 Cookie 例外');
+      if (mounted) setState(() => _status = appText('无法更新此网站的 Cookie 例外'));
     } on MissingPluginException {
-      if (mounted) setState(() => _status = '当前版本无法更新 Cookie 例外');
+      if (mounted) setState(() => _status = appText('当前版本无法更新 Cookie 例外'));
     } finally {
       if (mounted) setState(() => _working = false);
     }
@@ -208,19 +209,19 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
     }).firstOrNull;
     return ListTile(
       contentPadding: EdgeInsets.zero,
-      title: const Text('第三方 Cookie 例外'),
+      title: Text(appText('第三方 Cookie 例外')),
       subtitle: Text(
         rules == null
-            ? '无法读取例外规则'
+            ? appText('无法读取例外规则')
             : existing == null
-            ? '此网址未单独设置允许例外'
-            : '此网址已单独允许第三方 Cookie',
+            ? appText('此网址未单独设置允许例外')
+            : appText('此网址已单独允许第三方 Cookie'),
       ),
       trailing: TextButton(
         onPressed: _working || !_cookieExceptionsWritable || rules == null
             ? null
             : () => _toggleCookieException(origin, existing),
-        child: Text(existing == null ? '添加允许例外' : '移除例外'),
+        child: Text(existing == null ? appText('添加允许例外') : appText('移除例外')),
       ),
     );
   }
@@ -234,7 +235,7 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
       builder: (context) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
           scrollable: true,
-          title: const Text('清除这个网站的数据？'),
+          title: Text(appText('清除这个网站的数据？')),
           content: SizedBox(
             width: 410,
             child: Column(
@@ -245,15 +246,17 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
                 CheckboxListTile(
                   contentPadding: EdgeInsets.zero,
                   title: const Text('Cookie'),
-                  subtitle: Text('清除 ${origin.host} 的 Cookie，可能会退出网站登录'),
+                  subtitle: Text(
+                    appText('清除 {0} 的 Cookie，可能会退出网站登录', [origin.host]),
+                  ),
                   value: cookies,
                   onChanged: (checked) =>
                       update(() => cookies = checked == true),
                 ),
                 CheckboxListTile(
                   contentPadding: EdgeInsets.zero,
-                  title: const Text('本地存储和离线数据'),
-                  subtitle: const Text('清除此网址的本地存储、数据库和离线缓存'),
+                  title: Text(appText('本地存储和离线数据')),
+                  subtitle: Text(appText('清除此网址的本地存储、数据库和离线缓存')),
                   value: storage,
                   onChanged: (checked) =>
                       update(() => storage = checked == true),
@@ -264,13 +267,13 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(context),
-              child: const Text('取消'),
+              child: Text(appText('取消')),
             ),
             FilledButton(
               onPressed: storage || cookies
                   ? () => Navigator.pop(context, true)
                   : null,
-              child: const Text('清除数据'),
+              child: Text(appText('清除数据')),
             ),
           ],
         ),
@@ -279,7 +282,7 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
     if (!mounted || confirmed != true) return;
     setState(() => _working = true);
     final selections = [
-      if (storage) ('clearSiteStorage', '本地存储和离线数据'),
+      if (storage) ('clearSiteStorage', appText('本地存储和离线数据')),
       if (cookies) ('clearSiteCookies', 'Cookie'),
     ];
     final results = await Future.wait([
@@ -293,7 +296,9 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
     setState(() {
       _working = false;
       if (cookies && results.last) _cookieHosts.remove(origin.host);
-      _status = failed.isEmpty ? '已清除此网站所选的数据' : '未能清除：${failed.join('、')}';
+      _status = failed.isEmpty
+          ? appText('已清除此网站所选的数据')
+          : appText('未能清除：{0}', [failed.join('、')]);
     });
   }
 
@@ -314,9 +319,9 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
       });
       if (mounted) await _readPermissions(origin);
     } on PlatformException {
-      if (mounted) setState(() => _status = '无法更新网站权限');
+      if (mounted) setState(() => _status = appText('无法更新网站权限'));
     } on MissingPluginException {
-      if (mounted) setState(() => _status = '当前版本无法更新网站权限');
+      if (mounted) setState(() => _status = appText('当前版本无法更新网站权限'));
     } finally {
       if (mounted) setState(() => _working = false);
     }
@@ -344,16 +349,18 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
         _arguments(),
       );
     } on PlatformException {
-      if (mounted) setState(() => _status = '请手动打开 Windows 设置 → 系统 → 声音。');
+      if (mounted)
+        setState(() => _status = appText('请手动打开 Windows 设置 → 系统 → 声音。'));
     } on MissingPluginException {
-      if (mounted) setState(() => _status = '请手动打开 Windows 设置 → 系统 → 声音。');
+      if (mounted)
+        setState(() => _status = appText('请手动打开 Windows 设置 → 系统 → 声音。'));
     }
   }
 
   Future<void> _testMicrophone(Uri origin) async {
     setState(() {
       _working = true;
-      _status = '正在检测麦克风…';
+      _status = appText('正在检测麦克风…');
     });
     String? result;
     try {
@@ -369,20 +376,23 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
     setState(() {
       _working = false;
       _status = switch (result?.split(':').first) {
-        'NotFoundError' => '未找到浏览器可用的麦克风。请接入麦克风，并在 Windows 声音设置中选择正确的输入设备。',
-        'NotAllowedError' ||
-        'PermissionDeniedError' => '麦克风访问被拒绝。请检查本站权限，以及 Windows 是否允许桌面应用访问麦克风。',
-        'NotReadableError' ||
-        'TrackStartError' ||
-        'AbortError' => '麦克风无法启动。请在 Windows 声音设置中测试输入，或关闭正在独占麦克风的程序后重试。',
-        'SecurityError' => '当前页面的安全限制阻止了麦克风采集。',
-        'ok' => '麦克风打开成功。如果语音搜索仍失败，请检查网站的语音识别功能。',
-        'PermissionRequired' => '请先将此网站的麦克风权限设为允许。',
-        'Timeout' => '麦克风请求超时，内核没有返回结果。',
-        'OriginChanged' => '网页已切换或不是 HTTPS，请在目标网页重新检测。',
-        'MediaUnavailable' => '当前页面无法使用麦克风采集接口。',
-        'DiagnosticError' || null => '无法运行麦克风检测。',
-        _ => '麦克风未打开：$result',
+        'NotFoundError' => appText(
+          '未找到浏览器可用的麦克风。请接入麦克风，并在 Windows 声音设置中选择正确的输入设备。',
+        ),
+        'NotAllowedError' || 'PermissionDeniedError' => appText(
+          '麦克风访问被拒绝。请检查本站权限，以及 Windows 是否允许桌面应用访问麦克风。',
+        ),
+        'NotReadableError' || 'TrackStartError' || 'AbortError' => appText(
+          '麦克风无法启动。请在 Windows 声音设置中测试输入，或关闭正在独占麦克风的程序后重试。',
+        ),
+        'SecurityError' => appText('当前页面的安全限制阻止了麦克风采集。'),
+        'ok' => appText('麦克风打开成功。如果语音搜索仍失败，请检查网站的语音识别功能。'),
+        'PermissionRequired' => appText('请先将此网站的麦克风权限设为允许。'),
+        'Timeout' => appText('麦克风请求超时，内核没有返回结果。'),
+        'OriginChanged' => appText('网页已切换或不是 HTTPS，请在目标网页重新检测。'),
+        'MediaUnavailable' => appText('当前页面无法使用麦克风采集接口。'),
+        'DiagnosticError' || null => appText('无法运行麦克风检测。'),
+        _ => appText('麦克风未打开：{0}', [result]),
       };
     });
     await _loadAudioInput();
@@ -395,7 +405,7 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
     if (!mounted) return;
     setState(() {
       _working = false;
-      _status = done ? '已重置网站权限' : '无法重置网站权限';
+      _status = done ? appText('已重置网站权限') : appText('无法重置网站权限');
     });
   }
 
@@ -415,9 +425,9 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
       children: [
         TextField(
           controller: _search,
-          decoration: const InputDecoration(
+          decoration: InputDecoration(
             prefixIcon: Icon(Icons.search),
-            labelText: '搜索网站或输入网址',
+            labelText: appText('搜索网站或输入网址'),
           ),
           onChanged: (_) => setState(() {}),
           onSubmitted: (value) {
@@ -431,7 +441,7 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
             alignment: Alignment.centerLeft,
             child: TextButton.icon(
               icon: const Icon(Icons.shield_outlined),
-              label: const Text('网站权限总览'),
+              label: Text(appText('网站权限总览')),
               onPressed: () => showDialog<void>(
                 context: context,
                 useRootNavigator: false,
@@ -442,17 +452,17 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
               ),
             ),
           ),
-        const Text('显示有 Cookie 的网站和浏览历史中出现的网站。'),
+        Text(appText('显示有 Cookie 的网站和浏览历史中出现的网站。')),
         if (_loadingSites) const LinearProgressIndicator(),
         if (direct != null && !_sites.containsKey(direct.origin))
           ListTile(
             leading: const Icon(Icons.language),
-            title: Text('管理 ${direct.origin}'),
+            title: Text(appText('管理 {0}', [direct.origin])),
             onTap: () => _select(direct),
           ),
         Expanded(
           child: sites.isEmpty
-              ? const Center(child: Text('没有匹配的网站'))
+              ? Center(child: Text(appText('没有匹配的网站')))
               : ListView.builder(
                   itemCount: sites.length,
                   itemBuilder: (_, index) {
@@ -483,7 +493,7 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
             title: Text(origin.origin),
             trailing: FilledButton(
               onPressed: _working ? null : () => _clear(origin),
-              child: const Text('清除网站数据'),
+              child: Text(appText('清除网站数据')),
             ),
           ),
           if (_working) const LinearProgressIndicator(),
@@ -509,10 +519,10 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
                   : Icons.info_outline,
             ),
             title: Text(switch (widget.connection) {
-              'encrypted' => '连接已加密',
-              'unencrypted' => '连接未加密（HTTP）',
-              'warning' => '连接存在安全问题',
-              _ => '无法确认连接状态',
+              'encrypted' => appText('连接已加密'),
+              'unencrypted' => appText('连接未加密（HTTP）'),
+              'warning' => appText('连接存在安全问题'),
+              _ => appText('无法确认连接状态'),
             }),
           ),
         const SizedBox(height: 8),
@@ -520,23 +530,25 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
             child: Text(switch (_audioInput?['status']) {
-              'present' => 'Windows 默认输入：${_audioInput?['name'] ?? '已检测到设备'}',
-              'missing' => 'Windows 没有默认输入设备',
+              'present' => appText('Windows 默认输入：{0}', [
+                _audioInput?['name'] ?? appText('已检测到设备'),
+              ]),
+              'missing' => appText('Windows 没有默认输入设备'),
               _ =>
                 _audioInput == null
-                    ? '正在读取 Windows 默认输入…'
-                    : '无法读取 Windows 默认输入设备',
+                    ? appText('正在读取 Windows 默认输入…')
+                    : appText('无法读取 Windows 默认输入设备'),
             }),
           ),
         if (_working || _permissions == null) const LinearProgressIndicator(),
         for (final entry in labels.entries)
           ListTile(
             contentPadding: EdgeInsets.zero,
-            title: Text(entry.value),
+            title: Text(appText(entry.value)),
             trailing: PopupMenuButton<String>(
               enabled:
                   !_working && _permissions?.containsKey(entry.key) == true,
-              tooltip: '修改${entry.value}权限',
+              tooltip: appText('修改{0}权限', [appText(entry.value)]),
               position: PopupMenuPosition.under,
               offset: const Offset(0, 4),
               constraints: const BoxConstraints(minWidth: 160),
@@ -551,10 +563,10 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
               ),
               onSelected: (value) => _setPermission(origin, entry.key, value),
               itemBuilder: (_) => [
-                for (final (value, label) in const [
-                  ('allow', '允许'),
-                  ('block', '阻止'),
-                  ('default', '恢复默认'),
+                for (final (value, label) in [
+                  ('allow', appText('允许')),
+                  ('block', appText('阻止')),
+                  ('default', appText('恢复默认')),
                 ])
                   CheckedPopupMenuItem<String>(
                     value: value,
@@ -565,7 +577,7 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text(values[_permissions?[entry.key]] ?? '—'),
+                  Text(appText(values[_permissions?[entry.key]] ?? '—')),
                   const Icon(Icons.arrow_drop_down),
                 ],
               ),
@@ -580,20 +592,20 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
               OutlinedButton.icon(
                 onPressed: _working ? null : () => _testMicrophone(origin),
                 icon: const Icon(Icons.mic_none),
-                label: const Text('检测麦克风'),
+                label: Text(appText('检测麦克风')),
               ),
             if (widget.currentOrigin == origin)
               TextButton(
                 onPressed: _openWindowsSoundSettings,
-                child: const Text('打开 Windows 声音设置'),
+                child: Text(appText('打开 Windows 声音设置')),
               ),
             OutlinedButton(
               onPressed: _working ? null : () => _resetPermissions(origin),
-              child: const Text('重置权限'),
+              child: Text(appText('重置权限')),
             ),
             FilledButton(
               onPressed: _working ? null : () => _clear(origin),
-              child: const Text('清除网站数据'),
+              child: Text(appText('清除网站数据')),
             ),
           ],
         ),
@@ -603,13 +615,14 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
 
   @override
   Widget build(BuildContext context) {
+    Localizations.maybeLocaleOf(context);
     final selected = _selected;
     return AlertDialog(
       title: Row(
         children: [
           if (selected != null && widget.currentOrigin == null)
             IconButton(
-              tooltip: '返回网站列表',
+              tooltip: appText('返回网站列表'),
               onPressed: _working
                   ? null
                   : () => setState(() {
@@ -621,12 +634,12 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
           Flexible(
             child: Text(
               widget.currentOrigin != null
-                  ? '当前网站'
+                  ? appText('当前网站')
                   : widget.clearOnly
-                  ? '按网站清除浏览数据'
+                  ? appText('按网站清除浏览数据')
                   : selected == null
-                  ? '网站数据管理'
-                  : '网站数据与权限',
+                  ? appText('网站数据管理')
+                  : appText('网站数据与权限'),
             ),
           ),
         ],
@@ -651,11 +664,11 @@ class _BrowserSiteDataDialogState extends State<BrowserSiteDataDialog> {
         if (widget.onOpenAdvanced != null)
           TextButton(
             onPressed: _working ? null : widget.onOpenAdvanced,
-            child: const Text('更多网站设置'),
+            child: Text(appText('更多网站设置')),
           ),
         TextButton(
           onPressed: _working ? null : () => Navigator.pop(context),
-          child: const Text('关闭'),
+          child: Text(appText('关闭')),
         ),
       ],
     );

@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'app_language.dart';
 
 class BilibiliLink {
   const BilibiliLink(this.uri, this.id, this.page);
@@ -79,7 +80,7 @@ class BilibiliVideo {
   static BilibiliVideo fromJson(Map<String, dynamic> data, int page) {
     final id = data['bvid'];
     if (id is! String || !RegExp(r'^BV[A-Za-z0-9]{10}$').hasMatch(id)) {
-      throw const FormatException('B 站没有返回有效的作品编号');
+      throw FormatException(appText('B 站没有返回有效的作品编号'));
     }
     final parts = <BilibiliPart>[];
     for (final row in data['pages'] as List? ?? const []) {
@@ -95,7 +96,7 @@ class BilibiliVideo {
     if (data['cid'] case final int cid when cid > 0 && parts.isEmpty) {
       parts.add((cid: cid, index: 1, title: ''));
     }
-    if (parts.isEmpty) throw const FormatException('找不到可用的视频分 P');
+    if (parts.isEmpty) throw FormatException(appText('找不到可用的视频分 P'));
     final title = data['title'] as String?;
     return BilibiliVideo(
       id,
@@ -137,14 +138,14 @@ class BilibiliClient {
       if (!response.isRedirect || location == null) break;
       final redirect = link.uri.resolve(location);
       if (BilibiliLink.isUnsupportedWork(redirect)) {
-        throw const FormatException('当前支持普通 B 站视频，番剧和课程暂未接入');
+        throw FormatException(appText('当前支持普通 B 站视频，番剧和课程暂未接入'));
       }
       final next = BilibiliLink.parse(redirect.toString());
       if (next == null) break;
       link = next;
     }
     if (link.id != null) return link;
-    throw const FormatException('无法展开 B 站短链，请尝试完整作品链接');
+    throw FormatException(appText('无法展开 B 站短链，请尝试完整作品链接'));
   }
 
   Future<Map<String, dynamic>> _api(
@@ -153,10 +154,12 @@ class BilibiliClient {
   ) async {
     final response = await _get(Uri.https('api.bilibili.com', path, query));
     if (response.statusCode == 412) {
-      throw const FormatException('B 站暂时拒绝解析请求，请稍后重试');
+      throw FormatException(appText('B 站暂时拒绝解析请求，请稍后重试'));
     }
     if (response.statusCode != 200) {
-      throw FormatException('B 站请求失败（HTTP ${response.statusCode}）');
+      throw FormatException(
+        appText('B 站请求失败（HTTP {0}）', [response.statusCode]),
+      );
     }
     final text = await response
         .transform(utf8.decoder)
@@ -165,7 +168,9 @@ class BilibiliClient {
     final data = jsonDecode(text) as Map<String, dynamic>;
     if (data['code'] != 0 || data['data'] is! Map<String, dynamic>) {
       throw FormatException(
-        'B 站暂未返回可用数据：${data['message'] ?? data['code'] ?? '未知错误'}',
+        appText('B 站暂未返回可用数据：{0}', [
+          data['message'] ?? data['code'] ?? appText('未知错误'),
+        ]),
       );
     }
     return data['data'] as Map<String, dynamic>;
@@ -187,7 +192,7 @@ class BilibiliClient {
     final data = await _api('/x/web-interface/nav', {});
     final name = data['uname'];
     if (data['isLogin'] != true || name is! String || name.trim().isEmpty) {
-      throw const FormatException('B 站登录未生效，请重新登录');
+      throw FormatException(appText('B 站登录未生效，请重新登录'));
     }
     return name;
   }
@@ -272,7 +277,7 @@ class BilibiliClient {
 
   static void _rejectPreview(Map<String, dynamic> data) {
     if (data['is_preview'] == 1 || data['is_preview'] == true) {
-      throw const FormatException('B 站只提供试看，无法下载完整视频');
+      throw FormatException(appText('B 站只提供试看，无法下载完整视频'));
     }
   }
 
@@ -280,12 +285,13 @@ class BilibiliClient {
     _rejectPreview(data);
     final items = data['durl'] as List?;
     if (items == null || items.isEmpty) {
-      throw const FormatException('B 站未返回公开视频直链，作品可能需要登录或购买');
+      throw FormatException(appText('B 站未返回公开视频直链，作品可能需要登录或购买'));
     }
-    if (items.length != 1) throw const FormatException('该作品只提供多段视频，暂无法保存为单个文件');
+    if (items.length != 1)
+      throw FormatException(appText('该作品只提供多段视频，暂无法保存为单个文件'));
     final item = items.single as Map;
     final url = _trackUrl(item, item['url']);
-    if (url == null) throw const FormatException('B 站返回了不支持的媒体地址');
+    if (url == null) throw FormatException(appText('B 站返回了不支持的媒体地址'));
     final quality = data['quality'] as int? ?? 0;
     final offered = <int, String>{};
     final restricted = <int>{};
@@ -353,15 +359,15 @@ class BilibiliClient {
     16 => '360P',
     32 => '480P',
     64 => '720P',
-    74 => '720P 60帧',
+    74 => appText('720P 60帧'),
     80 => '1080P',
-    112 => '1080P 高码率',
-    116 => '1080P 60帧',
+    112 => appText('1080P 高码率'),
+    116 => appText('1080P 60帧'),
     120 => '4K',
     125 => 'HDR',
-    126 => '杜比视界',
+    126 => appText('杜比视界'),
     127 => '8K',
-    _ => '当前可用画质',
+    _ => appText('当前可用画质'),
   };
 
   void close() => _http.close(force: true);

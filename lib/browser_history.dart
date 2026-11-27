@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 
 import 'bookmark_store.dart';
 import 'browser_list_search.dart';
+import 'app_language.dart';
 
 typedef BrowserVisit = ({String url, String title, DateTime time});
 
@@ -166,15 +167,20 @@ class _BrowserHistoryPageState extends State<BrowserHistoryPage> {
   }
 
   @override
-  Widget build(BuildContext context) =>
-      ListenableBuilder(listenable: widget.history, builder: _buildHistory);
+  Widget build(BuildContext context) {
+    Localizations.maybeLocaleOf(context);
+    return ListenableBuilder(
+      listenable: widget.history,
+      builder: _buildHistory,
+    );
+  }
 
   Future<void> _removeVisit(BrowserVisit visit) async {
     final history = widget.history;
     final messenger = ScaffoldMessenger.of(context);
     void showSaveError() {
       if (!messenger.mounted) return;
-      messenger.showSnackBar(const SnackBar(content: Text('无法保存浏览历史')));
+      messenger.showSnackBar(SnackBar(content: Text(appText('无法保存浏览历史'))));
     }
 
     try {
@@ -182,9 +188,9 @@ class _BrowserHistoryPageState extends State<BrowserHistoryPage> {
       if (removed == null || !mounted || !messenger.mounted) return;
       messenger.showSnackBar(
         SnackBar(
-          content: const Text('已删除一条浏览记录'),
+          content: Text(appText('已删除一条浏览记录')),
           action: SnackBarAction(
-            label: '撤销',
+            label: appText('撤销'),
             onPressed: () async {
               try {
                 await history.restore(removed);
@@ -219,9 +225,9 @@ class _BrowserHistoryPageState extends State<BrowserHistoryPage> {
         initialDateRange: customDates != null && !customDates.end.isAfter(today)
             ? customDates
             : null,
-        helpText: '选择浏览历史日期',
-        cancelText: '取消',
-        saveText: '应用',
+        helpText: appText('选择浏览历史日期'),
+        cancelText: appText('取消'),
+        saveText: appText('应用'),
       );
       if (!mounted || selected == null) return;
       setState(() {
@@ -242,8 +248,8 @@ class _BrowserHistoryPageState extends State<BrowserHistoryPage> {
     final today = DateUtils.dateOnly(DateTime.now());
     final yesterday = DateTime(today.year, today.month, today.day - 1);
     String dayLabel(DateTime day) {
-      if (day == today) return '今天';
-      if (day == yesterday) return '昨天';
+      if (day == today) return appText('今天');
+      if (day == yesterday) return appText('昨天');
       return day.year == today.year
           ? dates.formatMediumDate(day)
           : dates.formatShortDate(day);
@@ -264,9 +270,9 @@ class _BrowserHistoryPageState extends State<BrowserHistoryPage> {
         : today;
     final isFiltered = query.isNotEmpty || firstDay != null;
     final dateLabel = switch (_dateFilter) {
-      _HistoryDateFilter.all => '全部时间',
-      _HistoryDateFilter.today => '今天',
-      _HistoryDateFilter.week => '最近 7 天',
+      _HistoryDateFilter.all => appText('全部时间'),
+      _HistoryDateFilter.today => appText('今天'),
+      _HistoryDateFilter.week => appText('最近 7 天'),
       _HistoryDateFilter.custom =>
         '${dates.formatShortDate(firstDay!)} – ${dates.formatShortDate(lastDay)}',
     };
@@ -279,10 +285,16 @@ class _BrowserHistoryPageState extends State<BrowserHistoryPage> {
       }
       if (terms.isEmpty) return true;
       final isoDate = day.toIso8601String().split('T').first;
-      final monthDay = '${day.month}月${day.day}日';
+      final monthDay = appText('{0}月{1}日', [day.month, day.day]);
       return matchesBrowserSearch(
         terms,
-        '${visit.title} ${dayLabel(day)} $isoDate ${day.year}年$monthDay',
+        appText('{0} {1} {2} {3}年{4}', [
+          visit.title,
+          dayLabel(day),
+          isoDate,
+          day.year,
+          monthDay,
+        ]),
         visit.url,
       );
     }).toList();
@@ -317,7 +329,7 @@ class _BrowserHistoryPageState extends State<BrowserHistoryPage> {
               });
               WidgetsBinding.instance.ensureVisualUpdate();
             },
-            hint: '搜索标题、网址或日期',
+            hint: appText('搜索标题、网址或日期'),
             onChanged: (value) =>
                 setState(() => query = value.trim().toLowerCase()),
           ),
@@ -326,25 +338,25 @@ class _BrowserHistoryPageState extends State<BrowserHistoryPage> {
             child: Row(
               children: [
                 PopupMenuButton<_HistoryDateFilter>(
-                  tooltip: '筛选日期',
+                  tooltip: appText('筛选日期'),
                   initialValue: _dateFilter,
                   onSelected: _selectDateFilter,
-                  itemBuilder: (_) => const [
+                  itemBuilder: (_) => [
                     PopupMenuItem(
                       value: _HistoryDateFilter.all,
-                      child: Text('全部时间'),
+                      child: Text(appText('全部时间')),
                     ),
                     PopupMenuItem(
                       value: _HistoryDateFilter.today,
-                      child: Text('今天'),
+                      child: Text(appText('今天')),
                     ),
                     PopupMenuItem(
                       value: _HistoryDateFilter.week,
-                      child: Text('最近 7 天'),
+                      child: Text(appText('最近 7 天')),
                     ),
                     PopupMenuItem(
                       value: _HistoryDateFilter.custom,
-                      child: Text('自定义日期…'),
+                      child: Text(appText('自定义日期…')),
                     ),
                   ],
                   child: Padding(
@@ -368,7 +380,7 @@ class _BrowserHistoryPageState extends State<BrowserHistoryPage> {
                     child: Semantics(
                       liveRegion: true,
                       child: Text(
-                        '找到 ${visits.length} 条记录',
+                        appText('找到 {0} 条记录', [visits.length]),
                         textAlign: TextAlign.end,
                         style: theme.textTheme.bodySmall?.copyWith(
                           color: colors.onSurfaceVariant,
@@ -392,7 +404,7 @@ class _BrowserHistoryPageState extends State<BrowserHistoryPage> {
                         ),
                         const SizedBox(height: 12),
                         Text(
-                          isFiltered ? '没有匹配的记录' : '还没有浏览记录',
+                          isFiltered ? appText('没有匹配的记录') : appText('还没有浏览记录'),
                           style: theme.textTheme.bodyMedium?.copyWith(
                             color: colors.onSurfaceVariant,
                           ),
@@ -449,7 +461,7 @@ class _BrowserHistoryPageState extends State<BrowserHistoryPage> {
                   ),
                   const SizedBox(width: 6),
                   Text(
-                    '清除浏览历史',
+                    appText('清除浏览历史'),
                     style: theme.textTheme.labelLarge?.copyWith(
                       color: history.visits.isEmpty
                           ? theme.disabledColor
@@ -459,31 +471,35 @@ class _BrowserHistoryPageState extends State<BrowserHistoryPage> {
                 ],
               ),
             ),
-            itemBuilder: (_) => const [
-              PopupMenuItem(value: 1, child: Text('最近 1 小时')),
-              PopupMenuItem(value: 24, child: Text('最近 24 小时')),
-              PopupMenuItem(value: 168, child: Text('最近 7 天')),
-              PopupMenuItem(value: 0, child: Text('全部历史')),
+            itemBuilder: (_) => [
+              PopupMenuItem(value: 1, child: Text(appText('最近 1 小时'))),
+              PopupMenuItem(value: 24, child: Text(appText('最近 24 小时'))),
+              PopupMenuItem(value: 168, child: Text(appText('最近 7 天'))),
+              PopupMenuItem(value: 0, child: Text(appText('全部历史'))),
             ],
             onSelected: (hours) async {
               final confirmed = await showDialog<bool>(
                 context: context,
                 useRootNavigator: false,
                 builder: (dialogContext) => AlertDialog(
-                  title: const Text('清除浏览历史？'),
+                  title: Text(appText('清除浏览历史？')),
                   content: Text(
                     hours == 0
-                        ? '将删除全部浏览历史。'
-                        : '将删除最近 ${hours == 168 ? '7 天' : '$hours 小时'}的浏览历史。',
+                        ? appText('将删除全部浏览历史。')
+                        : appText('将删除最近 {0}的浏览历史。', [
+                            hours == 168
+                                ? appText('7 天')
+                                : appText('{0} 小时', [hours]),
+                          ]),
                   ),
                   actions: [
                     TextButton(
                       onPressed: () => Navigator.pop(dialogContext, false),
-                      child: const Text('取消'),
+                      child: Text(appText('取消')),
                     ),
                     FilledButton(
                       onPressed: () => Navigator.pop(dialogContext, true),
-                      child: const Text('清除'),
+                      child: Text(appText('清除')),
                     ),
                   ],
                 ),
@@ -500,7 +516,7 @@ class _BrowserHistoryPageState extends State<BrowserHistoryPage> {
                 if (context.mounted) {
                   ScaffoldMessenger.of(
                     context,
-                  ).showSnackBar(const SnackBar(content: Text('无法保存浏览历史')));
+                  ).showSnackBar(SnackBar(content: Text(appText('无法保存浏览历史'))));
                 }
               }
             },
@@ -535,7 +551,7 @@ class _BrowserHistoryPageState extends State<BrowserHistoryPage> {
                       text: label,
                       children: [
                         TextSpan(
-                          text: ' · ${end - start} 条',
+                          text: appText(' · {0} 条', [end - start]),
                           style: theme.textTheme.bodySmall,
                         ),
                       ],
@@ -649,7 +665,7 @@ class _BrowserHistoryPageState extends State<BrowserHistoryPage> {
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             IconButton(
-                              tooltip: '复制网址',
+                              tooltip: appText('复制网址'),
                               icon: const Icon(Icons.copy_outlined, size: 18),
                               onPressed: () async {
                                 await Clipboard.setData(
@@ -657,13 +673,13 @@ class _BrowserHistoryPageState extends State<BrowserHistoryPage> {
                                 );
                                 if (context.mounted) {
                                   ScaffoldMessenger.of(context).showSnackBar(
-                                    const SnackBar(content: Text('已复制网址')),
+                                    SnackBar(content: Text(appText('已复制网址'))),
                                   );
                                 }
                               },
                             ),
                             IconButton(
-                              tooltip: '删除此记录',
+                              tooltip: appText('删除此记录'),
                               icon: const Icon(Icons.delete_outline, size: 18),
                               onPressed: () => _removeVisit(visit),
                             ),
@@ -704,13 +720,16 @@ class _HistoryActionVisibilityState extends State<_HistoryActionVisibility> {
   bool _hasFocus = false;
 
   @override
-  Widget build(BuildContext context) => MouseRegion(
-    onEnter: (_) => setState(() => _hovering = true),
-    onExit: (_) => setState(() => _hovering = false),
-    child: Focus(
-      canRequestFocus: false,
-      onFocusChange: (focused) => setState(() => _hasFocus = focused),
-      child: widget.builder(context, _hovering || _hasFocus),
-    ),
-  );
+  Widget build(BuildContext context) {
+    Localizations.maybeLocaleOf(context);
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hovering = true),
+      onExit: (_) => setState(() => _hovering = false),
+      child: Focus(
+        canRequestFocus: false,
+        onFocusChange: (focused) => setState(() => _hasFocus = focused),
+        child: widget.builder(context, _hovering || _hasFocus),
+      ),
+    );
+  }
 }

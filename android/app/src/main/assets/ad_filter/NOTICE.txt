@@ -1,0 +1,10 @@
+Bundled filter subscriptions
+
+EasyList contributors — https://easylist.to/easylist/easylist.txt
+EasyList China contributors — https://easylist-downloads.adblockplus.org/easylistchina.txt
+
+The two subscriptions are bundled unmodified, including their source and
+version headers. See https://easylist.to/pages/licence.html and
+CC-BY-SA-3.0.txt for the Creative Commons Attribution-ShareAlike 3.0
+license under which they are redistributed. The browser consumes only the
+network and CSS rule types supported by its parser.

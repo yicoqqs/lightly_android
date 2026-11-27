@@ -2,6 +2,8 @@ import 'dart:convert';
 
 import 'browser_sync_merge.dart';
 import 'browser_sync_state.dart';
+import 'quark_session_sync.dart';
+import 'app_language.dart';
 
 class SyncConflictOption {
   const SyncConflictOption({
@@ -51,7 +53,7 @@ class SyncConflictReview {
       final options = <SyncConflictOption>[
         SyncConflictOption(
           id: 'local',
-          label: '保留本机',
+          label: appText('保留本机'),
           summary: _summary(path, here),
         ),
       ];
@@ -70,15 +72,18 @@ class SyncConflictReview {
         );
         final author = version['author'] as String;
         final origin = author == 'legacy'
-            ? '旧版数据'
+            ? appText('旧版数据')
             : author == device
-            ? '此设备已上传版本'
-            : '设备 ${author.substring(0, 8)}';
+            ? appText('此设备已上传版本')
+            : appText('设备 {0}', [author.substring(0, 8)]);
         available[id] = value;
         options.add(
           SyncConflictOption(
             id: id,
-            label: '$origin · 第 ${(version['clock'] as Map)[author]} 版',
+            label: appText('{0} · 第 {1} 版', [
+              origin,
+              (version['clock'] as Map)[author],
+            ]),
             summary: _summary(path, value),
           ),
         );
@@ -139,57 +144,75 @@ class SyncConflictReview {
 
   static String _safe(Object? value) {
     final text = '$value'
-        .replaceAll('\u0000', '书签顶层')
+        .replaceAll('\u0000', appText('书签顶层'))
         .replaceAll(RegExp(r'[\x00-\x08\x0b\x0c\x0e-\x1f]'), '');
     return text.length > 240 ? '${text.substring(0, 240)}…' : text;
   }
 
   static String _title(List<String> path) {
-    if (path.first.startsWith('login:')) return '登录账号';
-    if (path.first == 'file:bookmarks-bar.json') return '设置 · 显示书签栏';
+    if (path.first == quarkSessionSyncKey) return appText('网盘登录会话');
+    if (path.first.startsWith('login:')) return appText('登录账号');
+    if (path.first == 'file:bookmarks-bar.json') return appText('设置 · 显示书签栏');
     if (path.first == 'file:bookmarks.json') {
       return switch (path.length > 1 ? path[1] : '') {
-        'entries' => '书签',
-        'folders' => '书签文件夹',
-        'order' => '书签排序',
-        'metadata' => '书签设置 · ${_labels[path.last] ?? _safe(path.last)}',
-        _ => '书签',
+        'entries' => appText('书签'),
+        'folders' => appText('书签文件夹'),
+        'order' => appText('书签排序'),
+        'metadata' => appText('书签设置 · {0}', [
+          appText(_labels[path.last] ?? _safe(path.last)),
+        ]),
+        _ => appText('书签'),
       };
     }
-    return '设置 · ${_labels[path.last] ?? _safe(path.last)}';
+    return appText('设置 · {0}', [
+      appText(_labels[path.last] ?? _safe(path.last)),
+    ]);
   }
 
   static String _subtitle(List<String> path) {
+    if (path.first == quarkSessionSyncKey) return appText('夸克网盘');
     if (path.first.startsWith('login:')) {
       final account = jsonDecode(path.first.substring(6)) as List;
-      return '${_safe(account[0])} · ${account[1] == '' ? '未填写用户名' : _safe(account[1])}';
+      return '${_safe(account[0])} · ${account[1] == '' ? appText('未填写用户名') : _safe(account[1])}';
     }
     if (path.first == 'file:bookmarks.json' && path.length == 3) {
-      return path.last.isEmpty ? '书签栏' : _safe(path.last);
+      return path.last.isEmpty ? appText('书签栏') : _safe(path.last);
     }
-    return path.first == 'file:settings.json' ? '下载设置' : '浏览器设置';
+    return path.first == 'file:settings.json'
+        ? appText('下载设置')
+        : appText('浏览器设置');
   }
 
   static String _summary(List<String> path, Map value) {
-    if (value['deleted'] == true) return '已删除';
+    if (value['deleted'] == true) return appText('已删除');
+    if (path.first == quarkSessionSyncKey) {
+      final account = value['value'];
+      final nickname = account is Map ? account['nickname'] : null;
+      return nickname is String
+          ? appText('{0}（会话内容已隐藏）', [_safe(nickname)])
+          : appText('已保存的会话（内容已隐藏）');
+    }
     if (path.first.startsWith('login:') ||
         RegExp(
           r'password|token|secret|key',
           caseSensitive: false,
         ).hasMatch(path.last)) {
-      return '已保存的凭据（内容已隐藏）';
+      return appText('已保存的凭据（内容已隐藏）');
     }
     final item = value['value'];
     if (path.length == 3 &&
         path.first == 'file:bookmarks.json' &&
         path[1] == 'entries' &&
         item is Map) {
-      return '标题：${_safe(item['title'])}\n文件夹：${_safe(item['location'])}';
+      return appText('标题：{0}\n文件夹：{1}', [
+        _safe(item['title']),
+        _safe(item['location']),
+      ]);
     }
-    if (item is bool) return item ? '开启 / 存在' : '关闭';
-    if (item is List) return '排序包含 ${item.length} 项';
-    if (item is Map) return '包含 ${item.length} 项内容';
-    if (item == null) return '未设置';
+    if (item is bool) return item ? appText('开启 / 存在') : appText('关闭');
+    if (item is List) return appText('排序包含 {0} 项', [item.length]);
+    if (item is Map) return appText('包含 {0} 项内容', [item.length]);
+    if (item == null) return appText('未设置');
     return _safe(item);
   }
 }

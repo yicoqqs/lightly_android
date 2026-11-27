@@ -1,13 +1,16 @@
 name: lightly_android
 description: Standalone mobile browser and download manager.
 publish_to: none
-version: 0.1.0+1
+version: 0.1.40+41
 environment:
   sdk: '>=3.10.0 <4.0.0'
 dependencies:
   cryptography: ^2.9.0
   flutter:
     sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  xml: 6.6.1
 dev_dependencies:
   flutter_lints: ^4.0.0
   flutter_test:
@@ -18,4 +21,5 @@ flutter:
     - pubspec.yaml
     - assets/red-pony-swallow.png
     - assets/file-icons/
+    - assets/search-engines/
     - assets/douyin_video.js

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'browser_site_data.dart';
+import 'app_language.dart';
 
 class BrowserPrivacySettingsDialog extends StatefulWidget {
   const BrowserPrivacySettingsDialog({
@@ -66,9 +67,9 @@ class _BrowserPrivacySettingsDialogState
       if (mounted && method == 'setCookieException') _site.clear();
       if (mounted) await _load();
     } on PlatformException {
-      if (mounted) setState(() => _error = '无法保存此设置');
+      if (mounted) setState(() => _error = appText('无法保存此设置'));
     } on MissingPluginException {
-      if (mounted) setState(() => _error = '当前版本无法保存此设置');
+      if (mounted) setState(() => _error = appText('当前版本无法保存此设置'));
     } finally {
       if (mounted) setState(() => _working = false);
     }
@@ -77,7 +78,7 @@ class _BrowserPrivacySettingsDialogState
   void _addSite() {
     final origin = siteDataOrigin(_site.text);
     if (origin == null) {
-      setState(() => _error = '请输入有效的 HTTP 或 HTTPS 网址');
+      setState(() => _error = appText('请输入有效的 HTTP 或 HTTPS 网址'));
       return;
     }
     _save('setCookieException', {'site': origin.origin});
@@ -85,6 +86,7 @@ class _BrowserPrivacySettingsDialogState
 
   @override
   Widget build(BuildContext context) {
+    Localizations.maybeLocaleOf(context);
     final key = widget.cookies ? 'blockThirdParty' : 'httpsOnly';
     final writable = widget.cookies ? 'cookieWritable' : 'httpsWritable';
     final enabled = _settings?[key] as bool?;
@@ -96,7 +98,7 @@ class _BrowserPrivacySettingsDialogState
           ?..sort();
     return AlertDialog(
       scrollable: true,
-      title: Text(widget.cookies ? '第三方 Cookie' : '安全'),
+      title: Text(widget.cookies ? appText('第三方 Cookie') : appText('安全')),
       content: SizedBox(
         width: 480,
         child: Column(
@@ -105,15 +107,19 @@ class _BrowserPrivacySettingsDialogState
           children: [
             if (_settings == null || _working) const LinearProgressIndicator(),
             if (_settings != null && enabled == null)
-              const Text('当前浏览器内核未提供这项设置。'),
+              Text(appText('当前浏览器内核未提供这项设置。')),
             if (enabled != null)
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
-                title: Text(widget.cookies ? '阻止第三方 Cookie' : '始终优先使用 HTTPS'),
+                title: Text(
+                  widget.cookies
+                      ? appText('阻止第三方 Cookie')
+                      : appText('始终优先使用 HTTPS'),
+                ),
                 subtitle: Text(
                   widget.cookies
-                      ? '限制其他网站在当前页面读取或保存 Cookie'
-                      : '优先尝试加密连接，回退到 HTTP 前提示',
+                      ? appText('限制其他网站在当前页面读取或保存 Cookie')
+                      : appText('优先尝试加密连接，回退到 HTTP 前提示'),
                 ),
                 value: enabled,
                 onChanged: canEdit
@@ -125,18 +131,18 @@ class _BrowserPrivacySettingsDialogState
               ),
             if (widget.cookies && exceptions != null) ...[
               const Divider(),
-              const Text('允许第三方 Cookie 的网站'),
+              Text(appText('允许第三方 Cookie 的网站')),
               if (exceptions.isEmpty)
-                const Padding(
+                Padding(
                   padding: EdgeInsets.symmetric(vertical: 10),
-                  child: Text('尚未添加例外'),
+                  child: Text(appText('尚未添加例外')),
                 ),
               for (final site in exceptions)
                 ListTile(
                   contentPadding: EdgeInsets.zero,
                   title: Text(site),
                   trailing: IconButton(
-                    tooltip: '移除 $site',
+                    tooltip: appText('移除 {0}', [site]),
                     onPressed: canEditExceptions
                         ? () => _save('removeCookieException', {'site': site})
                         : null,
@@ -146,14 +152,14 @@ class _BrowserPrivacySettingsDialogState
               TextField(
                 controller: _site,
                 enabled: canEditExceptions,
-                decoration: const InputDecoration(labelText: '网站地址'),
+                decoration: InputDecoration(labelText: appText('网站地址')),
                 onSubmitted: (_) => _addSite(),
               ),
               Align(
                 alignment: Alignment.centerRight,
                 child: TextButton(
                   onPressed: canEditExceptions ? _addSite : null,
-                  child: const Text('添加例外'),
+                  child: Text(appText('添加例外')),
                 ),
               ),
             ],
@@ -168,7 +174,7 @@ class _BrowserPrivacySettingsDialogState
       actions: [
         TextButton(
           onPressed: _working ? null : () => Navigator.pop(context),
-          child: const Text('关闭'),
+          child: Text(appText('关闭')),
         ),
       ],
     );

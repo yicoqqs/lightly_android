@@ -3,9 +3,11 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:lightly_android/android_browser_profile.dart';
+import 'package:lightly_android/browser_settings.dart';
 import 'package:lightly_android/browser_sync.dart';
 import 'package:lightly_android/browser_sync_state.dart';
 import 'package:lightly_android/download_settings.dart';
+import 'package:lightly_android/quark_session_sync.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -68,6 +70,32 @@ class _MemoryGist extends GistSyncApi {
   }
 }
 
+class _MemoryQuarkSessions implements QuarkSessionStore {
+  _MemoryQuarkSessions([this.account]);
+
+  QuarkSession? account;
+  void Function()? beforeReplace;
+
+  @override
+  File? get changeFile => null;
+
+  @override
+  Future<QuarkSession?> read() async => account;
+
+  @override
+  Future<bool> replace(QuarkSession? expected, QuarkSession? next) async {
+    beforeReplace?.call();
+    if (account != expected) return false;
+    account = next;
+    return true;
+  }
+
+  @override
+  Future<void> clear() async {
+    account = null;
+  }
+}
+
 class _Fixture {
   final root = Directory.systemTemp.createTempSync('sync_clients_');
   final gist = _MemoryGist();
@@ -115,13 +143,14 @@ class _Fixture {
     });
   }
 
-  BrowserSync client(String name) {
+  BrowserSync client(String name, {QuarkSessionStore? quarkSessions}) {
     final directory = Directory('${root.path}/$name')
       ..createSync(recursive: true);
     final sync =
         BrowserSync(
             directory,
             apiFactory: (_, _, _) => gist,
+            quarkSessions: quarkSessions,
             clearLocalPasswords: () async {
               if (failSyncCredentialDelete) {
                 throw PlatformException(code: 'fixture_delete_failed');
@@ -152,6 +181,110 @@ class _Fixture {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('transfers an encrypted Quark session and propagates its removal', () async {
+    final f = _Fixture();
+    const session = (nickname: '测试账号', cookie: '__pus=fixture-quark-secret');
+    final desktopStore = _MemoryQuarkSessions(session);
+    final phoneStore = _MemoryQuarkSessions();
+    final offlineStore = _MemoryQuarkSessions();
+    final desktop = f.client('desktop', quarkSessions: desktopStore);
+    final phone = f.client('phone', quarkSessions: phoneStore);
+    final offline = f.client('offline', quarkSessions: offlineStore);
+
+    await f.sync(desktop);
+    await f.sync(phone);
+    await f.sync(offline);
+    expect(phoneStore.account, session);
+    expect(offlineStore.account, session);
+    expect(f.gist.files.values.every((file) => !file.contains(session.cookie)), isTrue);
+    expect(f.file(phone, 'sync-state-v2.json').readAsStringSync(), isNot(contains(session.cookie)));
+
+    await phoneStore.clear();
+    await f.sync(phone);
+    await f.sync(offline);
+    await f.sync(desktop);
+    expect(offlineStore.account, isNull);
+    expect(desktopStore.account, isNull);
+    expect((await f.gist.state()).values().containsKey(jsonEncode([quarkSessionSyncKey])), isFalse);
+  }, timeout: const Timeout(Duration(minutes: 2)));
+
+  test('shows Quark account conflicts without exposing the session', () async {
+    final f = _Fixture();
+    const first = (nickname: '电脑账号', cookie: '__pus=fixture-local');
+    const second = (nickname: '手机账号', cookie: '__pus=fixture-remote');
+    final desktop = f.client('desktop', quarkSessions: _MemoryQuarkSessions(first));
+    final phoneStore = _MemoryQuarkSessions(second);
+    final phone = f.client('phone', quarkSessions: phoneStore);
+
+    f.gist.concurrentReads();
+    await Future.wait([f.sync(desktop), f.sync(phone)]);
+    await desktop.synchronize();
+    final conflict = desktop.conflictItems.single;
+    expect(conflict.subtitle, '夸克网盘');
+    final labels = conflict.options.map((option) => option.summary).join(' ');
+    expect(labels, contains('电脑账号'));
+    expect(labels, contains('手机账号'));
+    expect(labels, isNot(contains('__pus')));
+    await desktop.synchronize(resolutions: {conflict.key: 'local'});
+    await f.sync(phone);
+    expect(phoneStore.account, first);
+    final remote = Map<String, String>.of(f.gist.files);
+    await phone.disconnect();
+    expect(phoneStore.account, isNull);
+    expect(f.gist.files, remote);
+  });
+
+  test('retains a Quark login that changes while sync applies a session', () async {
+    final f = _Fixture();
+    const remote = (nickname: '远端账号', cookie: '__pus=fixture-other');
+    const local = (nickname: '刚登录', cookie: '__pus=fixture-recent');
+    final desktop = f.client('desktop', quarkSessions: _MemoryQuarkSessions(remote));
+    final phoneStore = _MemoryQuarkSessions();
+    final phone = f.client('phone', quarkSessions: phoneStore);
+    await f.sync(desktop);
+
+    phoneStore.beforeReplace = () => phoneStore.account = local;
+    await phone.synchronize();
+    expect(phoneStore.account, local);
+    expect(phone.status, '本地数据已变更，将合并最新修改后重试');
+    expect(f.file(phone, 'sync-pending.json').existsSync(), isFalse);
+    phoneStore.beforeReplace = null;
+    await phone.synchronize();
+    expect(phone.conflictItems.single.subtitle, '夸克网盘');
+  });
+
+  test('Phones merge desktop site choices and sync turning them off', () async {
+    final f = _Fixture();
+    final a = f.client('phone-a');
+    final b = f.client('phone-b');
+    final settingsA = AndroidBrowserProfile(a.directory).preferencesFile;
+    final settingsB = AndroidBrowserProfile(b.directory).preferencesFile;
+    await f.sync(a);
+    await f.sync(b);
+
+    BrowserPreferences.saveDesktopSite(settingsA, 'a.example', true);
+    BrowserPreferences.saveDesktopSite(settingsB, 'b.example', true);
+    const BrowserPreferences(recordHistory: false).save(settingsA);
+    await f.sync(a);
+    await f.sync(b);
+    await f.sync(a);
+    for (final file in [settingsA, settingsB]) {
+      expect(BrowserPreferences.loadDesktopSites(file), {
+        'a.example',
+        'b.example',
+      });
+      expect(BrowserPreferences.load(file).recordHistory, isFalse);
+    }
+
+    BrowserPreferences.saveDesktopSite(settingsB, 'a.example', false);
+    await f.sync(b);
+    await f.sync(a);
+    BrowserPreferences.importDesktopSites(settingsA, ['a.example']);
+    for (final file in [settingsA, settingsB]) {
+      expect(BrowserPreferences.loadDesktopSites(file), {'b.example'});
+    }
+  });
 
   test(
     'Android and desktop profiles exchange bookmarks, settings and logins',
