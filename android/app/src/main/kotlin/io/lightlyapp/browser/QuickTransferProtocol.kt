@@ -34,6 +34,7 @@ internal object QuickTransferProtocol {
     const val queued = 0
     const val ready = 1
     const val thumbnailRequest = 2
+    const val selectionRequest = 3
     const val maxThumbnailBytes = 64 * 1024
     private const val version = "lightly-transfer-1"
     private const val maxManifest = 8 * 1024 * 1024
@@ -45,6 +46,7 @@ internal object QuickTransferProtocol {
         val fingerprint: String, val requiresCode: Boolean = false, val supportsQueue: Boolean = false,
         val supportsThumbnails: Boolean = false,
         val deviceType: String? = null,
+        val supportsSelection: Boolean = false,
     ) {
         fun announcement() = JSONObject()
             .put("protocol", version)
@@ -56,6 +58,7 @@ internal object QuickTransferProtocol {
             .put("queue", supportsQueue)
             .put("thumbnails", supportsThumbnails)
             .put("deviceType", deviceType)
+            .put("selectFiles", supportsSelection)
     }
 
     data class Entry(val path: List<String>, val directory: Boolean, val size: Long?, val mime: String? = null)
@@ -87,7 +90,7 @@ internal object QuickTransferProtocol {
         if (!idPattern.matches(id) || !pinPattern.matches(pin) || port !in 1..65535 || name.isEmpty()) return null
         val deviceType = json.optString("deviceType").takeIf { it == "desktop" || it == "mobile" }
         return Offer(id, name, host, port, pin, json.optBoolean("requiresCode"), json.optBoolean("queue"),
-            json.optBoolean("thumbnails"), deviceType)
+            json.optBoolean("thumbnails"), deviceType, json.optBoolean("selectFiles"))
     }
 
     fun pairingCode(value: String?): String? {
@@ -117,6 +120,20 @@ internal object QuickTransferProtocol {
             require(paths.put(path, isDirectory) == null)
             val mime = item.optString("mime").takeIf { !isDirectory && it.length in 1..127 }
             Entry(path, isDirectory, size, mime)
+        }
+    }
+
+    fun selectionWithParents(entries: List<Entry>, selected: Collection<Int>): Set<Int> {
+        if (selected.isEmpty() || selected.size > entries.size || selected.any { it !in entries.indices }) {
+            throw IOException("invalid_receive_selection")
+        }
+        val indices = entries.withIndex().associate { (index, entry) -> entry.path to index }
+        return buildSet {
+            for (index in selected) {
+                val path = entries[index].path
+                add(index)
+                for (depth in 1 until path.size) add(indices.getValue(path.take(depth)))
+            }
         }
     }
 

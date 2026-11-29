@@ -46,6 +46,7 @@ class QuickTransferSendContents extends StatefulWidget {
     required this.title,
     required this.entries,
     required this.methods,
+    this.showEntries = true,
     this.summary,
     this.onRemove,
   });
@@ -54,6 +55,7 @@ class QuickTransferSendContents extends StatefulWidget {
   final String title;
   final List<QuickTransferSendEntry> entries;
   final MethodChannel methods;
+  final bool showEntries;
   final String? summary;
   final ValueChanged<List<List<String>>>? onRemove;
 
@@ -124,7 +126,7 @@ class _QuickTransferSendContentsState extends State<QuickTransferSendContents> {
       }
     }
 
-    addChildren('');
+    if (widget.showEntries) addChildren('');
     final media = {
       for (final entry in visible)
         if (entry.mediaItem case final item?) entry.key: item,
@@ -132,7 +134,8 @@ class _QuickTransferSendContentsState extends State<QuickTransferSendContents> {
     final colors = Theme.of(context).colorScheme;
     final toolbarHeight = QuickTransferSelectionBar.heightOf(context);
     final pixel = 1 / MediaQuery.devicePixelRatioOf(context);
-    final showContents = widget.onRemove != null || visible.isNotEmpty;
+    final showContents =
+        widget.showEntries && (widget.onRemove != null || visible.isNotEmpty);
     final canSelect = widget.onRemove != null && visible.isNotEmpty;
     final slivers = [
       SliverPadding(
@@ -263,7 +266,7 @@ class _QuickTransferSendContentsState extends State<QuickTransferSendContents> {
         visible.every((entry) => _checked.contains(entry.key));
     final remove = widget.onRemove;
     return QuickTransferSelectionBar(
-      visible: _selecting,
+      visible: _selecting && widget.showEntries,
       allSelected: allVisible,
       onSelectAll: () => setState(() {
         if (allVisible) {

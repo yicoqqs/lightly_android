@@ -74,10 +74,11 @@ void main() {
     );
   }
 
-  Future<void> chooseMenu(WidgetTester tester, String label) async {
-    await tester.tap(find.byTooltip('更多'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text(label));
+  Future<void> emitDraft(WidgetTester tester, Map<String, Object?> draft) =>
+      emit(tester, {'sendDraft': draft});
+
+  Future<void> focusSender(WidgetTester tester) async {
+    await tester.tap(find.byTooltip('收起接收区'));
     await tester.pumpAndSettle();
   }
 
@@ -95,7 +96,7 @@ void main() {
       () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
     );
     await open(tester);
-    await chooseMenu(tester, '发送文件');
+    await focusSender(tester);
     final qr = base64Decode(
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aCYsAAAAASUVORK5CYII=',
     );
@@ -145,7 +146,7 @@ void main() {
     await open(tester);
     expect(find.text('文件快传'), findsOneWidget);
     expect(find.text('正在搜索附近设备…'), findsOneWidget);
-    expect(find.text('接收文件'), findsNothing);
+    expect(find.text('接收文件'), findsOneWidget);
     expect(calls.map((call) => call.method), ['search']);
     expect(streamCalls.last.method, 'listen');
     await tester.pumpWidget(const SizedBox.shrink());
@@ -153,23 +154,65 @@ void main() {
     expect(streamCalls.last.method, 'cancel');
   });
 
-  testWidgets('downloads enter the send list when Send files opens', (
+  testWidgets('the transfer home animates its sections and keeps the draft', (
+    tester,
+  ) async {
+    await open(tester, disableAnimations: false);
+    final toolbar = find.byType(AppBar);
+    for (final label in ['扫码连接', '粘贴连接信息', '接收历史']) {
+      expect(
+        find.descendant(of: toolbar, matching: find.byTooltip(label)),
+        findsOneWidget,
+      );
+    }
+    expect(find.byTooltip('发送文件'), findsNothing);
+    final sendHeader = find.text('发送文件');
+    final openPosition = tester.getTopLeft(sendHeader).dy;
+
+    await tester.tap(find.byTooltip('收起接收区'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    final midwayPosition = tester.getTopLeft(sendHeader).dy;
+    expect(midwayPosition, lessThan(openPosition));
+    expect(find.byType(QuickTransferRadar), findsOneWidget);
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(sendHeader).dy, lessThan(midwayPosition));
+    expect(find.byType(QuickTransferRadar), findsNothing);
+
+    await emitDraft(tester, {
+      'status': 'selected',
+      'files': 1,
+      'contents': [
+        {
+          'path': ['保留.txt'],
+          'folder': false,
+        },
+      ],
+    });
+    await emit(tester, {'status': 'results', 'offers': []});
+    expect(find.text('保留.txt'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('收起发送区'));
+    await tester.pumpAndSettle();
+    expect(find.text('开始发送'), findsNothing);
+    expect(find.text('保留.txt'), findsNothing);
+    await tester.tap(find.byTooltip('展开发送区'));
+    await tester.pumpAndSettle();
+    expect(find.text('保留.txt'), findsOneWidget);
+    expect(calls.map((call) => call.method), ['search']);
+  });
+
+  testWidgets('downloads enter the send list when the transfer home opens', (
     tester,
   ) async {
     final downloads = [
       {'path': '/Download/after.pdf'},
     ];
     await open(tester, takeDownloads: () async => downloads);
-    expect(calls.map((call) => call.method), ['search']);
-
-    await chooseMenu(tester, '发送文件');
-    expect(calls.map((call) => call.method), [
-      'search',
-      'reset',
-      'addDownloadSources',
-    ]);
+    await focusSender(tester);
+    expect(calls.map((call) => call.method), ['search', 'addDownloadSources']);
     expect(calls.last.arguments, {'entries': downloads});
-    await emit(tester, {
+    await emitDraft(tester, {
       'status': 'selected',
       'files': 1,
       'contents': [
@@ -257,17 +300,17 @@ void main() {
   );
 
   testWidgets(
-    'sharing toggles the QR code and lets cancelled receivers be removed',
+    'sharing toggles the QR code and lets failed or cancelled receivers be removed',
     (tester) async {
       await open(tester);
-      await chooseMenu(tester, '发送文件');
-      expect(calls.last.method, 'reset');
-      final send = find.widgetWithIcon(IconButton, Icons.send_rounded);
-      expect(tester.widget<IconButton>(send).onPressed, isNull);
+      await focusSender(tester);
+      expect(calls.last.method, 'search');
+      final send = find.widgetWithText(FilledButton, '开始发送');
+      expect(tester.widget<FilledButton>(send).onPressed, isNull);
       await tester.tap(find.text('从相册选择'));
       expect(calls.last.method, 'pickSendAlbum');
 
-      await emit(tester, {
+      await emitDraft(tester, {
         'status': 'selected',
         'files': 2,
         'bytes': 4096,
@@ -288,7 +331,7 @@ void main() {
       expect(find.bySemanticsLabel('照片.jpg'), findsOneWidget);
       expect(find.bySemanticsLabel(RegExp('视频.mp4')), findsOneWidget);
       expect(calls.where((call) => call.method == 'send'), isEmpty);
-      await tester.tap(find.byTooltip('发送文件'));
+      await tester.tap(send);
       expect(calls.last.method, 'send');
       expect(calls.last.arguments, isNull);
       final qr = base64Decode(
@@ -336,13 +379,39 @@ void main() {
       expect(find.text('排队中'), findsOneWidget);
       expect(find.text('等待选择保存位置'), findsOneWidget);
       expect(find.text('允许发送'), findsNothing);
-      final remove = find.byTooltip('删除已取消的设备');
-      expect(remove, findsNothing);
-      expect(calls.last.method, 'send');
+      final removeCancelled = find.byTooltip('删除已取消的设备');
+      final removeFailed = find.byTooltip('删除接收失败的设备');
+      expect(removeCancelled, findsNothing);
+      expect(removeFailed, findsNothing);
+      expect(calls.where((call) => call.method == 'send'), hasLength(1));
       await tester.tap(find.byTooltip('隐藏二维码'));
       await tester.pumpAndSettle();
       expect(qrView, findsNothing);
       expect(find.byTooltip('显示二维码'), findsOneWidget);
+      await emit(tester, {
+        ...invitation,
+        'devices': [
+          devices.first,
+          {...devices[1], 'status': 'failed'},
+          ...devices.skip(2),
+        ],
+      });
+      expect(find.text('接收失败'), findsOneWidget);
+      await tester.ensureVisible(removeFailed);
+      await tester.pump();
+      await tester.tap(removeFailed);
+      expect(calls.last.method, 'removeReceiver');
+      expect(calls.last.arguments, {'shareId': 'share-1', 'id': 2});
+      await emit(tester, {
+        ...invitation,
+        'devices': [devices.first, ...devices.skip(2)],
+      });
+      expect(find.text('3 台设备 · 1 台已完成'), findsOneWidget);
+      expect(find.text('接收失败'), findsNothing);
+      expect(find.text('排队中'), findsOneWidget);
+      expect(find.text('等待选择保存位置'), findsOneWidget);
+      await tester.ensureVisible(find.text('停止发送'));
+      await tester.pump();
       await tester.tap(find.text('停止发送'));
       expect(calls.last.method, 'stopSharing');
       final finished = {
@@ -350,31 +419,26 @@ void main() {
         'shareId': 'share-1',
         'devices': [
           devices.first,
-          {...devices[1], 'status': 'failed'},
           {...devices[2], 'status': 'cancelled'},
         ],
       };
       await emit(tester, finished);
       expect(find.text('分享已结束'), findsOneWidget);
       expect(find.text('已完成'), findsOneWidget);
-      expect(find.text('接收失败'), findsOneWidget);
       expect(find.text('已取消'), findsOneWidget);
       expect(qrView, findsNothing);
-      await tester.ensureVisible(remove);
-      await tester.tap(remove);
-      expect(calls.last.method, 'removeCancelledDevice');
+      await tester.ensureVisible(removeCancelled);
+      await tester.pump();
+      await tester.tap(removeCancelled);
+      expect(calls.last.method, 'removeReceiver');
       expect(calls.last.arguments, {'shareId': 'share-1', 'id': 3});
       await emit(tester, {
         ...finished,
-        'devices': [
-          devices.first,
-          {...devices[1], 'status': 'failed'},
-        ],
+        'devices': [devices.first],
       });
-      expect(find.text('2 台设备 · 1 台已完成'), findsOneWidget);
+      expect(find.text('1 台设备 · 1 台已完成'), findsOneWidget);
       expect(find.text('已取消'), findsNothing);
       expect(find.text('已完成'), findsOneWidget);
-      expect(find.text('接收失败'), findsOneWidget);
     },
   );
 
@@ -398,7 +462,7 @@ void main() {
       };
     });
     await open(tester);
-    await chooseMenu(tester, '发送文件');
+    await focusSender(tester);
     await tester.tap(find.text('选择文件'));
     await tester.pumpAndSettle();
     expect(find.text('从系统文件选择'), findsNothing);
@@ -456,7 +520,7 @@ void main() {
       };
     });
     await open(tester);
-    await chooseMenu(tester, '发送文件');
+    await focusSender(tester);
     await tester.tap(find.text('选择文件'));
     await tester.pumpAndSettle();
     expect(find.text('说明.txt'), findsOneWidget);
@@ -507,7 +571,7 @@ void main() {
     });
 
     await open(tester);
-    await chooseMenu(tester, '发送文件');
+    await focusSender(tester);
     await tester.tap(find.text('选择文件'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Camera'));
@@ -560,8 +624,8 @@ void main() {
       };
     });
     await open(tester);
-    await chooseMenu(tester, '发送文件');
-    await emit(tester, {
+    await focusSender(tester);
+    await emitDraft(tester, {
       'status': 'selected',
       'files': 4,
       'directories': 1,
@@ -681,11 +745,7 @@ void main() {
     'send grid keeps three columns and its scroll position with mixed files',
     (tester) async {
       await open(tester, pixelRatio: 3, disableAnimations: false);
-      await tester.tap(find.byTooltip('更多'));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 300));
-      await tester.tap(find.text('发送文件'));
-      await tester.pumpAndSettle();
+      await focusSender(tester);
       final photos = [
         for (var i = 0; i < 30; i++)
           {
@@ -693,7 +753,7 @@ void main() {
             'folder': false,
           },
       ];
-      await emit(tester, {
+      await emitDraft(tester, {
         'status': 'selected',
         'files': 30,
         'contents': photos,
@@ -721,7 +781,7 @@ void main() {
         findsNothing,
       );
 
-      await emit(tester, {
+      await emitDraft(tester, {
         'status': 'selected',
         'files': 31,
         'directories': 1,
@@ -743,10 +803,14 @@ void main() {
       expect(tester.getRect(thumbnail(2)), third);
 
       final viewport = find.byType(CustomScrollView);
-      await tester.drag(viewport, const Offset(0, -300));
+      await tester.drag(viewport, const Offset(0, -450));
       await tester.pumpAndSettle();
       final position = tester
-          .state<ScrollableState>(find.byType(Scrollable))
+          .state<ScrollableState>(
+            find
+                .descendant(of: viewport, matching: find.byType(Scrollable))
+                .first,
+          )
           .position;
       final offset = position.pixels;
       expect(offset, greaterThan(0));
@@ -813,7 +877,8 @@ void main() {
       return null;
     });
     await open(tester);
-    await chooseMenu(tester, '接收历史');
+    await tester.tap(find.byTooltip('接收历史'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('测试手机'));
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('缩略图视图'));
@@ -905,7 +970,6 @@ void main() {
       ],
       'files': 1,
       'bytes': 100,
-      'albumAvailable': false,
     };
     await emit(tester, invitation);
     final receive = find.widgetWithText(FilledButton, '接收');
@@ -915,6 +979,9 @@ void main() {
     await tester.tap(find.text('资料'));
     await tester.pumpAndSettle();
     expect(find.text('说明.txt'), findsOneWidget);
+    expect(find.text('请选择要接收的文件'), findsOneWidget);
+    await tester.tap(find.text('说明.txt'));
+    await tester.pump();
     expect(find.text('相册仅支持图片和视频'), findsOneWidget);
     await tester.tap(find.text('放入相册'));
     expect(calls.last.method, 'connect');
@@ -925,6 +992,9 @@ void main() {
     expect(calls.last.method, 'chooseDestination');
     await tester.tap(receive);
     expect(calls.last.method, 'receiveToFolder');
+    expect(calls.last.arguments, {
+      'indices': [1],
+    });
     await emit(tester, {'status': 'error', 'error': 'destination_conflict'});
     expect(find.text('目标位置已有同名项目，请选择其他保存位置'), findsOneWidget);
   });
@@ -938,13 +1008,24 @@ void main() {
       'name': '测试手机',
       'files': 1,
       'receiveFolder': '手机存储/Download/快传',
-      'albumAvailable': true,
+      'items': [
+        {
+          'path': ['照片.png'],
+          'albumSupported': true,
+        },
+      ],
     };
     await emit(tester, invitation);
     expect(find.text('保存到 手机存储/Download/快传'), findsOneWidget);
     final receive = find.widgetWithText(FilledButton, '接收');
+    expect(tester.widget<FilledButton>(receive).onPressed, isNull);
+    await tester.tap(find.text('全选'));
+    await tester.pump();
     await tester.tap(receive);
     expect(calls.last.method, 'receiveToFolder');
+    expect(calls.last.arguments, {
+      'indices': [0],
+    });
     await emit(tester, {...invitation, 'receiveFolderBusy': true});
     expect(tester.widget<FilledButton>(receive).onPressed, isNull);
     await emit(tester, {
@@ -956,6 +1037,7 @@ void main() {
     await tester.tap(find.text('选择文件夹'));
     expect(calls.last.method, 'chooseDestination');
     await emit(tester, {...invitation, 'receiveFolder': '手机存储/Documents/照片'});
+    expect(tester.widget<FilledButton>(receive).onPressed, isNotNull);
     await tester.tap(find.text('更改'));
     expect(calls.last.method, 'chooseDestination');
     await tester.tap(find.byType(BackButton));
@@ -963,11 +1045,75 @@ void main() {
     expect(find.text('退出本次快传？'), findsOneWidget);
     await tester.tap(find.text('退出'));
     await tester.pumpAndSettle();
-    expect(
-      calls.map((call) => call.method),
-      containsAllInOrder(['reset', 'search']),
-    );
+    expect(calls.where((call) => call.method == 'search'), hasLength(2));
   });
+
+  testWidgets(
+    'incoming selection survives view changes and supports all files',
+    (tester) async {
+      await open(tester);
+      await emit(tester, {
+        'status': 'confirm',
+        'name': '测试手机',
+        'receiveFolder': '手机存储/Download/快传',
+        'selectFiles': false,
+        'items': [
+          {
+            'path': ['照片.jpg'],
+            'albumSupported': true,
+          },
+          {
+            'path': ['资料'],
+            'folder': true,
+          },
+          {
+            'path': ['资料', '说明.txt'],
+          },
+          {
+            'path': ['资料', '附录.txt'],
+          },
+        ],
+        'files': 3,
+      });
+      final receive = find.widgetWithText(FilledButton, '接收');
+      final album = find.widgetWithText(OutlinedButton, '放入相册');
+      final folderCheck = find.byWidgetPredicate(
+        (widget) => widget is Checkbox && widget.semanticLabel == '资料',
+      );
+      expect(tester.widget<FilledButton>(receive).onPressed, isNull);
+      expect(tester.widget<OutlinedButton>(album).onPressed, isNull);
+
+      await tester.tap(find.text('全选'));
+      await tester.pumpAndSettle();
+      expect(find.text('已选择 3 / 3 项'), findsOneWidget);
+      expect(tester.widget<Checkbox>(folderCheck).value, isTrue);
+      expect(tester.widget<OutlinedButton>(album).onPressed, isNull);
+      await tester.tap(find.text('取消全选'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<FilledButton>(receive).onPressed, isNull);
+
+      await tester.tap(find.text('资料'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('说明.txt'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('返回上级文件夹'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<Checkbox>(folderCheck).value, isNull);
+      expect(find.text('此发送端会传输整批文件，手机只保存已选文件。'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('缩略图视图'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<Checkbox>(folderCheck).value, isNull);
+      await tester.tap(folderCheck);
+      await tester.pumpAndSettle();
+      expect(find.text('已选择 2 / 3 项'), findsOneWidget);
+      await tester.tap(receive);
+      expect(calls.last.method, 'receiveToFolder');
+      expect(calls.last.arguments, {
+        'indices': [2, 3],
+      });
+    },
+  );
 
   testWidgets('receiver requests covers when switching to thumbnail view', (
     tester,
@@ -1138,14 +1284,22 @@ void main() {
         'items': [
           {
             'path': ['照片.jpg'],
+            'albumSupported': true,
+          },
+          {
+            'path': ['说明.txt'],
           },
         ],
-        'files': 1,
-        'albumAvailable': true,
+        'files': 2,
       });
       expect(find.text('输入配对码'), findsNothing);
+      await tester.tap(find.text('照片.jpg'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('放入相册'));
       expect(calls.last.method, 'receiveToAlbum');
+      expect(calls.last.arguments, {
+        'indices': [0],
+      });
       await emit(tester, {'status': 'queued'});
       expect(find.text('排队中…'), findsOneWidget);
       await emit(tester, {'status': 'receiving', 'files': 1});
@@ -1157,7 +1311,7 @@ void main() {
     tester,
   ) async {
     await open(tester);
-    await chooseMenu(tester, '发送文件');
+    await focusSender(tester);
     await tester.enterText(find.byType(TextField), ' Lightly123 ');
     await emit(tester, {'status': 'sender_wifi_disabled'});
     await tester.tap(find.text('开启 Wi-Fi'));
@@ -1178,9 +1332,7 @@ void main() {
     expect(find.text('当前 Wi-Fi 模式与临时热点冲突，可稍后重试'), findsOneWidget);
     expect(
       tester
-          .widget<IconButton>(
-            find.widgetWithIcon(IconButton, Icons.send_rounded),
-          )
+          .widget<FilledButton>(find.widgetWithText(FilledButton, '开始发送'))
           .onPressed,
       isNotNull,
     );
@@ -1206,7 +1358,7 @@ void main() {
   ) async {
     await open(tester);
     await emit(tester, {'status': 'wifi_disabled'});
-    expect(find.text('扫码连接'), findsOneWidget);
+    expect(find.byTooltip('扫码连接'), findsOneWidget);
     const ticket = '{"host":"2001:db8::42","port":1234}';
     messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
       if (call.method == 'Clipboard.getData') return {'text': ' $ticket '};
@@ -1215,7 +1367,7 @@ void main() {
     addTearDown(
       () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
     );
-    await tester.tap(find.text('粘贴连接信息'));
+    await tester.tap(find.byTooltip('粘贴连接信息'));
     await tester.pump();
     expect(calls.last.method, 'connect');
     expect(calls.last.arguments, {'ticket': ticket});
@@ -1330,7 +1482,7 @@ void main() {
       await emit(tester, {'status': 'finding_hotspot'});
       expect(find.text('正在连接快传热点…'), findsOneWidget);
       expect(find.text('如果系统弹出连接确认，点击连接即可。'), findsOneWidget);
-      expect(find.text('扫码连接'), findsOneWidget);
+      expect(find.byTooltip('扫码连接'), findsOneWidget);
 
       await emit(tester, {
         'status': 'hotspot_connected',

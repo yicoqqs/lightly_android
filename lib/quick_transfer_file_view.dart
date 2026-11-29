@@ -67,6 +67,7 @@ class QuickTransferFileView extends StatelessWidget {
     required this.grid,
     required this.onOpen,
     this.showListCovers = true,
+    this.selectionControl,
   });
 
   final List<QuickTransferFileViewItem> items;
@@ -74,6 +75,7 @@ class QuickTransferFileView extends StatelessWidget {
   final bool grid;
   final VoidCallback? Function(QuickTransferFileViewItem) onOpen;
   final bool showListCovers;
+  final Widget Function(QuickTransferFileViewItem)? selectionControl;
 
   @override
   Widget build(BuildContext context) {
@@ -91,6 +93,7 @@ class QuickTransferFileView extends StatelessWidget {
         itemBuilder: (context, index) {
           final item = items[index];
           final media = item.media;
+          final control = selectionControl?.call(item);
           return ListTile(
             leading: showListCovers && media != null
                 ? QuickTransferThumbnail(
@@ -108,14 +111,21 @@ class QuickTransferFileView extends StatelessWidget {
                 ? null
                 : Text(formatTransferBytes(item.bytes!)),
             trailing: item.folder
-                ? const Icon(Icons.chevron_right_rounded)
-                : null,
+                ? Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.chevron_right_rounded),
+                      if (control != null) control,
+                    ],
+                  )
+                : control,
             onTap: onOpen(item),
           );
         },
       );
     }
     final pixel = 1 / MediaQuery.devicePixelRatioOf(context);
+    final colors = Theme.of(context).colorScheme;
     return SliverPadding(
       padding: EdgeInsets.symmetric(horizontal: pixel),
       sliver: SliverGrid.builder(
@@ -128,36 +138,49 @@ class QuickTransferFileView extends StatelessWidget {
         itemBuilder: (context, index) {
           final item = items[index];
           final media = item.media;
+          final content = media == null
+              ? Padding(
+                  padding: const EdgeInsets.all(6),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      _icon(context, item),
+                      const SizedBox(height: 4),
+                      Flexible(
+                        child: Text(
+                          item.name,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                        ),
+                      ),
+                    ],
+                  ),
+                )
+              : Semantics(
+                  label: item.name,
+                  child: QuickTransferThumbnail(
+                    item: media,
+                    thumbnails: thumbnails,
+                  ),
+                );
           return Material(
-            color: Theme.of(context).colorScheme.surfaceContainerHigh,
-            child: InkWell(
-              onTap: onOpen(item),
-              child: media == null
-                  ? Padding(
-                      padding: const EdgeInsets.all(6),
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          _icon(context, item),
-                          const SizedBox(height: 4),
-                          Flexible(
-                            child: Text(
-                              item.name,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              textAlign: TextAlign.center,
-                            ),
-                          ),
-                        ],
-                      ),
-                    )
-                  : Semantics(
-                      label: item.name,
-                      child: QuickTransferThumbnail(
-                        item: media,
-                        thumbnails: thumbnails,
-                      ),
+            color: colors.surfaceContainerHigh,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                InkWell(onTap: onOpen(item), child: content),
+                if (selectionControl?.call(item) case final control?)
+                  PositionedDirectional(
+                    top: 4,
+                    end: 4,
+                    child: Material(
+                      color: colors.surface,
+                      shape: const CircleBorder(),
+                      child: control,
                     ),
+                  ),
+              ],
             ),
           );
         },
@@ -173,16 +196,51 @@ class QuickTransferFileView extends StatelessWidget {
       );
 }
 
+class QuickTransferIncomingManifest {
+  QuickTransferIncomingManifest(this.entries);
+
+  final List<Map> entries;
+  late final _byPath = _indexSelectableItems();
+
+  List<int> indicesFor(List<String> path) =>
+      _byPath[path.join('/')] ?? const [];
+  List<int> get all => indicesFor(const []);
+
+  Map<String, List<int>> _indexSelectableItems() {
+    final paths = [
+      for (final entry in entries) (entry['path'] as List).cast<String>(),
+    ];
+    final parents = {
+      for (final path in paths) path.take(path.length - 1).join('/'),
+    };
+    final indexed = <String, List<int>>{};
+    for (final (index, path) in paths.indexed) {
+      // A folder checkbox selects its descendants. Empty folders are selectable items.
+      if (parents.contains(path.join('/'))) continue;
+      for (var depth = 0; depth <= path.length; depth++) {
+        (indexed[path.take(depth).join('/')] ??= []).add(index);
+      }
+    }
+    return indexed;
+  }
+}
+
 class QuickTransferIncomingContents extends StatefulWidget {
   const QuickTransferIncomingContents({
     super.key,
-    required this.entries,
+    required this.manifest,
     required this.methods,
+    required this.selected,
+    required this.onSelectionChanged,
+    required this.selectionEnabled,
     this.incomingId,
   });
 
-  final List<Map> entries;
+  final QuickTransferIncomingManifest manifest;
   final MethodChannel methods;
+  final Set<int> selected;
+  final ValueChanged<Set<int>> onSelectionChanged;
+  final bool selectionEnabled;
   final String? incomingId;
 
   @override
@@ -198,7 +256,7 @@ class _IncomingContentsState extends State<QuickTransferIncomingContents> {
 
   Map<String, List<QuickTransferFileViewItem>> _groupEntries() {
     final folders = <String, List<QuickTransferFileViewItem>>{};
-    for (final (index, entry) in widget.entries.indexed) {
+    for (final (index, entry) in widget.manifest.entries.indexed) {
       final path = (entry['path'] as List).cast<String>();
       final parent = path.take(path.length - 1).join('/');
       final source = widget.incomingId == null
@@ -215,6 +273,28 @@ class _IncomingContentsState extends State<QuickTransferIncomingContents> {
       );
     }
     return folders;
+  }
+
+  void _toggle(List<int> indices) {
+    final selected = {...widget.selected};
+    if (indices.every(selected.contains)) {
+      selected.removeAll(indices);
+    } else {
+      selected.addAll(indices);
+    }
+    widget.onSelectionChanged(selected);
+  }
+
+  Widget _checkItem(QuickTransferFileViewItem item) {
+    final indices = widget.manifest.indicesFor(item.path);
+    final checked = indices.every(widget.selected.contains);
+    final partial = !checked && indices.any(widget.selected.contains);
+    return Checkbox(
+      value: partial ? null : checked,
+      tristate: item.folder,
+      semanticLabel: item.name,
+      onChanged: widget.selectionEnabled ? (_) => _toggle(indices) : null,
+    );
   }
 
   void _openFolder(List<String> path) {
@@ -238,11 +318,37 @@ class _IncomingContentsState extends State<QuickTransferIncomingContents> {
                   icon: const Icon(Icons.arrow_back_rounded),
                 ),
               Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _path.isEmpty ? appText('待接收文件') : _path.last,
+                      style: Theme.of(context).textTheme.titleMedium,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    if (widget.selected.isNotEmpty)
+                      Text(
+                        appText('已选择 {0} / {1} 项', [
+                          widget.selected.length,
+                          widget.manifest.all.length,
+                        ]),
+                      ),
+                  ],
+                ),
+              ),
+              TextButton(
+                onPressed:
+                    widget.selectionEnabled && widget.manifest.all.isNotEmpty
+                    ? () => _toggle(widget.manifest.all)
+                    : null,
                 child: Text(
-                  _path.isEmpty ? appText('待接收文件') : _path.last,
-                  style: Theme.of(context).textTheme.titleMedium,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+                  appText(
+                    widget.selected.isNotEmpty &&
+                            widget.selected.length == widget.manifest.all.length
+                        ? '取消全选'
+                        : '全选',
+                  ),
                 ),
               ),
               QuickTransferFileViewToggle(
@@ -258,7 +364,12 @@ class _IncomingContentsState extends State<QuickTransferIncomingContents> {
         thumbnails: _thumbnails,
         grid: _grid,
         showListCovers: false,
-        onOpen: (item) => item.folder ? () => _openFolder(item.path) : null,
+        onOpen: (item) => item.folder
+            ? () => _openFolder(item.path)
+            : widget.selectionEnabled
+            ? () => _toggle(widget.manifest.indicesFor(item.path))
+            : null,
+        selectionControl: _checkItem,
       ),
       const SliverToBoxAdapter(child: SizedBox(height: 24)),
     ],

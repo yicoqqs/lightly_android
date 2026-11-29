@@ -35,21 +35,25 @@ class QuickTransferPage extends StatefulWidget {
 
 class _QuickTransferPageState extends State<QuickTransferPage> {
   late final StreamSubscription<Object?> _subscription;
-  late _TransferMode _mode = widget.startInSendMode
-      ? _TransferMode.send
-      : _TransferMode.receive;
+  _TransferMode _mode = _TransferMode.receive;
   Map<String, Object?> _state = const {};
+  Map<String, Object?> _sendDraft = const {};
   List<QuickTransferSendEntry> _sendEntries = const [];
+  QuickTransferIncomingManifest? _incoming;
+  Set<int> _receiveSelection = const {};
   final _senderCode = TextEditingController();
   final _receiverCode = TextEditingController();
   bool _calling = false;
   bool _pairing = false;
   bool _showInvitationQr = false;
   bool _useIpv6 = false;
+  late bool _receiveExpanded = !widget.startInSendMode;
+  bool _sendExpanded = true;
 
   String get _status => _state['status'] as String? ?? 'idle';
   bool get _editingSend =>
-      const {'idle', 'selected', 'error'}.contains(_status);
+      (_atRadar || (_mode == _TransferMode.send && _status == 'error')) &&
+      _sendDraft['status'] != 'reading';
   bool get _showShare => _status == 'sharing' || _status == 'share_finished';
   bool get _hasSendSelection =>
       _sendEntries.isNotEmpty || _state['hasSelection'] == true;
@@ -70,9 +74,39 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
     _subscription = _events.receiveBroadcastStream().listen(
       (event) {
         if (mounted && event is Map) {
+          if (event['sendDraft'] case final Map draft) {
+            setState(() {
+              _sendDraft = Map<String, Object?>.from(draft);
+              _sendEntries =
+                  (draft['contents'] as List?)
+                      ?.cast<Map>()
+                      .map(QuickTransferSendEntry.fromMap)
+                      .toList() ??
+                  const [];
+            });
+            return;
+          }
           if (event['status'] == 'pairing_code') _receiverCode.clear();
           setState(() {
             final next = Map<String, Object?>.from(event);
+            if (next['status'] != 'confirm') {
+              _incoming = null;
+              _receiveSelection = const {};
+            } else if (_incoming == null ||
+                next['incomingId'] != _state['incomingId']) {
+              final items =
+                  (next['items'] as List?)?.cast<Map>() ?? const <Map>[];
+              _incoming = QuickTransferIncomingManifest(items);
+              _receiveSelection = const {};
+            }
+            if (const {
+              'starting',
+              'sender_wifi_disabled',
+              'sharing',
+              'share_finished',
+            }.contains(next['status'])) {
+              _mode = _TransferMode.send;
+            }
             final shareId = next['shareId'];
             if (next['status'] == 'sharing' &&
                 shareId != null &&
@@ -86,14 +120,6 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
               _useIpv6 = false;
             }
             _state = next;
-            if (event['contents'] case final List contents) {
-              _sendEntries = contents
-                  .cast<Map>()
-                  .map(QuickTransferSendEntry.fromMap)
-                  .toList();
-            } else if (_status == 'idle') {
-              _sendEntries = const [];
-            }
           });
         }
       },
@@ -103,11 +129,7 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      if (widget.startInSendMode) {
-        unawaited(_openSend());
-      } else if (_atRadar) {
-        unawaited(_call('search'));
-      }
+      unawaited(_openHome());
     });
   }
 
@@ -137,8 +159,6 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
   }
 
   Future<void> _scan() async {
-    await _call('reset');
-    if (!mounted) return;
     String? ticket;
     try {
       ticket = await androidDownloads.invokeMethod<String>('scanQrCode');
@@ -148,7 +168,7 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
     if (!mounted) return;
     if (ticket != null) {
       await _connect(ticket);
-    } else {
+    } else if (!_atRadar) {
       await _resumeRadar();
     }
   }
@@ -221,20 +241,24 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
       if (!await _confirm('退出本次快传？', appText('退出将结束当前连接。'), '退出') || !mounted)
         return;
     }
-    await _call('reset');
+    final leavingSend = _mode == _TransferMode.send;
+    if (leavingSend) await _call('reset');
     if (!mounted) return;
-    if (widget.startInSendMode) {
+    if (leavingSend && widget.startInSendMode) {
       if (ModalRoute.of(context)?.isCurrent == true) {
         Navigator.of(context).pop();
       }
       return;
     }
-    _senderCode.clear();
+    if (leavingSend) _senderCode.clear();
     _receiverCode.clear();
     setState(() {
       _mode = _TransferMode.receive;
       _state = const {};
-      _sendEntries = const [];
+      if (leavingSend) {
+        _sendDraft = const {};
+        _sendEntries = const [];
+      }
     });
     await _resumeRadar();
   }
@@ -259,6 +283,7 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
     'invalid_pairing_code' => '请输入有效的配对码',
     'pairing_code_attempts' => '配对码错误次数过多，请重新连接',
     'album_unavailable' => '相册仅支持图片和视频',
+    'invalid_receive_selection' => '请选择要接收的文件',
     'album_permission' => '请允许存储权限，或选择自定义文件夹',
     'not_enough_space' => '存储空间不足，腾出空间后可重试',
     'read_failed' => '无法读取所选文件，请重新选择',
@@ -271,11 +296,12 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
     _ => '无法连接发送设备，请重试',
   });
 
-  String _summary() {
-    final directories = _state['directories'] as int? ?? 0;
-    final bytes = _state['bytes'] as int?;
+  String _summary([Map<String, Object?>? details]) {
+    final data = details ?? _state;
+    final directories = data['directories'] as int? ?? 0;
+    final bytes = data['bytes'] as int?;
     return [
-      appText('{0} 个文件', [_state['files'] ?? 0]),
+      appText('{0} 个文件', [data['files'] ?? 0]),
       if (directories > 0) appText('{0} 个文件夹', [directories]),
       if (bytes != null) formatTransferBytes(bytes),
     ].join(' · ');
@@ -283,29 +309,22 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
 
   Future<void> _resumeRadar() => _call('search');
 
-  Future<void> _openSend() async {
-    await _call('reset');
+  Future<void> _openHome() async {
+    await _resumeRadar();
     if (!mounted) return;
     final downloads = await widget.takeDownloads?.call();
     if (!mounted) return;
-    setState(() {
-      _mode = _TransferMode.send;
-      _state = const {};
-    });
     if (downloads != null && downloads.isNotEmpty) {
       await _call('addDownloadSources', {'entries': downloads});
     }
   }
 
   Future<void> _openHistory() async {
-    await _call('reset');
-    if (!mounted) return;
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
         builder: (_) => const QuickTransferHistoryPage(methods: _methods),
       ),
     );
-    if (mounted) await _resumeRadar();
   }
 
   Future<void> _pickSendFiles() async {
@@ -347,66 +366,23 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
             ),
           ),
           actions: [
-            if (_atRadar)
-              PopupMenuButton<String>(
-                tooltip: appText('更多'),
-                position: PopupMenuPosition.under,
-                color: colors.surface,
-                surfaceTintColor: Colors.transparent,
-                elevation: 4,
-                menuPadding: const EdgeInsets.symmetric(vertical: 5),
-                constraints: const BoxConstraints(minWidth: 168, maxWidth: 280),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(16),
-                  side: BorderSide(color: colors.outlineVariant),
-                ),
-                clipBehavior: Clip.antiAlias,
-                onSelected: (action) =>
-                    action == 'send' ? _openSend() : _openHistory(),
-                itemBuilder: (_) => [
-                  for (final (action, label, icon) in const [
-                    ('send', '发送文件', Icons.send_rounded),
-                    ('history', '接收历史', Icons.history_rounded),
-                  ])
-                    PopupMenuItem(
-                      value: action,
-                      height: 52,
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
-                      child: Row(
-                        children: [
-                          Container(
-                            width: 32,
-                            height: 32,
-                            decoration: BoxDecoration(
-                              color: colors.primaryContainer,
-                              borderRadius: BorderRadius.circular(9),
-                            ),
-                            child: Icon(
-                              icon,
-                              size: 18,
-                              color: colors.onPrimaryContainer,
-                            ),
-                          ),
-                          const SizedBox(width: 10),
-                          Flexible(
-                            child: Text(
-                              appText(label),
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                ],
-              ),
-            if (_mode == _TransferMode.send && _editingSend)
+            if (_atRadar) ...[
               IconButton(
-                tooltip: appText('发送文件'),
-                onPressed: _hasSendSelection ? _sendTransfer : null,
-                icon: const Icon(Icons.send_rounded),
+                tooltip: appText('扫码连接'),
+                onPressed: _scan,
+                icon: const Icon(Icons.qr_code_scanner_rounded),
               ),
+              IconButton(
+                tooltip: appText('粘贴连接信息'),
+                onPressed: _pasteInvitation,
+                icon: const Icon(Icons.content_paste_outlined),
+              ),
+              IconButton(
+                tooltip: appText('接收历史'),
+                onPressed: _openHistory,
+                icon: const Icon(Icons.history_rounded),
+              ),
+            ],
           ],
         ),
         body: SafeArea(
@@ -414,13 +390,17 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
           child: Center(
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 560),
-              child: _mode == _TransferMode.send
+              child: _atRadar || _mode == _TransferMode.send
                   ? QuickTransferSendContents(
-                      header: _sendPage(),
+                      key: ValueKey(_atRadar),
+                      header: _atRadar ? _homeSections() : _sendPage(),
                       title: _showShare ? '发送内容' : '本次发送',
                       entries: _sendEntries,
                       methods: _methods,
-                      summary: _status == 'selected' ? _summary() : null,
+                      showEntries: !_atRadar || _sendExpanded,
+                      summary: _sendEntries.isEmpty
+                          ? null
+                          : _summary(_sendDraft),
                       onRemove: _editingSend
                           ? (paths) =>
                                 _call('removeSendItems', {'paths': paths})
@@ -435,22 +415,19 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
                             16,
                             _status == 'confirm' ? 4 : 28,
                           ),
-                          sliver: SliverToBoxAdapter(
-                            child: _atRadar ? _radarPage() : _receivePage(),
-                          ),
+                          sliver: SliverToBoxAdapter(child: _receivePage()),
                         ),
-                        if (_status == 'confirm')
+                        if (_incoming case final manifest?)
                           QuickTransferIncomingContents(
-                            key: ValueKey(
-                              _state['incomingId'] ?? _state['name'],
-                            ),
+                            key: ObjectKey(manifest),
                             methods: _methods,
-                            entries:
-                                (_state['items'] as List?)
-                                    ?.whereType<Map>()
-                                    .toList() ??
-                                const [],
+                            manifest: manifest,
                             incomingId: _state['incomingId'] as String?,
+                            selected: _receiveSelection,
+                            selectionEnabled:
+                                _state['receiveFolderBusy'] != true,
+                            onSelectionChanged: (selected) =>
+                                setState(() => _receiveSelection = selected),
                           ),
                       ],
                     ),
@@ -461,8 +438,87 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
     );
   }
 
+  Widget _homeSections() => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      _section(
+        title: '接收文件',
+        expanded: _receiveExpanded,
+        toggleLabel: _receiveExpanded ? '收起接收区' : '展开接收区',
+        onToggle: () => setState(() => _receiveExpanded = !_receiveExpanded),
+        child: _radarPage(),
+      ),
+      const Divider(height: 24),
+      _section(
+        title: '发送文件',
+        expanded: _sendExpanded,
+        toggleLabel: _sendExpanded ? '收起发送区' : '展开发送区',
+        onToggle: () {
+          if (_sendExpanded) FocusScope.of(context).unfocus();
+          setState(() => _sendExpanded = !_sendExpanded);
+        },
+        child: _sendPage(),
+      ),
+    ],
+  );
+
+  Widget _section({
+    required String title,
+    required bool expanded,
+    required String toggleLabel,
+    required VoidCallback onToggle,
+    required Widget child,
+  }) {
+    final duration = MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 240);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        ListTile(
+          contentPadding: const EdgeInsetsDirectional.only(start: 8),
+          title: Text(
+            appText(title),
+            style: Theme.of(context).textTheme.titleMedium,
+          ),
+          onTap: onToggle,
+          trailing: Tooltip(
+            message: appText(toggleLabel),
+            child: AnimatedRotation(
+              turns: expanded ? 0.5 : 0,
+              duration: duration,
+              child: const Padding(
+                padding: EdgeInsets.all(12),
+                child: Icon(Icons.expand_more_rounded),
+              ),
+            ),
+          ),
+        ),
+        if (duration == Duration.zero)
+          if (expanded) child else const SizedBox.shrink()
+        else
+          TweenAnimationBuilder<double>(
+            tween: Tween(end: expanded ? 1.0 : 0.0),
+            duration: duration,
+            curve: Curves.easeInOutCubic,
+            child: child,
+            builder: (context, heightFactor, content) => heightFactor == 0
+                ? const SizedBox.shrink()
+                : ClipRect(
+                    child: Align(
+                      alignment: Alignment.topCenter,
+                      heightFactor: heightFactor,
+                      child: IgnorePointer(ignoring: !expanded, child: content),
+                    ),
+                  ),
+          ),
+      ],
+    );
+  }
+
   Widget _sendPage() {
-    switch (_status) {
+    final sendState = _atRadar ? _sendDraft : _state;
+    switch (sendState['status']) {
       case 'reading':
         return _busy('正在读取所选文件…');
       case 'starting':
@@ -491,8 +547,8 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
         return _sharePage(active: _status == 'sharing');
       default:
         final hotspotError =
-            _status == 'error' &&
-            (_state['error'] as String? ?? '').startsWith('hotspot_');
+            sendState['status'] == 'error' &&
+            (sendState['error'] as String? ?? '').startsWith('hotspot_');
         final canUseSystemHotspot =
             hotspotError &&
             !const {
@@ -538,8 +594,11 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
                 counterText: '',
               ),
             ),
-            if (_status == 'error')
-              Padding(padding: const EdgeInsets.only(top: 12), child: _error()),
+            if (sendState['status'] == 'error')
+              Padding(
+                padding: const EdgeInsets.only(top: 12),
+                child: _error(sendState),
+              ),
             if (hotspotError && _hasSendSelection)
               _actions([
                 if (canUseSystemHotspot)
@@ -552,6 +611,12 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
                   child: Text(appText('打开 Wi-Fi 设置')),
                 ),
               ]),
+            const SizedBox(height: 12),
+            FilledButton.icon(
+              onPressed: _hasSendSelection ? _sendTransfer : null,
+              icon: const Icon(Icons.send_rounded),
+              label: Text(appText('开始发送')),
+            ),
           ],
         );
     }
@@ -680,7 +745,9 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
     final status = device['status'];
     final id = device['id'] as int?;
     final shareId = _state['shareId'] as String?;
-    final total = _state['bytes'] as int?;
+    final total =
+        (device.containsKey('bytes') ? device['bytes'] : _state['bytes'])
+            as int?;
     final receiving = status == 'receiving';
     final fraction = receiving && total != null && total > 0
         ? ((device['transferred'] as int? ?? 0) / total)
@@ -704,6 +771,11 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
       'cancelled' => Icons.cancel_outlined,
       _ => Icons.smartphone_rounded,
     };
+    final removeLabel = switch (status) {
+      'cancelled' => '删除已取消的设备',
+      'failed' => '删除接收失败的设备',
+      _ => null,
+    };
     return ListTile(
       key: ValueKey(device['id']),
       contentPadding: EdgeInsets.zero,
@@ -725,14 +797,12 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
           ],
         ],
       ),
-      trailing: status == 'cancelled' && id != null && shareId != null
+      trailing: removeLabel != null && id != null && shareId != null
           ? IconButton(
-              tooltip: appText('删除已取消的设备'),
+              tooltip: appText(removeLabel),
               icon: const Icon(Icons.delete_outline_rounded),
-              onPressed: () => _call('removeCancelledDevice', {
-                'shareId': shareId,
-                'id': id,
-              }),
+              onPressed: () =>
+                  _call('removeReceiver', {'shareId': shareId, 'id': id}),
             )
           : null,
     );
@@ -853,16 +923,6 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
                 onPressed: () => _call('enableWifi'),
                 child: Text(appText('开启 Wi-Fi')),
               ),
-            OutlinedButton.icon(
-              onPressed: _scan,
-              icon: const Icon(Icons.qr_code_scanner_rounded),
-              label: Text(appText('扫码连接')),
-            ),
-            TextButton.icon(
-              onPressed: _pasteInvitation,
-              icon: const Icon(Icons.content_paste_outlined),
-              label: Text(appText('粘贴连接信息')),
-            ),
             if (joining)
               TextButton(onPressed: _resumeRadar, child: Text(appText('取消')))
             else if (failed && _state['error'] != 'wifi_permission')
@@ -877,6 +937,9 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
       ],
     );
   }
+
+  Future<void> _receiveSelected(String action) =>
+      _call(action, {'indices': _receiveSelection.toList()..sort()});
 
   Widget _receivePage() {
     switch (_status) {
@@ -966,7 +1029,14 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
           ],
         );
       case 'confirm':
-        final albumAvailable = _state['albumAvailable'] == true;
+        final manifest = _incoming!;
+        final hasSelection = _receiveSelection.isNotEmpty;
+        final selectedFiles = _receiveSelection
+            .map((index) => manifest.entries[index])
+            .where((entry) => entry['folder'] != true);
+        final albumAvailable =
+            selectedFiles.isNotEmpty &&
+            selectedFiles.every((entry) => entry['albumSupported'] == true);
         final folder = _state['receiveFolder'] as String?;
         final checkingFolder = _state['receiveFolderBusy'] == true;
         final location = folder == null
@@ -1013,21 +1083,28 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
               _note(appText('文件夹不可写，请重新选择保存位置。')),
             _actions([
               FilledButton.icon(
-                onPressed: folder != null && !checkingFolder
-                    ? () => _call('receiveToFolder')
+                onPressed: hasSelection && folder != null && !checkingFolder
+                    ? () => _receiveSelected('receiveToFolder')
                     : null,
                 icon: const Icon(Icons.download_outlined),
                 label: Text(appText('接收')),
               ),
               OutlinedButton.icon(
                 onPressed: albumAvailable && !checkingFolder
-                    ? () => _call('receiveToAlbum')
+                    ? () => _receiveSelected('receiveToAlbum')
                     : null,
                 icon: const Icon(Icons.photo_library_outlined),
                 label: Text(appText('放入相册')),
               ),
             ]),
-            if (!albumAvailable) _note(appText('相册仅支持图片和视频')),
+            if (!hasSelection)
+              _note(appText('请选择要接收的文件'))
+            else if (!albumAvailable)
+              _note(appText('相册仅支持图片和视频')),
+            if (_state['selectFiles'] == false &&
+                hasSelection &&
+                _receiveSelection.length < manifest.all.length)
+              _note(appText('此发送端会传输整批文件，手机只保存已选文件。')),
           ],
         );
       case 'receiving':
@@ -1186,8 +1263,8 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
     ],
   );
 
-  Widget _error() => Text(
-    _errorLabel(_state['error'] as String?),
+  Widget _error([Map<String, Object?>? details]) => Text(
+    _errorLabel((details ?? _state)['error'] as String?),
     style: TextStyle(color: Theme.of(context).colorScheme.error),
   );
 

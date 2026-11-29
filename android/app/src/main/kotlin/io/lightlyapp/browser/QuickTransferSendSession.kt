@@ -52,8 +52,8 @@ internal class QuickTransferSendSession(
         publish(false, devices.values.toList())
     }
 
-    fun removeCancelledDevice(id: Int): Unit = lock.withLock {
-        if (devices[id]?.get("status") != "cancelled") return
+    fun removeReceiver(id: Int): Unit = lock.withLock {
+        if (devices[id]?.get("status") !in setOf("cancelled", "failed")) return
         devices.remove(id)
         publish(finished, devices.values.toList())
     }

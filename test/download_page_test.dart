@@ -492,7 +492,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('发送文件'), findsOneWidget);
     expect(transferCalls.map((call) => call.method), [
-      'reset',
+      'search',
       'addDownloadSources',
     ]);
     final entries = (transferCalls.last.arguments as Map)['entries'] as List;
@@ -1412,7 +1412,10 @@ void main() {
         () => calls.any((call) => call.method == 'addDownloadSources'),
       );
       expect(find.text('发送文件'), findsOneWidget);
-      expect(calls.map((call) => call.method), ['reset', 'addDownloadSources']);
+      expect(calls.map((call) => call.method), [
+        'search',
+        'addDownloadSources',
+      ]);
       expect(calls.last.arguments, {
         'entries': [
           {'path': history.load().single['outputPath']},
@@ -1421,14 +1424,18 @@ void main() {
       await messenger.handlePlatformMessage(
         events.name,
         const StandardMethodCodec().encodeSuccessEnvelope({
-          'status': 'selected',
-          'contents': [
-            {
-              'path': ['after.pdf'],
-              'folder': false,
-              'bytes': 8,
-            },
-          ],
+          'sendDraft': {
+            'status': 'selected',
+            'files': 1,
+            'bytes': 8,
+            'contents': [
+              {
+                'path': ['after.pdf'],
+                'folder': false,
+                'bytes': 8,
+              },
+            ],
+          },
         }),
         (_) {},
       );
