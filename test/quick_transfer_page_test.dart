@@ -1180,6 +1180,15 @@ void main() {
       ),
       findsNWidgets(2),
     );
+    final photoCheck = find.byWidgetPredicate(
+      (widget) => widget is Checkbox && widget.semanticLabel == '照片.png',
+    );
+    expect(tester.widget<Checkbox>(photoCheck).shape, isA<CircleBorder>());
+    expect(tester.getSize(photoCheck).shortestSide, greaterThanOrEqualTo(48));
+    expect(tester.widget<Checkbox>(photoCheck).value, isFalse);
+    await tester.tap(photoCheck);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Checkbox>(photoCheck).value, isTrue);
 
     await tester.tap(find.text('资料'));
     await tester.pumpAndSettle();
@@ -1188,6 +1197,7 @@ void main() {
     await tester.tap(find.byTooltip('列表视图'));
     await tester.pumpAndSettle();
     expect(find.text('照片.png'), findsOneWidget);
+    expect(tester.widget<Checkbox>(photoCheck).value, isTrue);
     expect(calls.where((call) => call.method == 'chooseDestination'), isEmpty);
   });
 

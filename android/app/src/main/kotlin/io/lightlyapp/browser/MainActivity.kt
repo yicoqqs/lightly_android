@@ -25,6 +25,7 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
+import androidx.core.content.IntentCompat
 import java.io.ByteArrayOutputStream
 import java.io.File
 import io.flutter.embedding.android.FlutterActivity
@@ -60,6 +61,7 @@ class MainActivity : FlutterActivity() {
     private val incomingLinks = ArrayDeque<String>()
     private val incomingPages = ArrayDeque<String>()
     private val incomingVideos = ArrayDeque<Map<String, Any>>()
+    private var incomingSharedFiles: List<String>? = null
     private var downloadsRequested = false
     private val browserPreferences by lazy { getSharedPreferences("mobile-browser", MODE_PRIVATE) }
 
@@ -91,7 +93,14 @@ class MainActivity : FlutterActivity() {
                 downloadsChannel?.invokeMethod("downloadsRequested", null)
             }
             STOP_CAST -> downloadsChannel?.invokeMethod("stopCast", null)
-            Intent.ACTION_SEND -> {
+            Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> {
+                val files = sharedFileUris(intent)
+                if (files != null) {
+                    webFullscreen.exitFromBack()
+                    incomingSharedFiles = files
+                    downloadsChannel?.invokeMethod("sharedFilesAvailable", null)
+                    return
+                }
                 val link = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim()
                 if (!link.isNullOrEmpty() && link.length <= 32768) {
                     if (incomingLinks.size >= 8) incomingLinks.removeFirst()
@@ -113,6 +122,26 @@ class MainActivity : FlutterActivity() {
             }
         }
     }
+
+    private fun sharedFileUris(intent: Intent): List<String>? = runCatching {
+        val multiple = intent.action == Intent.ACTION_SEND_MULTIPLE
+        val streams = if (multiple) {
+            IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
+        } else {
+            listOfNotNull(IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java))
+        }
+        val uris = streams.ifEmpty {
+            intent.clipData?.let { clip ->
+                (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }
+            }.orEmpty()
+        }.distinct()
+        when {
+            uris.size > QuickTransferProtocol.maxEntries -> emptyList()
+            uris.isNotEmpty() -> uris.map(Uri::toString)
+            multiple || intent.hasExtra(Intent.EXTRA_STREAM) -> emptyList()
+            else -> null
+        }
+    }.getOrElse { emptyList() }
 
     private fun displayName(uri: Uri): String? = runCatching {
         contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
@@ -493,6 +522,10 @@ class MainActivity : FlutterActivity() {
                     result.success(incomingLinks.removeFirstOrNull())
                 } else if (call.method == "takeIncomingPage") {
                     result.success(incomingPages.removeFirstOrNull())
+                } else if (call.method == "takeIncomingSharedFiles") {
+                    val files = incomingSharedFiles
+                    incomingSharedFiles = null
+                    result.success(files)
                 } else if (call.method == "takeDownloadsRequest") {
                     val requested = downloadsRequested
                     downloadsRequested = false

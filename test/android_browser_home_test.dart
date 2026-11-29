@@ -16,6 +16,7 @@ import 'package:lightly_android/cast_dialog.dart';
 import 'package:lightly_android/dlna_cast.dart';
 import 'package:lightly_android/douyin_video_dialog.dart';
 import 'package:lightly_android/main.dart' show DownloadApp;
+import 'package:lightly_android/quick_transfer_page.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -25,6 +26,7 @@ void main() {
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   String? sharedLink;
+  List<String>? sharedFiles;
   String? savedSearchEngine;
   String? savedSearchHistory;
   String? scanResult;
@@ -45,6 +47,7 @@ void main() {
 
   setUp(() {
     sharedLink = null;
+    sharedFiles = null;
     savedSearchEngine = null;
     savedSearchHistory = null;
     scanResult = null;
@@ -164,6 +167,10 @@ void main() {
           final link = sharedLink;
           sharedLink = null;
           return link;
+        case 'takeIncomingSharedFiles':
+          final files = sharedFiles;
+          sharedFiles = null;
+          return files;
         case 'takeDownloadsRequest':
           return false;
         case 'scanQrCode':
@@ -1382,6 +1389,127 @@ void main() {
     expect(atRoot.id, revised);
     expect(atRoot.title, '新名称');
     await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('system shares open the sender and replace the current draft', (
+    tester,
+  ) async {
+    const transfer = MethodChannel('lightly/quick_transfer');
+    const events = MethodChannel('lightly/quick_transfer/events');
+    const codec = StandardMethodCodec();
+    final requests = <MethodCall>[];
+    var listeners = 0;
+    messenger.setMockMethodCallHandler(transfer, (call) async {
+      requests.add(call);
+      return null;
+    });
+    messenger.setMockMethodCallHandler(events, (call) async {
+      if (call.method == 'listen') listeners++;
+      return null;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(transfer, null);
+      messenger.setMockMethodCallHandler(events, null);
+    });
+
+    Future<void> emit(Map<String, Object?> data) async {
+      await messenger.handlePlatformMessage(
+        events.name,
+        codec.encodeSuccessEnvelope(data),
+        (_) {},
+      );
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> shareAgain(List<String> uris) async {
+      sharedFiles = uris;
+      await messenger.handlePlatformMessage(
+        androidDownloads.name,
+        codec.encodeMethodCall(const MethodCall('sharedFilesAvailable')),
+        (_) {},
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+    }
+
+    const firstFiles = [
+      'content://share/report.pdf',
+      'content://share/tasks.txt',
+    ];
+    sharedFiles = firstFiles;
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: AndroidBrowserHome(
+          downloads: _emptyDownloads,
+          onDownload: _ignoreDownload,
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.byType(QuickTransferPage), findsOneWidget);
+    expect(find.byTooltip('展开接收区'), findsOneWidget);
+    expect(requests.map((call) => call.method), [
+      'search',
+      'replaceSharedSources',
+    ]);
+    expect(requests.last.arguments, {'uris': firstFiles});
+    await emit({
+      'sendDraft': {
+        'status': 'selected',
+        'files': 2,
+        'contents': [
+          {
+            'path': ['report.pdf'],
+            'bytes': 32,
+          },
+          {
+            'path': ['tasks.txt'],
+            'bytes': 16,
+          },
+        ],
+      },
+    });
+    expect(find.text('report.pdf'), findsOneWidget);
+    expect(find.text('tasks.txt'), findsOneWidget);
+
+    const replacement = ['content://share/latest.pdf'];
+    await shareAgain(replacement);
+    expect(listeners, 1);
+    expect(requests.last.method, 'replaceSharedSources');
+    expect(requests.last.arguments, {'uris': replacement});
+    expect(find.text('report.pdf'), findsNothing);
+    expect(find.text('tasks.txt'), findsNothing);
+    await emit({
+      'sendDraft': {
+        'status': 'selected',
+        'files': 1,
+        'contents': [
+          {
+            'path': ['latest.pdf'],
+            'bytes': 32,
+          },
+        ],
+      },
+    });
+    expect(find.text('latest.pdf'), findsOneWidget);
+    expect(find.text('开始发送'), findsOneWidget);
+
+    await emit({'status': 'sharing', 'shareId': 'current-share'});
+    final before = requests.length;
+    const pending = ['content://share/next.pdf'];
+    await shareAgain(pending);
+    expect(find.text('停止发送'), findsOneWidget);
+    expect(requests, hasLength(before));
+    await emit({'status': 'share_finished', 'shareId': 'current-share'});
+    await tester.tap(find.text('完成'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(requests.last.method, 'replaceSharedSources');
+    expect(requests.last.arguments, {'uris': pending});
+    expect(listeners, 1);
+    expect(find.byType(QuickTransferPage), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('shared links switch to downloads before opening the task', (

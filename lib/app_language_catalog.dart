@@ -1207,6 +1207,8 @@ const englishAppMessages = <String, String>{
   "{0} 个文件": "Files: {0}",
   "{0} 个文件夹": "Folders: {0}",
   "正在读取所选文件…": "Reading the selected files…",
+  "已暂存分享文件，结束当前快传后可发送":
+      "Shared files are ready to add after the current transfer ends.",
   "正在准备连接…": "Preparing the connection…",
   "邀请接收": "Invite receivers",
   "分享已结束": "Sharing ended",
@@ -2336,6 +2338,7 @@ const traditionalAppMessages = <String, String>{
   "{0} 个文件": "{0} 個檔案",
   "{0} 个文件夹": "{0} 個資料夾",
   "正在读取所选文件…": "正在讀取所選檔案…",
+  "已暂存分享文件，结束当前快传后可发送": "已暫存分享檔案，結束目前的快傳後即可傳送。",
   "正在准备连接…": "正在準備連線…",
   "邀请接收": "邀請接收",
   "分享已结束": "分享已結束",

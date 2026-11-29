@@ -189,6 +189,7 @@ class _AndroidBrowserHomeState extends State<AndroidBrowserHome>
     androidDownloads.setMethodCallHandler((call) async {
       if (call.method == 'linksAvailable' ||
           call.method == 'pagesAvailable' ||
+          call.method == 'sharedFilesAvailable' ||
           call.method == 'downloadsRequested') {
         unawaited(_readAndroidRequests());
       } else if (call.method == 'downloadNetworkChanged') {
@@ -414,6 +415,13 @@ class _AndroidBrowserHomeState extends State<AndroidBrowserHome>
         );
         if (!mounted) return;
         if (open == true) _openDownloads();
+        final sharedFiles = await androidDownloads.invokeListMethod<String>(
+          'takeIncomingSharedFiles',
+        );
+        if (!mounted) return;
+        if (sharedFiles != null) {
+          await QuickTransferPage.openSharedFiles(context, sharedFiles);
+        }
         while (mounted) {
           final page = await androidDownloads.invokeMethod<String>(
             'takeIncomingPage',

@@ -216,6 +216,19 @@ internal class QuickTransfer(
                                 Uri.parse(requireNotNull(it["uri"] as? String)), it["folder"] == true)
                         } }
                     }
+                    "replaceSharedSources" -> {
+                        val uris = call.argument<List<String>>("uris").orEmpty()
+                        collectSources(replace = true) {
+                            require(uris.size in 1..QuickTransferProtocol.maxEntries)
+                            uris.map { value ->
+                                val uri = Uri.parse(value)
+                                require(uri.scheme == "content" &&
+                                    activity.checkUriPermission(uri, Process.myPid(), Process.myUid(),
+                                        Intent.FLAG_GRANT_READ_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED)
+                                QuickTransferStorage.Selection(uri)
+                            }
+                        }
+                    }
                     "addDownloadSources" -> {
                         val entries = requireNotNull(call.argument<List<Map<String, Any?>>>("entries"))
                         require(entries.size in 1..QuickTransferProtocol.maxEntries)
@@ -680,12 +693,13 @@ internal class QuickTransfer(
         return node(root)
     }
 
-    private fun collectSources(selections: () -> List<QuickTransferStorage.Selection>) {
+    private fun collectSources(replace: Boolean = false, selections: () -> List<QuickTransferStorage.Selection>) {
+        if (replace) sources = emptyList()
         val previous = sources
         readingSources?.close()
         val job = QuickTransferRun()
         readingSources = job
-        publishDraft(sendDraft + ("status" to "reading"))
+        publishDraft(if (replace) mapOf("status" to "reading") else sendDraft + ("status" to "reading"))
         workers.execute {
             val result = try {
                 runCatching { storage.listSources(selections(), previous, job::checkActive) }

@@ -171,15 +171,7 @@ class QuickTransferFileView extends StatelessWidget {
               children: [
                 InkWell(onTap: onOpen(item), child: content),
                 if (selectionControl?.call(item) case final control?)
-                  PositionedDirectional(
-                    top: 4,
-                    end: 4,
-                    child: Material(
-                      color: colors.surface,
-                      shape: const CircleBorder(),
-                      child: control,
-                    ),
-                  ),
+                  PositionedDirectional(top: 0, end: 0, child: control),
               ],
             ),
           );
@@ -289,10 +281,34 @@ class _IncomingContentsState extends State<QuickTransferIncomingContents> {
     final indices = widget.manifest.indicesFor(item.path);
     final checked = indices.every(widget.selected.contains);
     final partial = !checked && indices.any(widget.selected.contains);
+    final overMedia = _grid && item.media != null;
+    final colors = Theme.of(context).colorScheme;
     return Checkbox(
       value: partial ? null : checked,
       tristate: item.folder,
       semanticLabel: item.name,
+      shape: const CircleBorder(),
+      side: overMedia
+          ? const WidgetStateBorderSide.fromMap({
+              WidgetState.disabled: BorderSide(
+                color: Colors.white54,
+                width: 1.5,
+              ),
+              WidgetState.any: BorderSide(color: Colors.white, width: 1.5),
+            })
+          : null,
+      fillColor: overMedia
+          ? WidgetStateProperty.resolveWith(
+              (states) =>
+                  states.contains(WidgetState.selected) &&
+                      !states.contains(WidgetState.disabled)
+                  ? colors.primary
+                  : const Color(0x99252125),
+            )
+          : null,
+      checkColor: overMedia
+          ? (widget.selectionEnabled ? colors.onPrimary : Colors.white70)
+          : null,
       onChanged: widget.selectionEnabled ? (_) => _toggle(indices) : null,
     );
   }

@@ -24,10 +24,45 @@ class QuickTransferPage extends StatefulWidget {
     super.key,
     this.takeDownloads,
     this.startInSendMode = false,
+    this.sharedFiles,
   });
 
   final Future<List<Map<String, Object?>>> Function()? takeDownloads;
   final bool startInSendMode;
+  final List<String>? sharedFiles;
+  static final _openPages = Expando<_QuickTransferPageState>();
+
+  static Future<void> openSharedFiles(
+    BuildContext context,
+    List<String> files,
+  ) async {
+    final navigator = Navigator.of(context);
+    if (_openPages[navigator] case final page?) {
+      final route = page._route!;
+      if (route.isActive) {
+        page._pendingSharedFiles = files;
+        if (page._atRadar) {
+          navigator.popUntil((candidate) => candidate == route);
+          await page._loadSharedFiles();
+        } else {
+          page._message(appText('已暂存分享文件，结束当前快传后可发送'));
+        }
+        return;
+      }
+      await route.completed;
+      if (!context.mounted) return;
+      return openSharedFiles(context, files);
+    }
+    unawaited(
+      navigator.push<void>(
+        MaterialPageRoute(
+          builder: (_) =>
+              QuickTransferPage(startInSendMode: true, sharedFiles: files),
+        ),
+      ),
+    );
+    await WidgetsBinding.instance.endOfFrame;
+  }
 
   @override
   State<QuickTransferPage> createState() => _QuickTransferPageState();
@@ -35,6 +70,8 @@ class QuickTransferPage extends StatefulWidget {
 
 class _QuickTransferPageState extends State<QuickTransferPage> {
   late final StreamSubscription<Object?> _subscription;
+  NavigatorState? _navigator;
+  ModalRoute<dynamic>? _route;
   _TransferMode _mode = _TransferMode.receive;
   Map<String, Object?> _state = const {};
   Map<String, Object?> _sendDraft = const {};
@@ -49,6 +86,8 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
   bool _useIpv6 = false;
   late bool _receiveExpanded = !widget.startInSendMode;
   bool _sendExpanded = true;
+  late List<String>? _pendingSharedFiles = widget.sharedFiles;
+  bool _sharedDraft = false;
 
   String get _status => _state['status'] as String? ?? 'idle';
   bool get _editingSend =>
@@ -56,7 +95,8 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
       _sendDraft['status'] != 'reading';
   bool get _showShare => _status == 'sharing' || _status == 'share_finished';
   bool get _hasSendSelection =>
-      _sendEntries.isNotEmpty || _state['hasSelection'] == true;
+      _sendEntries.isNotEmpty ||
+      (_mode == _TransferMode.send && _state['hasSelection'] == true);
   bool get _atRadar =>
       _mode == _TransferMode.receive &&
       const {
@@ -121,6 +161,9 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
             }
             _state = next;
           });
+          if (_atRadar && _route?.isCurrent == true) {
+            unawaited(_loadSharedFiles());
+          }
         }
       },
       onError: (Object error) {
@@ -134,7 +177,21 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final route = ModalRoute.of(context);
+    if (_navigator != null || route == null) return;
+    _route = route;
+    final navigator = _navigator = Navigator.of(context);
+    QuickTransferPage._openPages[navigator] = this;
+  }
+
+  @override
   void dispose() {
+    final navigator = _navigator;
+    if (navigator != null && QuickTransferPage._openPages[navigator] == this) {
+      QuickTransferPage._openPages[navigator] = null;
+    }
     unawaited(_subscription.cancel());
     _senderCode.dispose();
     _receiverCode.dispose();
@@ -244,7 +301,7 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
     final leavingSend = _mode == _TransferMode.send;
     if (leavingSend) await _call('reset');
     if (!mounted) return;
-    if (leavingSend && widget.startInSendMode) {
+    if (leavingSend && widget.startInSendMode && _pendingSharedFiles == null) {
       if (ModalRoute.of(context)?.isCurrent == true) {
         Navigator.of(context).pop();
       }
@@ -261,6 +318,7 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
       }
     });
     await _resumeRadar();
+    if (mounted) await _loadSharedFiles();
   }
 
   String _errorLabel(String? code) => appText(switch (code) {
@@ -312,10 +370,42 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
   Future<void> _openHome() async {
     await _resumeRadar();
     if (!mounted) return;
+    if (_pendingSharedFiles != null) {
+      await _loadSharedFiles();
+      return;
+    }
+    if (_sharedDraft) return;
     final downloads = await widget.takeDownloads?.call();
-    if (!mounted) return;
+    if (!mounted || _sharedDraft) return;
     if (downloads != null && downloads.isNotEmpty) {
       await _call('addDownloadSources', {'entries': downloads});
+    }
+  }
+
+  Future<void> _loadSharedFiles() async {
+    final files = _pendingSharedFiles;
+    if (files == null || !_atRadar) return;
+    _pendingSharedFiles = null;
+    _senderCode.clear();
+    setState(() {
+      _sharedDraft = true;
+      _sendEntries = const [];
+      _sendDraft = const {'status': 'reading'};
+      _receiveExpanded = false;
+      _sendExpanded = true;
+    });
+    try {
+      await _methods.invokeMethod<void>('replaceSharedSources', {
+        'uris': files,
+      });
+    } on PlatformException catch (error) {
+      if (mounted)
+        setState(() => _sendDraft = {'status': 'error', 'error': error.code});
+    } on MissingPluginException {
+      if (mounted)
+        setState(
+          () => _sendDraft = const {'status': 'error', 'error': 'read_failed'},
+        );
     }
   }
 
