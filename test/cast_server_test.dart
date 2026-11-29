@@ -54,6 +54,17 @@ void main() {
     final client = HttpClient();
     addTearDown(() => client.close(force: true));
 
+    final head = await client.headUrl(Uri.parse(server.playUrl));
+    head.headers.set('getcontentFeatures.dlna.org', '1');
+    final info = await head.close();
+    expect(
+      info.headers.value('contentFeatures.dlna.org'),
+      server.dlnaContentFeatures,
+    );
+    expect(server.dlnaContentFeatures, contains('DLNA.ORG_OP=01'));
+    expect(info.headers.value(HttpHeaders.acceptRangesHeader), 'bytes');
+    await info.drain<void>();
+
     final request = await client.getUrl(Uri.parse(server.playUrl));
     request.headers.set(HttpHeaders.rangeHeader, 'bytes=10-19');
     final response = await request.close();

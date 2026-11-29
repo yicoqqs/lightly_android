@@ -5,6 +5,23 @@ import 'package:lightly_android/task_history.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'download percentages keep two decimals without rounding up to complete',
+    () {
+      final task = DownloadTask('https://example.com/video.mp4', 'HTTP 文件')
+        ..state = 'active'
+        ..remainingDownloadBytes = 1000
+        ..downloadBytesPerSecond = 1000
+        ..progress = 1 / 3;
+
+      expect(task.downloadEstimate, endsWith('33.33%'));
+      task.progress = 0.99998;
+      expect(task.downloadEstimate, endsWith('99.99%'));
+      task.progress = 1;
+      expect(task.downloadEstimate, endsWith('100.00%'));
+    },
+  );
+
   test('playback position survives completion and history reload', () async {
     final store = TaskHistoryStore.memory();
     final original = DownloadTask.fromRecord({

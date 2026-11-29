@@ -11,6 +11,7 @@ import 'browser_navigation.dart';
 import 'browser_sync.dart';
 import 'browser_sync_page.dart';
 import 'app_language.dart';
+import 'file_action_menu.dart';
 
 String _folderLabel(String? path) => path ?? appText('书签顶层');
 
@@ -440,17 +441,29 @@ class _BrowserLibraryPageState extends State<BrowserLibraryPage> {
     required ValueChanged<_BookmarkAction> onSelected,
   }) => PopupMenuButton<_BookmarkAction>(
     tooltip: appText('书签操作'),
+    color: Theme.of(context).colorScheme.surface,
+    surfaceTintColor: Colors.transparent,
+    shape: fileActionMenuShape,
     onSelected: onSelected,
     itemBuilder: (_) => _menuItems(folder),
   );
 
   List<PopupMenuEntry<_BookmarkAction>> _menuItems(bool folder) => [
-    PopupMenuItem(
-      value: _BookmarkAction.edit,
-      child: Text(folder ? appText('重命名') : appText('编辑名称和网址')),
+    fileActionMenuItem(
+      _BookmarkAction.edit,
+      folder ? appText('重命名') : appText('编辑名称和网址'),
+      Icons.edit_outlined,
     ),
-    PopupMenuItem(value: _BookmarkAction.move, child: Text(appText('移动到…'))),
-    PopupMenuItem(value: _BookmarkAction.delete, child: Text(appText('删除'))),
+    fileActionMenuItem(
+      _BookmarkAction.move,
+      appText('移动到…'),
+      Icons.drive_file_move_outlined,
+    ),
+    fileActionMenuItem(
+      _BookmarkAction.delete,
+      appText('删除'),
+      Icons.delete_outline,
+    ),
   ];
 
   Future<void> _openEditMenu(
@@ -470,6 +483,9 @@ class _BrowserLibraryPageState extends State<BrowserLibraryPage> {
     final action = await showMenu<_BookmarkAction>(
       context: rowContext,
       position: RelativeRect.fromSize(anchor & Size.zero, overlay.size),
+      color: Theme.of(rowContext).colorScheme.surface,
+      surfaceTintColor: Colors.transparent,
+      shape: fileActionMenuShape,
       items: _menuItems(folder),
     );
     if (mounted && _canEdit && action != null) onSelected(action);

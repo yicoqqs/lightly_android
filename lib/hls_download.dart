@@ -10,6 +10,7 @@ import 'package:cryptography/cryptography.dart';
 import 'android_storage.dart';
 import 'browser_navigation.dart';
 import 'dash_manifest.dart';
+import 'download_rate.dart';
 import 'video_http.dart';
 import 'app_language.dart';
 
@@ -59,10 +60,12 @@ class HlsTransfer {
   HttpServer? _preview;
   Directory? _cleanup;
   Future<Directory>? _publishedParts;
+  int? _publishedPackageBytes;
   bool _finished = false;
   bool _cancelled = false;
 
   bool get cancelled => _cancelled;
+  int? get publishedPackageBytes => _publishedPackageBytes;
   bool get canPreview =>
       !_cancelled &&
       !_finished &&
@@ -239,7 +242,64 @@ Future<void> clearHlsTransfer(Directory directory) async {
   }
 }
 
+Directory reserveHlsPackageFolder(File manifest, String? suggestedName) =>
+    Directory(_availablePath(_hlsOutputBase(manifest, suggestedName), ''))
+      ..createSync();
+
+String _hlsOutputBase(File manifest, String? suggestedName) {
+  final name = (suggestedName ?? manifest.uri.pathSegments.last)
+      .replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]'), ' ')
+      .trim();
+  final stem = name
+      .replaceFirst(RegExp(r'\.(?:m3u8|mpd)$', caseSensitive: false), '')
+      .replaceAll(RegExp(r'^[. ]+|[. ]+$'), '');
+  return '${manifest.parent.path}/${stem.isEmpty ? '网页视频' : stem}';
+}
+
+Directory _hlsPackageParts(Directory folder) =>
+    Directory('${folder.path}/$_partsFolder');
+
+File _hlsPackageManifest(Directory folder) => File(
+  '${folder.path}/${folder.uri.pathSegments.where((name) => name.isNotEmpty).last}.m3u8',
+);
+
+File _pendingHlsManifest(Directory folder) =>
+    File('${folder.path}/.lightly-playlist.m3u8');
+
+Future<void> _removeEmptyDirectory(Directory directory) async {
+  if (await FileSystemEntity.type(directory.path, followLinks: false) ==
+          FileSystemEntityType.directory &&
+      await directory.list(followLinks: false).isEmpty) {
+    await directory.delete();
+  }
+}
+
+Future<void> discardHlsPackageDraft(
+  Directory folder, {
+  required bool deletePublished,
+}) async {
+  if (await FileSystemEntity.type(folder.path, followLinks: false) !=
+      FileSystemEntityType.directory)
+    return;
+  final manifest = _hlsPackageManifest(folder);
+  final published = await OfflineHlsVideo.open(manifest);
+  if (published != null) {
+    if (deletePublished) {
+      await _removeHlsCheckpoints(published.parts);
+      await published.delete();
+    }
+    return;
+  }
+  final parts = _hlsPackageParts(folder);
+  await _clearHlsPackageParts(parts);
+  final pending = _pendingHlsManifest(folder);
+  if (await pending.exists()) await pending.delete();
+  await _removeEmptyDirectory(parts);
+  await _removeEmptyDirectory(folder);
+}
+
 const _maxParallelSegments = 6;
+const _maxParallelPublishCopies = 4;
 
 Future<HlsPlaylist> inspectHlsPlaylist(
   Uri source, {
@@ -270,16 +330,21 @@ Future<File> downloadHlsVideo({
   String? referer,
   String? userAgent,
   String? taskId,
+  Directory? packageFolder,
   int connections = _maxParallelSegments,
   HlsTransfer? transfer,
   HlsPlaylist? initialPlaylist,
   Uri? audioSource,
   void Function(HlsTransferProgress)? onProgress,
   void Function()? onFinalize,
+  void Function(double)? onMp4Progress,
+  void Function(int completed, int total)? onCopyProgress,
 }) async {
   final job = transfer ?? HlsTransfer();
   job._checkCancelled();
-  final scratch = taskId == null
+  final scratch = packageFolder != null
+      ? _hlsPackageParts(packageFolder)
+      : taskId == null
       ? await manifest.parent.createTemp('.lightly-hls-')
       : hlsTransferDirectory(manifest, taskId);
   HttpClient? client;
@@ -287,13 +352,30 @@ Future<File> downloadHlsVideo({
   var finished = false;
   try {
     job._checkCancelled();
-    final name = (suggestedName ?? manifest.uri.pathSegments.last)
-        .replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]'), ' ')
-        .trim();
-    final stem = name
-        .replaceFirst(RegExp(r'\.(?:m3u8|mpd)$', caseSensitive: false), '')
-        .replaceFirst(RegExp(r'[. ]+$'), '');
-    final base = '${manifest.parent.path}/${stem.isEmpty ? '网页视频' : stem}';
+    final base = _hlsOutputBase(manifest, suggestedName);
+
+    if (packageFolder != null) {
+      final type = await FileSystemEntity.type(
+        packageFolder.path,
+        followLinks: false,
+      );
+      if (type != FileSystemEntityType.directory &&
+          type != FileSystemEntityType.notFound) {
+        throw FormatException(appText('视频分片缓存目录不可用'));
+      }
+      final output = _hlsPackageManifest(packageFolder);
+      if (await FileSystemEntity.type(output.path, followLinks: false) !=
+          FileSystemEntityType.notFound) {
+        final published = await OfflineHlsVideo.open(output);
+        if (published == null) {
+          throw FormatException(appText('播放清单或视频分片已移动、删除或修改'));
+        }
+        // Recover when the playlist was committed before task history was saved.
+        job._publishedPackageBytes = await published.size();
+        await _removeHlsCheckpoints(scratch);
+        return output;
+      }
+    }
 
     if (!dash && taskId != null) {
       final saved = await _readHlsPublication(scratch);
@@ -311,7 +393,18 @@ Future<File> downloadHlsVideo({
         if (invalidCachedParts.isEmpty) {
           job._playlists.addAll(saved.playlists);
           onFinalize?.call();
-          final result = await _publishHlsPackage(job, scratch, base, parts);
+          final result = await _publishHlsPackage(
+            job,
+            scratch,
+            base,
+            parts,
+            packageFolder: packageFolder,
+            mediaBytes: saved.sizes.values.fold(
+              0,
+              (total, size) => total + size,
+            ),
+            onCopyProgress: onCopyProgress,
+          );
           finished = true;
           return result;
         }
@@ -404,6 +497,7 @@ Future<File> downloadHlsVideo({
     final hasCache = await _prepareCache(
       scratch,
       base64UrlEncode(checkpoint.bytes),
+      inPlace: packageFolder != null,
     );
     final segments = _HlsSegments(
       job: job,
@@ -465,7 +559,15 @@ Future<File> downloadHlsVideo({
     onFinalize?.call();
     final File result;
     if (!dash) {
-      result = await _publishHlsPackage(job, scratch, base, parts);
+      result = await _publishHlsPackage(
+        job,
+        scratch,
+        base,
+        parts,
+        packageFolder: packageFolder,
+        mediaBytes: segments._bytes,
+        onCopyProgress: onCopyProgress,
+      );
     } else {
       final videoFile = await _assembleDashTrack(
         scratch,
@@ -484,17 +586,22 @@ Future<File> downloadHlsVideo({
         scratch,
         video: videoFile,
         audio: audioFile,
+        onProgress: onMp4Progress,
       );
       if (output == null) throw FormatException(appText('无法合并 DASH 视频为 MP4'));
       job._checkCancelled();
       result = output.renameSync(_availablePath(base, '.mp4'));
+      onMp4Progress?.call(1);
     }
     finished = true;
     return result;
   } finally {
     client?.close(force: true);
     job._client = null;
-    await job._finish(scratch, clean: taskId == null || finished);
+    await job._finish(
+      scratch,
+      clean: packageFolder == null && (taskId == null || finished),
+    );
   }
 }
 
@@ -520,8 +627,20 @@ String? _offlineReference(String line) {
 File _hlsPublicationFile(Directory scratch) =>
     File('${scratch.path}/ready-to-save.json');
 
-Future<bool> hasCachedHlsPublication(File manifest, String taskId) async {
-  final file = _hlsPublicationFile(hlsTransferDirectory(manifest, taskId));
+Future<bool> hasCachedHlsPublication(
+  File manifest,
+  String taskId, {
+  Directory? packageFolder,
+}) async {
+  if (packageFolder != null &&
+      await OfflineHlsVideo.open(_hlsPackageManifest(packageFolder)) != null) {
+    return true;
+  }
+  final file = _hlsPublicationFile(
+    packageFolder == null
+        ? hlsTransferDirectory(manifest, taskId)
+        : _hlsPackageParts(packageFolder),
+  );
   return await FileSystemEntity.type(file.path, followLinks: false) ==
       FileSystemEntityType.file;
 }
@@ -613,34 +732,39 @@ Future<File> _publishHlsPackage(
   HlsTransfer job,
   Directory scratch,
   String base,
-  List<File> segments,
-) async {
+  List<File> segments, {
+  required Directory? packageFolder,
+  required int mediaBytes,
+  void Function(int completed, int total)? onCopyProgress,
+}) async {
   // Reserve the name before yielding to another download finishing in this isolate.
-  final folder = Directory(_availablePath(base, ''))..createSync();
-  final parts = Directory('${folder.path}/$_partsFolder');
-  final name = folder.uri.pathSegments.where((name) => name.isNotEmpty).last;
-  final manifest = File('${folder.path}/$name.m3u8');
-  final trackFiles = <File>[];
+  final folder =
+      packageFolder ?? (Directory(_availablePath(base, ''))..createSync());
+  final parts = _hlsPackageParts(folder);
+  final manifest = _hlsPackageManifest(folder);
+  if (packageFolder != null) {
+    // Segments are already in their final folder. Commit only the playlist.
+    final pending = _pendingHlsManifest(folder);
+    try {
+      final written = await _writeHlsPlaylists(job._playlists, parts, pending);
+      if (await FileSystemEntity.type(manifest.path, followLinks: false) !=
+          FileSystemEntityType.notFound) {
+        throw FormatException(appText('播放清单或视频分片已移动、删除或修改'));
+      }
+      job._checkCancelled();
+      await pending.rename(manifest.path);
+      await _removeHlsCheckpoints(parts);
+      job._publishedPackageBytes = mediaBytes + written.bytes;
+      return manifest;
+    } finally {
+      await _removeHlsMetadata(pending);
+    }
+  }
+
   final copied = <File>[];
   var createdParts = false;
   try {
-    for (final name in _trackPlaylists) {
-      if (job._playlists[name] case final playlist?) {
-        final file = File('${scratch.path}/$name');
-        await file.writeAsString(playlist, flush: true);
-        trackFiles.add(file);
-      }
-    }
-    final playlist = job._playlists['video.m3u8']!
-        .replaceFirst('#EXTM3U\n', '#EXTM3U\n$_offlineMarker\n')
-        .replaceAllMapped(
-          RegExp(
-            r'(^|URI=")(segment-\d+\.\w+|picture\.m3u8|audio\.m3u8)',
-            multiLine: true,
-          ),
-          (match) => '${match[1]}$_partsFolder/${match[2]}',
-        );
-    await manifest.writeAsString(playlist, flush: true);
+    final written = await _writeHlsPlaylists(job._playlists, scratch, manifest);
     job._checkCancelled();
     final publication = scratch.rename(parts.path);
     job._publishedParts = publication.then(
@@ -659,26 +783,46 @@ Future<File> _publishHlsPackage(
       }
       await parts.create();
       createdParts = true;
-      for (final input in [...segments, ...trackFiles]) {
-        job._checkCancelled();
-        final output = File('${parts.path}/${input.uri.pathSegments.last}');
-        copied.add(output);
-        await input.copy(output.path);
+      final inputs = [...segments, ...written.tracks];
+      final clock = Stopwatch()..start();
+      var next = 0;
+      var completed = 0;
+      var failed = false;
+
+      Future<void> copyParts() async {
+        try {
+          while (!failed && next < inputs.length) {
+            job._checkCancelled();
+            final input = inputs[next++];
+            final output = File('${parts.path}/${input.uri.pathSegments.last}');
+            copied.add(output);
+            await input.copy(output.path);
+            completed++;
+            if (clock.elapsedMilliseconds >= 300 ||
+                completed == inputs.length) {
+              onCopyProgress?.call(completed, inputs.length);
+              clock.reset();
+            }
+          }
+        } catch (_) {
+          failed = true;
+          rethrow;
+        }
       }
+
+      onCopyProgress?.call(0, inputs.length);
+      // Wait for all in-flight copies before cleaning up a failed publication.
+      await Future.wait(
+        List.generate(
+          min(_maxParallelPublishCopies, inputs.length),
+          (_) => copyParts(),
+        ),
+      );
       job._checkCancelled();
-      return manifest;
     }
 
-    for (final file in [
-      File('${parts.path}/playlist-id'),
-      _hlsPublicationFile(parts),
-    ]) {
-      try {
-        if (await file.exists()) await file.delete();
-      } on FileSystemException {
-        // The package does not depend on the former resume checkpoint.
-      }
-    }
+    if (!createdParts) await _removeHlsCheckpoints(parts);
+    job._publishedPackageBytes = mediaBytes + written.bytes;
     return manifest;
   } catch (_) {
     for (final file in [manifest, ...copied]) {
@@ -699,12 +843,61 @@ Future<File> _publishHlsPackage(
   }
 }
 
+Future<({int bytes, List<File> tracks})> _writeHlsPlaylists(
+  Map<String, String> playlists,
+  Directory parts,
+  File manifest,
+) async {
+  var size = 0;
+  Future<void> write(File file, String text) async {
+    final bytes = utf8.encode(text);
+    await file.writeAsBytes(bytes, flush: true);
+    size += bytes.length;
+  }
+
+  final tracks = <File>[];
+  for (final name in _trackPlaylists) {
+    if (playlists[name] case final text?) {
+      final file = File('${parts.path}/$name');
+      await write(file, text);
+      tracks.add(file);
+    }
+  }
+  final playlist = playlists['video.m3u8']!
+      .replaceFirst('#EXTM3U\n', '#EXTM3U\n$_offlineMarker\n')
+      .replaceAllMapped(
+        RegExp(
+          r'(^|URI=")(segment-\d+\.\w+|picture\.m3u8|audio\.m3u8)',
+          multiLine: true,
+        ),
+        (match) => '${match[1]}$_partsFolder/${match[2]}',
+      );
+  await write(manifest, playlist);
+  return (bytes: size, tracks: tracks);
+}
+
+Future<void> _removeHlsMetadata(File file) async {
+  try {
+    if (await file.exists()) await file.delete();
+  } on FileSystemException {
+    // A published package can play without these temporary files.
+  }
+}
+
+Future<void> _removeHlsCheckpoints(Directory parts) async {
+  await _removeHlsMetadata(File('${parts.path}/playlist-id'));
+  await _removeHlsMetadata(_hlsPublicationFile(parts));
+}
+
 /// A playlist and the pieces written by this app to its companion directory.
 class OfflineHlsVideo {
   OfflineHlsVideo._(this.manifest, this.parts);
 
   final File manifest;
   final Directory parts;
+
+  String get mp4OutputBase =>
+      File.fromUri(manifest.absolute.uri.normalizePath()).parent.path;
 
   static Future<OfflineHlsVideo?> open(File manifest) async {
     if (!manifest.path.toLowerCase().endsWith('.m3u8') ||
@@ -773,14 +966,21 @@ class OfflineHlsVideo {
     if (await folder.list().isEmpty) await folder.delete();
   }
 
-  Future<void> _validatePlaylist(File playlist, {bool main = false}) async {
+  Future<int> _validatePlaylist(File playlist, {bool main = false}) async {
     // The muxer is given only app-generated local playlists and relative files.
+    var durationUs = 0;
     await for (final line
         in playlist
             .openRead()
             .transform(utf8.decoder)
             .transform(const LineSplitter())) {
       final reference = _offlineReference(line);
+      if (line.startsWith('#EXTINF:')) {
+        final seconds = double.tryParse(line.substring(8, line.length - 1));
+        if (seconds != null && seconds.isFinite && seconds <= 86400) {
+          durationUs += (seconds * Duration.microsecondsPerSecond).round();
+        }
+      }
       if (reference == null) continue;
       final path = reference.split('/');
       if ((!main &&
@@ -789,10 +989,14 @@ class OfflineHlsVideo {
         throw FormatException(appText('播放清单或视频分片已移动、删除或修改'));
       }
     }
+    return durationUs;
   }
 }
 
-Future<File> mergeDownloadedVideoToMp4(File source) async {
+Future<File> mergeDownloadedVideoToMp4(
+  File source, {
+  void Function(double)? onProgress,
+}) async {
   final offline = await OfflineHlsVideo.open(source);
   if (offline == null && !source.path.toLowerCase().endsWith('.ts')) {
     throw FormatException(appText('找不到可合并的 M3U8 分片或 TS 文件'));
@@ -800,29 +1004,37 @@ Future<File> mergeDownloadedVideoToMp4(File source) async {
   if (!await source.exists()) throw FormatException(appText('找不到原视频文件'));
   final audio = await offline?.resolve([_partsFolder, 'audio.m3u8']);
   final picture = await offline?.resolve([_partsFolder, 'picture.m3u8']);
+  int? durationUs;
   if (offline != null) {
-    await offline._validatePlaylist(source, main: true);
-    if (picture != null) await offline._validatePlaylist(picture);
-    if (audio != null) await offline._validatePlaylist(audio);
+    durationUs = await offline._validatePlaylist(source, main: true);
     if ((audio == null) != (picture == null)) {
       throw FormatException(appText('找不到视频或独立音轨分片'));
     }
+    if (picture != null && audio != null) {
+      durationUs = max(
+        await offline._validatePlaylist(picture),
+        await offline._validatePlaylist(audio),
+      );
+    }
   }
-  final scratch = await source.parent.createTemp('.lightly-mp4-');
+  final base =
+      offline?.mp4OutputBase ??
+      source.path.replaceFirst(RegExp(r'\.ts$', caseSensitive: false), '');
+  final scratch = await File(base).parent.createTemp('.lightly-mp4-');
   try {
     final output = await _remuxWithFfmpeg(
       scratch,
       video: (picture ?? source).absolute.path,
       audio: audio?.absolute.path,
+      durationUs: durationUs,
+      onProgress: onProgress,
     );
     if (output == null) {
       throw FormatException(appText('无法合并为 MP4，请检查视频格式和剩余空间'));
     }
-    final base = source.path.replaceFirst(
-      RegExp(r'\.(m3u8|ts)$', caseSensitive: false),
-      '',
-    );
-    return output.renameSync(_availablePath(base, '.mp4'));
+    final saved = output.renameSync(_availablePath(base, '.mp4'));
+    onProgress?.call(1);
+    return saved;
   } finally {
     await scratch.delete(recursive: true);
   }
@@ -896,6 +1108,8 @@ Future<File?> _remuxWithFfmpeg(
   Directory scratch, {
   required String video,
   String? audio,
+  int? durationUs,
+  void Function(double)? onProgress,
 }) async {
   if (!Platform.isAndroid) return null;
   final program = File(
@@ -903,12 +1117,19 @@ Future<File?> _remuxWithFfmpeg(
   );
   if (!await program.exists()) return null;
   final output = File('${scratch.path}/ffmpeg.mp4');
+  final progressFile = onProgress == null
+      ? null
+      : File('${scratch.path}/progress.txt');
+  if (progressFile != null) await _removeHlsMetadata(progressFile);
+  var totalDurationUs = durationUs ?? 0;
+  final checkInputDuration = onProgress != null && totalDurationUs <= 0;
   try {
-    final result = await Process.run(program.path, [
+    final process = await Process.start(program.path, [
       '-nostdin',
       '-hide_banner',
       '-loglevel',
-      'error',
+      checkInputDuration ? 'info' : 'error',
+      if (progressFile != null) ...['-nostats', '-progress', 'progress.txt'],
       '-y',
       '-protocol_whitelist',
       'file',
@@ -925,19 +1146,115 @@ Future<File?> _remuxWithFfmpeg(
       '+faststart',
       'ffmpeg.mp4',
     ], workingDirectory: scratch.path);
-    if (result.exitCode == 0 &&
-        await output.exists() &&
-        await output.length() > 0) {
+    final stdout = process.stdout.drain<void>();
+    final stderr = checkInputDuration
+        ? process.stderr
+              .transform(const Utf8Decoder(allowMalformed: true))
+              .transform(const LineSplitter())
+              .forEach((line) {
+                if (totalDurationUs <= 0) {
+                  totalDurationUs = _ffmpegInputDurationUs(line) ?? 0;
+                }
+              })
+        : process.stderr.drain<void>();
+    var reported = 0.0;
+    Future<void>? sample;
+    final timer = progressFile == null
+        ? null
+        : Timer.periodic(const Duration(milliseconds: 500), (_) {
+            if (sample != null || totalDurationUs <= 0) return;
+            sample = _ffmpegOutputPositionUs(progressFile)
+                .then((position) {
+                  if (position == null) return;
+                  final progress = (position / totalDurationUs).clamp(
+                    0.0,
+                    0.9999,
+                  );
+                  if (progress > reported) {
+                    reported = progress;
+                    onProgress!(progress);
+                  }
+                })
+                .whenComplete(() => sample = null);
+          });
+    final int exitCode;
+    try {
+      (exitCode, _, _) = await (process.exitCode, stdout, stderr).wait;
+    } finally {
+      timer?.cancel();
+      await sample;
+    }
+    if (exitCode == 0 && await output.exists() && await output.length() > 0) {
       return output;
     }
   } on ProcessException {
     // Keep Android's system muxer available when the executable cannot start.
+  } finally {
+    if (progressFile != null) await _removeHlsMetadata(progressFile);
   }
   if (await output.exists()) await output.delete();
   return null;
 }
 
-Future<bool> _prepareCache(Directory directory, String plan) async {
+final _ffmpegDuration = RegExp(
+  r'^\s*Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?),',
+);
+
+int? _ffmpegInputDurationUs(String line) {
+  final match = _ffmpegDuration.firstMatch(line);
+  if (match == null) return null;
+  return Duration(
+        hours: int.parse(match[1]!),
+        minutes: int.parse(match[2]!),
+      ).inMicroseconds +
+      (double.parse(match[3]!) * Duration.microsecondsPerSecond).round();
+}
+
+final _ffmpegPosition = RegExp(r'(?:^|\n)out_time_us=(\d+)\r?\n');
+
+Future<int?> _ffmpegOutputPositionUs(File progress) async {
+  try {
+    final handle = await progress.open();
+    try {
+      final length = await handle.length();
+      final from = max(0, length - 4096);
+      await handle.setPosition(from);
+      final tail = ascii.decode(
+        await handle.read(length - from),
+        allowInvalid: true,
+      );
+      final match = _ffmpegPosition.allMatches(tail).lastOrNull;
+      return match == null ? null : int.tryParse(match[1]!);
+    } finally {
+      await handle.close();
+    }
+  } on FileSystemException {
+    // FFmpeg may not have created its progress file yet.
+    return null;
+  }
+}
+
+Future<void> _clearHlsPackageParts(Directory directory) async {
+  if (await FileSystemEntity.type(directory.path, followLinks: false) !=
+      FileSystemEntityType.directory)
+    return;
+  await for (final entry in directory.list(followLinks: false)) {
+    if (entry is! File) continue;
+    final name = entry.uri.pathSegments.last;
+    if (name == 'playlist-id' ||
+        name == 'ready-to-save.json' ||
+        _trackPlaylists.contains(name) ||
+        _offlinePartName.hasMatch(name.replaceFirst(RegExp(r'\.part$'), ''))) {
+      await entry.delete();
+    }
+  }
+}
+
+Future<bool> _prepareCache(
+  Directory directory,
+  String plan, {
+  required bool inPlace,
+}) async {
   final type = await FileSystemEntity.type(directory.path, followLinks: false);
   if (type != FileSystemEntityType.notFound &&
       type != FileSystemEntityType.directory) {
@@ -947,7 +1264,13 @@ Future<bool> _prepareCache(Directory directory, String plan) async {
   if (await checkpoint.exists() && await checkpoint.readAsString() == plan) {
     return true;
   }
-  if (type == FileSystemEntityType.directory) await clearHlsTransfer(directory);
+  if (type == FileSystemEntityType.directory) {
+    if (inPlace) {
+      await _clearHlsPackageParts(directory);
+    } else {
+      await clearHlsTransfer(directory);
+    }
+  }
   await directory.create(recursive: true);
   await checkpoint.writeAsString(plan, flush: true);
   return false;
@@ -1009,10 +1332,12 @@ class _HlsSegments {
   final _queued = Queue<({int index, Completer<File> result})>();
   final _received = <int, int>{};
   final _clock = Stopwatch();
+  final _downloadRate = DownloadRate();
   int _bytes = 0;
-  int _lastAt = 0;
-  int _lastBytes = 0;
-  int _speed = 0;
+  int _networkBytes = 0;
+  int _lastReportAt = 0;
+  int _lastSpeedAt = 0;
+  int _bytesPerSecond = 0;
   int _active = 0;
 
   bool _trackReady(int start) =>
@@ -1032,10 +1357,10 @@ class _HlsSegments {
       _sizes[index] = length;
       _bytes += length;
     }
-    _lastBytes = _bytes;
   }
 
   Future<List<File>> download() async {
+    _downloadRate.sample(0, Duration.zero);
     _clock.start();
     _report(force: true);
     final audio = audioStart;
@@ -1060,12 +1385,18 @@ class _HlsSegments {
       }
     }
 
-    await Future.wait(
-      List.generate(min(parallelism, parts.length), (_) => worker()),
-      eagerError: true,
-    );
-    _report(force: true);
-    return parts;
+    // Report idle time too, so a stalled request does not freeze the last rate.
+    final ticker = Timer.periodic(const Duration(seconds: 1), (_) => _report());
+    try {
+      await Future.wait(
+        List.generate(min(parallelism, parts.length), (_) => worker()),
+        eagerError: true,
+      );
+      _report(force: true);
+      return parts;
+    } finally {
+      ticker.cancel();
+    }
   }
 
   Future<File> load(int index, {bool prioritize = true}) async {
@@ -1120,8 +1451,9 @@ class _HlsSegments {
         canDownload,
         referer,
         job,
-        (received) {
+        (received, chunkBytes) {
           _received[index] = received;
+          _networkBytes += chunkBytes;
           _report();
         },
         key: keys[segment.key],
@@ -1148,22 +1480,26 @@ class _HlsSegments {
 
   void _report({bool force = false}) {
     if (job.cancelled) return;
-    final elapsed = _clock.elapsedMilliseconds - _lastAt;
-    if (elapsed < 300 && !force) return;
+    final elapsed = _clock.elapsedMilliseconds;
+    final updateSpeed = elapsed - _lastSpeedAt >= 1000;
+    if (!force && !updateSpeed && elapsed - _lastReportAt < 300) return;
+    _lastReportAt = elapsed;
     final bytes = _received.values.fold(
       _bytes,
       (total, chunk) => total + chunk,
     );
-    if (elapsed >= 300) {
-      _speed = ((bytes - _lastBytes) * 1000 / elapsed).round();
-      _lastAt = _clock.elapsedMilliseconds;
-      _lastBytes = bytes;
+    if (updateSpeed) {
+      _bytesPerSecond = _downloadRate.sample(
+        _networkBytes,
+        Duration(milliseconds: elapsed),
+      );
+      _lastSpeedAt = elapsed;
     }
     onProgress?.call((
       completed: _sizes.length,
       total: parts.length,
       bytes: bytes,
-      bytesPerSecond: _speed.clamp(0, 1 << 40),
+      bytesPerSecond: _bytesPerSecond,
       remainingBytes: _estimateRemainingBytes(bytes),
     ));
   }
@@ -1187,7 +1523,7 @@ Future<int> _saveSegment(
   Future<bool> Function() canDownload,
   String? referer,
   HlsTransfer job,
-  void Function(int) report, {
+  void Function(int received, int chunkBytes) report, {
   required SecretKey? key,
   required BigInt? iv,
   required _HlsRange? range,
@@ -1212,7 +1548,7 @@ Future<int> _saveSegment(
           network.reset();
         }
         received += chunk.length;
-        report(received);
+        report(received, chunk.length);
         return chunk;
       });
       final writer = partial.openWrite();

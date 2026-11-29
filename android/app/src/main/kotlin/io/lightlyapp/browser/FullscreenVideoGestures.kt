@@ -53,8 +53,10 @@ internal class FullscreenVideoGestures(
     private var downY = 0f
     private var downTime = 0L
     private var initialLevel = 0f
-    private var rateAnchorX = 0f
+    private var rateDragX = 0f
+    private var rateEdgeDistance = 0f
     private var rateSteps = 6
+    private var increasingRateAtEdge = false
     private var multiplePointers = false
     private var contentAccessibility = content.importantForAccessibility
     private val lockBounds = Rect()
@@ -98,6 +100,16 @@ internal class FullscreenVideoGestures(
         ceil(feedbackValue.paint.measureText("88.8")).toInt()
     }
     private val hideFeedback = Runnable { feedback.visibility = GONE }
+    private val increaseRateAtEdge = object : Runnable {
+        override fun run() {
+            if (increasingRateAtEdge) {
+                rateEdgeDistance += dp(24)
+            }
+            if (increasingRateAtEdge && applyDragRate()) {
+                postDelayed(this, 180)
+            }
+        }
+    }
     private val startFastPlayback = Runnable {
         if (pending != null && dragging == null && onTemporaryPlaybackRate?.invoke(3f) == true) {
             val cancel = MotionEvent.obtain(
@@ -105,7 +117,8 @@ internal class FullscreenVideoGestures(
             )
             cancelContentTouch(cancel)
             dragging = Control.FAST_PLAYBACK
-            rateAnchorX = downX
+            rateDragX = downX
+            rateEdgeDistance = 0f
             rateSteps = 6
             showPlaybackRate(3f)
         }
@@ -213,6 +226,7 @@ internal class FullscreenVideoGestures(
                 multiplePointers = true
                 pending = null
                 removeCallbacks(startFastPlayback)
+                stopIncreasingRateAtEdge()
                 if (dragging == Control.FAST_PLAYBACK) {
                     onTemporaryPlaybackRate?.invoke(null)
                     feedback.visibility = GONE
@@ -251,6 +265,7 @@ internal class FullscreenVideoGestures(
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 pending = null
                 removeCallbacks(startFastPlayback)
+                stopIncreasingRateAtEdge()
                 val control = dragging
                 if (control != null) {
                     dragging = null
@@ -287,22 +302,36 @@ internal class FullscreenVideoGestures(
         (horizontal / width.coerceAtLeast(1) * 60f).coerceIn(-60f, 60f).roundToInt() * 500
 
     private fun adjustPlaybackRate(x: Float) {
-        val delta = x - rateAnchorX
-        if ((rateSteps == 1 && delta < 0) || (rateSteps == 8 && delta > 0)) {
-            rateAnchorX = x
-            return
+        rateDragX = x
+        applyDragRate()
+
+        val atRightEdge = x >= width - dp(32) && x - downX > slop
+        if (atRightEdge && !increasingRateAtEdge) {
+            increasingRateAtEdge = true
+            postDelayed(increaseRateAtEdge, 300)
+        } else if (!atRightEdge) {
+            stopIncreasingRateAtEdge()
         }
-        val stepWidth = dp(48).coerceAtLeast(1)
-        val steps = (delta / stepWidth).toInt()
-        if (steps == 0) return
-        val next = (rateSteps + steps).coerceIn(1, 8)
-        if (onTemporaryPlaybackRate?.invoke(next / 2f) != true) {
-            rateAnchorX = x
-            return
-        }
-        rateAnchorX = if (next == 1 || next == 8) x else rateAnchorX + stepWidth * steps
+    }
+
+    private fun applyDragRate(): Boolean {
+        val distance = (rateDragX - downX + rateEdgeDistance) / dp(24).coerceAtLeast(1)
+        val increase = if (distance > 0f) distance * (1f + distance / 12f) else distance
+        val next = (6f + increase.toInt()).toInt().coerceAtLeast(1)
+        return if (next == rateSteps) true else applyRateSteps(next)
+    }
+
+    private fun applyRateSteps(next: Int): Boolean {
+        val rate = next / 2f
+        if (onTemporaryPlaybackRate?.invoke(rate) != true) return false
         rateSteps = next
-        showPlaybackRate(next / 2f)
+        showPlaybackRate(rate)
+        return true
+    }
+
+    private fun stopIncreasingRateAtEdge() {
+        increasingRateAtEdge = false
+        removeCallbacks(increaseRateAtEdge)
     }
 
     private fun showPlaybackRate(rate: Float) {
@@ -348,6 +377,7 @@ internal class FullscreenVideoGestures(
     fun cancelGesture() {
         pending = null
         removeCallbacks(startFastPlayback)
+        stopIncreasingRateAtEdge()
         if (dragging == Control.FAST_PLAYBACK && !multiplePointers) onTemporaryPlaybackRate?.invoke(null)
         dragging = null
         removeCallbacks(hideFeedback)

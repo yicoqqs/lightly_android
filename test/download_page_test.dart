@@ -15,6 +15,7 @@ import 'package:lightly_android/video_playlist.dart';
 
 class _PageEngine extends DownloadEngine {
   final states = {'http-video': 'active', 'http-archive': 'waiting'};
+  int totalLength = 4096;
 
   @override
   Future<void> ensureReady() async {}
@@ -34,7 +35,7 @@ class _PageEngine extends DownloadEngine {
   @override
   Future<Map<String, dynamic>> status(String gid) async => {
     'status': states[gid],
-    'totalLength': 4096,
+    'totalLength': totalLength,
     'completedLength': 1024,
     'downloadSpeed': states[gid] == 'active' ? 1000 : 0,
   };
@@ -1056,6 +1057,161 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('completed cloud downloads keep their folder hierarchy', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(430, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final directory = Directory.systemTemp.absolute.uri.resolve('downloads/');
+    final base = Directory.fromUri(directory).path;
+    final history = TaskHistoryStore.memory();
+    final settings = DownloadSettingsStore.memory()
+      ..save(DownloadSettings(directory: base, connections: 8));
+
+    Map<String, dynamic> cloudFile(
+      String name,
+      List<String> folders, {
+      bool legacy = false,
+      String state = 'complete',
+      int? completedAt,
+    }) {
+      final target = Directory.fromUri(
+        directory.resolve(folders.map(Uri.encodeComponent).join('/')),
+      ).path;
+      return {
+        ...(DownloadTask('https://pan.quark.cn/s/Example', '夸克网盘')
+              ..filename = name
+              ..state = state
+              ..completedAt = completedAt
+              ..downloadDirectory = target)
+            .toRecord(),
+        if (!legacy) 'cloudFolderBase': base,
+        if (!legacy) 'cloudFolders': folders,
+      };
+    }
+
+    await history.save([
+      cloudFile('正在下载.zip', ['资料集'], state: 'waiting'),
+      cloudFile('单独文件.pdf', []),
+      cloudFile('说明.pdf', ['资料集'], legacy: true, completedAt: 0),
+      cloudFile('封面.png', ['资料集', '图片']),
+      (DownloadTask('https://example.com/archive.zip', 'HTTP 文件')
+            ..filename = 'archive.zip'
+            ..downloadDirectory = Directory.fromUri(
+              directory.resolve('资料集'),
+            ).path
+            ..state = 'complete')
+          .toRecord(),
+    ]);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: DownloadHome(
+          downloadEngine: _PageEngine(),
+          historyStore: history,
+          settingsStore: settings,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final folder = find.text('资料集');
+    final nested = find.text('图片');
+    final image = find.text('封面.png');
+    expect(folder, findsOneWidget);
+    expect(find.text('2 个文件'), findsOneWidget);
+    expect(find.text('说明.pdf'), findsNothing);
+    expect(nested, findsNothing);
+    expect(find.text('单独文件.pdf'), findsOneWidget);
+    expect(find.text('archive.zip'), findsOneWidget);
+    expect(find.text('正在下载.zip'), findsOneWidget);
+    expect(
+      history.load().singleWhere(
+        (task) => task['filename'] == '说明.pdf',
+      )['cloudFolders'],
+      ['资料集'],
+    );
+
+    await tester.tap(folder);
+    await tester.pumpAndSettle();
+    expect(find.text('说明.pdf'), findsOneWidget);
+    expect(nested, findsOneWidget);
+    expect(image, findsNothing);
+    await tester.tap(nested);
+    await tester.pumpAndSettle();
+    expect(image, findsOneWidget);
+    await tester.tap(folder);
+    await tester.pumpAndSettle();
+    expect(image, findsNothing);
+
+    await tester.tap(find.byTooltip('编辑下载任务'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.bySemanticsLabel('选择 资料集'));
+    await tester.pumpAndSettle();
+    expect(find.text('已选 2 项'), findsOneWidget);
+    await tester.tap(find.byTooltip('完成编辑'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('搜索下载任务'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '封面');
+    await tester.pumpAndSettle();
+    expect(nested, findsOneWidget);
+    expect(image, findsOneWidget);
+    expect(find.text('说明.pdf'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('completed downloads show a separate MP4 conversion bar', (
+    tester,
+  ) async {
+    final history = TaskHistoryStore.memory();
+    await history.save([
+      (DownloadTask('https://example.com/video.m3u8', 'HTTP 文件')
+            ..state = 'complete'
+            ..progress = 1
+            ..progressDetail = '38 MB')
+          .toRecord(),
+    ]);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: DownloadHome(
+          downloadEngine: _PageEngine(),
+          historyStore: history,
+          settingsStore: DownloadSettingsStore.memory(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final page = find.byType(DownloadHome);
+    final dynamic state = tester.state(page);
+    final task = (state.tasks as List<DownloadTask>).single;
+    final bar = find.byType(LinearProgressIndicator);
+    expect(bar, findsNothing);
+
+    task.pendingAction = '正在合并 MP4…';
+    task.mp4Conversion = (fraction: null);
+    tester.element(page).markNeedsBuild();
+    await tester.pump();
+    expect(tester.widget<LinearProgressIndicator>(bar).value, isNull);
+    expect(find.text('正在合并 MP4…'), findsOneWidget);
+
+    task.mp4Conversion = (fraction: 0.3748);
+    tester.element(page).markNeedsBuild();
+    await tester.pump();
+    expect(tester.widget<LinearProgressIndicator>(bar).value, 0.3748);
+    expect(find.text('37.48%'), findsOneWidget);
+    expect(find.text('100.00%'), findsNothing);
+
+    task.pendingAction = null;
+    task.mp4Conversion = null;
+    tester.element(page).markNeedsBuild();
+    await tester.pumpAndSettle();
+    expect(bar, findsNothing);
+    expect(find.text('37.48%'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('one download list filters active tasks and completed files', (
     tester,
   ) async {
@@ -1096,7 +1252,13 @@ void main() {
     expect(find.text('sample.mp4'), findsOneWidget);
     expect(find.text('archive.zip'), findsOneWidget);
     expect(find.text('guide.pdf'), findsOneWidget);
-    expect(find.text('剩余 4秒 · 25%'), findsOneWidget);
+    expect(find.text('剩余 4秒'), findsOneWidget);
+    final initialPercent = find.text('25.00%');
+    final percentX = tester.getTopLeft(initialPercent).dx;
+    engine.totalLength = 4194304;
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(find.text('0.02%')).dx, percentX);
     expect(
       tester.getTopLeft(find.text('sample.mp4')).dy,
       lessThan(tester.getTopLeft(find.text('guide.pdf')).dy),
@@ -1753,10 +1915,18 @@ void main() {
             await until(
               () =>
                   secondRequests == 1 &&
-                  find
-                      .textContaining(RegExp(r'^剩余.* · 50%$'))
-                      .evaluate()
-                      .isNotEmpty,
+                  find.text('50.00%').evaluate().isNotEmpty,
+            );
+            final folderName =
+                history.load().single['hlsPackageFolder'] as String;
+            final folder = Directory('${directory.path}/$folderName');
+            expect(
+              File('${folder.path}/segments/segment-0.ts').existsSync(),
+              isTrue,
+            );
+            expect(
+              File('${folder.path}/$folderName.m3u8').existsSync(),
+              isFalse,
             );
             await selectMenuAction('暂停');
             await until(() => find.textContaining('已暂停').evaluate().isNotEmpty);
@@ -1770,9 +1940,17 @@ void main() {
             expect(secondRequests, 1);
             releaseSecond.complete();
             await selectMenuAction('继续');
-            await until(() => history.load().single['progress'] == 1);
+            await until(
+              () =>
+                  history.load().single['hlsPackageFolder'] == null &&
+                  history.load().single['progress'] == 1,
+            );
             expect([firstRequests, secondRequests], [1, 2]);
             expect(history.load().single['hlsPaused'], isNull);
+            expect(
+              File('${folder.path}/$folderName.m3u8').existsSync(),
+              isTrue,
+            );
             await tester.tap(find.byTooltip('更多操作'));
             await until(() => find.text('打开下载文件夹').evaluate().isNotEmpty);
             expect(find.text('暂停'), findsNothing);

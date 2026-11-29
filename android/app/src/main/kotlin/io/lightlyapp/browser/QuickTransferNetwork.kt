@@ -29,6 +29,7 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.NetworkInterface
 import java.util.concurrent.CompletableFuture
@@ -168,6 +169,17 @@ internal class QuickTransferNetwork(private val activity: Activity) {
         if (connectivity.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
             connectivity.getLinkProperties(network)?.ipv4Links(network).orEmpty()
         } else emptyList()
+    }
+
+    @Suppress("DEPRECATION")
+    fun publicIpv6Addresses(preferred: Network? = null): List<Inet6Address> {
+        val networks = listOfNotNull(preferred, connectivity.activeNetwork) + connectivity.allNetworks
+        return networks.distinct().flatMap { network ->
+            connectivity.getLinkProperties(network)?.linkAddresses.orEmpty()
+                .mapNotNull { it.address as? Inet6Address }
+        }.filter(QuickTransferProtocol::isPublicIpv6Address)
+            .map { Inet6Address.getByAddress(null, it.address, -1) }
+            .distinct()
     }
 
     private fun LinkProperties.ipv4Links(network: Network): List<Link> = linkAddresses.mapNotNull { link ->

@@ -3,6 +3,7 @@ package io.lightlyapp.browser
 import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -42,9 +43,11 @@ import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.security.MessageDigest
@@ -67,6 +70,7 @@ internal class QuickTransfer(
     private val network = QuickTransferNetwork(activity)
     private val storage = QuickTransferStorage(activity.contentResolver)
     private val history = QuickTransferHistory(activity.applicationContext)
+    private val preferences = activity.getSharedPreferences("quick_transfer", Context.MODE_PRIVATE)
     private val main = Handler(Looper.getMainLooper())
     private val workers = Executors.newCachedThreadPool()
     private val mediaWorkers = Executors.newFixedThreadPool(2)
@@ -88,10 +92,12 @@ internal class QuickTransfer(
         val request: Int,
         val result: MethodChannel.Result?,
         val receipt: ReceiptFile?,
+        val receiveChoice: Choice<ReceiveTarget>?,
     )
     private data class ReceiptFile(val id: Long, val path: List<String>)
     private var pendingPicker: Picker? = null
     private var pendingAlbumPermission: Pair<Choice<ReceiveTarget>, MethodChannel.Result>? = null
+    private var selectedReceiveFolder: ReceiveTarget.Folder? = null
     private var sendFolder: Uri? = null
     private var sendCode: String? = null
     private var hotspotTicket: Ticket? = null
@@ -101,7 +107,7 @@ internal class QuickTransfer(
     private data class Choice<T>(val job: QuickTransferRun, val future: CompletableFuture<T>)
     private sealed interface ReceiveTarget {
         data object Album : ReceiveTarget
-        data class Folder(val uri: Uri) : ReceiveTarget
+        data class Folder(val uri: Uri, val label: String) : ReceiveTarget
     }
 
     private class IncomingThumbnails(val job: QuickTransferRun, val id: String, private val count: Int) : Closeable {
@@ -132,11 +138,15 @@ internal class QuickTransfer(
         val ssid: String? = null,
         val password: String? = null,
         val wpa3: Boolean = false,
+        val crossSubnetKey: String? = null,
     ) {
         fun json() = offer.announcement().put("host", offer.host.hostAddress).apply {
             if (ssid != null) put("ssid", ssid).put("password", password).put("wpa3", wpa3)
+            if (crossSubnetKey != null) put("crossSubnetKey", crossSubnetKey)
         }
     }
+
+    private data class SenderEndpoint(val listener: SSLServerSocket, val ticket: Ticket)
 
     init {
         events.setStreamHandler(object : EventChannel.StreamHandler {
@@ -266,9 +276,13 @@ internal class QuickTransfer(
                         chooseAlbum(result)
                         return@setMethodCallHandler
                     }
-                    "chooseDestination" -> if (destination.get()?.let { it.job === running && !it.future.isDone } == true) {
-                        pick(RECEIVE_FOLDER)
+                    "chooseDestination" -> activeDestination()?.let { choice ->
+                        if (current["receiveFolderBusy"] != true) {
+                            pick(RECEIVE_FOLDER, receiveChoice = choice)
+                            publishReceiveFolder(busy = true)
+                        }
                     }
+                    "receiveToFolder" -> acceptReceiveFolder()
                     "reset" -> reset()
                     else -> {
                         result.notImplemented()
@@ -291,6 +305,7 @@ internal class QuickTransfer(
         result: MethodChannel.Result? = null,
         receipt: ReceiptFile? = null,
         ancestor: Int? = null,
+        receiveChoice: Choice<ReceiveTarget>? = null,
     ) {
         check(pendingPicker == null)
         val folder = request != ALBUM
@@ -307,6 +322,9 @@ internal class QuickTransfer(
                 intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, initial)
             }
         }
+        if (Build.VERSION.SDK_INT >= 26 && request == RECEIVE_FOLDER) {
+            selectedReceiveFolder?.let { intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, DownloadDocuments.document(it.uri)) }
+        }
         if (!folder) {
             intent.setType("*/*").addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
             intent.putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
@@ -315,7 +333,7 @@ internal class QuickTransfer(
         if (request == RECEIVE_FOLDER || request == RECEIPT_FOLDER) {
             intent.addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
         }
-        val picker = Picker(request, result, receipt)
+        val picker = Picker(request, result, receipt, receiveChoice)
         if (request == ALBUM && Build.VERSION.SDK_INT >= 33) {
             try {
                 launchPicker(Intent(MediaStore.ACTION_PICK_IMAGES).putExtra(
@@ -344,15 +362,17 @@ internal class QuickTransfer(
         if (request !in pickerRequests) return false
         val picker = pendingPicker?.takeIf { it.request == request } ?: return true
         pendingPicker = null
-        if (result != Activity.RESULT_OK || data == null) {
-            picker.result?.success(null)
+        if (request == RECEIVE_FOLDER) {
+            val choice = picker.receiveChoice
+            if (choice != null && activeDestination() === choice) {
+                val uri = data?.data?.takeIf { result == Activity.RESULT_OK }
+                if (uri == null) publishReceiveFolder()
+                else selectReceiveFolder(choice, uri, data.flags)
+            }
             return true
         }
-        if (request == RECEIVE_FOLDER) {
-            data.data?.takeIf { it.scheme == "content" }?.let { uri ->
-                retainReadGrant(uri, data.flags)
-                destination.get()?.takeIf { it.job === running }?.future?.complete(ReceiveTarget.Folder(uri))
-            }
+        if (result != Activity.RESULT_OK || data == null) {
+            picker.result?.success(null)
             return true
         }
         val uris = buildSet {
@@ -417,6 +437,68 @@ internal class QuickTransfer(
     private fun retainReadGrant(uri: Uri, flags: Int) {
         if ((flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) == 0) return
         runCatching { activity.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+    }
+
+    private fun activeDestination(): Choice<ReceiveTarget>? = destination.get()?.takeIf {
+        it.job === running && !it.job.closed && !it.future.isDone && current["status"] == "confirm"
+    }
+
+    private fun inspectReceiveFolder(uri: Uri, persistedOnly: Boolean = false): ReceiveTarget.Folder? = runCatching {
+        val resolver = activity.contentResolver
+        val document = DownloadDocuments.document(uri)
+        if (!DownloadDocuments.isGranted(resolver, uri, write = true) &&
+            (persistedOnly || activity.checkUriPermission(uri, Process.myPid(), Process.myUid(), receiveFolderGrants) !=
+                PackageManager.PERMISSION_GRANTED)) return@runCatching null
+        if (!DownloadDocuments.canCreateChildren(resolver, document)) return@runCatching null
+        ReceiveTarget.Folder(uri, DownloadDocuments.label(activity, uri))
+    }.getOrNull()
+
+    private fun rememberedReceiveFolder(): ReceiveTarget.Folder? {
+        val uri = preferences.getString(lastReceiveFolder, null)?.let(Uri::parse)
+            ?: runCatching { history.latestFolder() }.getOrNull()
+        return uri?.let { inspectReceiveFolder(it, persistedOnly = true) }
+    }
+
+    private fun publishReceiveFolder(busy: Boolean = false, unavailable: Boolean = false) {
+        publish("confirm", current + mapOf(
+            "receiveFolder" to selectedReceiveFolder?.label,
+            "receiveFolderBusy" to busy,
+            "receiveFolderUnavailable" to unavailable,
+        ))
+    }
+
+    private fun selectReceiveFolder(choice: Choice<ReceiveTarget>, uri: Uri, flags: Int) {
+        workers.execute {
+            if (flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION != 0) {
+                val granted = flags and receiveFolderGrants
+                if (granted != 0) runCatching { activity.contentResolver.takePersistableUriPermission(uri, granted) }
+            }
+            val folder = inspectReceiveFolder(uri)
+            main.post {
+                if (activeDestination() !== choice) return@post
+                if (folder != null) selectedReceiveFolder = folder
+                publishReceiveFolder(unavailable = folder == null)
+            }
+        }
+    }
+
+    private fun acceptReceiveFolder() {
+        val choice = activeDestination() ?: return
+        val folder = selectedReceiveFolder ?: return
+        if (current["receiveFolderBusy"] == true) return
+        publishReceiveFolder(busy = true)
+        workers.execute {
+            val available = inspectReceiveFolder(folder.uri)
+            main.post {
+                if (activeDestination() !== choice) return@post
+                if (available != null) {
+                    choice.future.complete(available)
+                } else {
+                    selectedReceiveFolder = null
+                    publishReceiveFolder(unavailable = true)
+                }
+            }
+        }
     }
 
     private fun canRead(uri: Uri): Boolean =
@@ -659,8 +741,8 @@ internal class QuickTransfer(
 
     @Suppress("DEPRECATION")
     private fun chooseAlbum(result: MethodChannel.Result) {
-        val choice = destination.get()
-        if (choice == null || choice.job !== running || choice.future.isDone || current["albumAvailable"] != true) {
+        val choice = activeDestination()
+        if (choice == null || current["albumAvailable"] != true || current["receiveFolderBusy"] == true) {
             result.error("album_unavailable", null, null)
         } else if (canWriteAlbum()) {
             choice.future.complete(ReceiveTarget.Album)
@@ -683,6 +765,7 @@ internal class QuickTransfer(
         activeShare = null
         pairing.set(null)
         destination.set(null)
+        selectedReceiveFolder = null
         incomingThumbnails.set(null)
         hotspotSelection.set(null)
         radarHotspots = emptyMap()
@@ -915,7 +998,8 @@ internal class QuickTransfer(
     private fun requestSend(forceHotspot: Boolean, systemHotspotOnly: Boolean = false, pairingCode: String? = sendCode) {
         if (sources.isEmpty()) throw IOException("selection_empty")
         sendCode = pairingCode
-        val hotspot = forceHotspot || systemHotspotOnly || network.wifiLinks().isEmpty()
+        val hotspot = forceHotspot || systemHotspotOnly ||
+            (network.wifiLinks().isEmpty() && network.publicIpv6Addresses().isEmpty())
         if (hotspot && !systemHotspotOnly && network.needsWifiForFixedHotspot()) {
             publish("sender_wifi_disabled")
         } else if (hotspot && Build.VERSION.SDK_INT >= 26) {
@@ -973,25 +1057,56 @@ internal class QuickTransfer(
         hotspot: QuickTransferNetwork.Hotspot?,
         pairingCode: String?,
     ) {
-        val link = hotspot?.link ?: network.wifiLinks().firstOrNull() ?: throw IOException("no_wifi")
+        val link = hotspot?.link ?: network.wifiLinks().firstOrNull()
+        val ipv6Addresses = if (hotspot == null) network.publicIpv6Addresses(link?.network) else emptyList()
+        if (link == null && ipv6Addresses.isEmpty()) throw IOException("no_wifi")
         val identity = QuickTransferProtocol.serverIdentity()
-        val listener = job.own(identity.context.serverSocketFactory
-            .createServerSocket(0, 16, link.address) as SSLServerSocket)
-        listener.soTimeout = 600
-        val offer = QuickTransferProtocol.Offer(QuickTransferProtocol.newId(), deviceName(),
-            link.address, listener.localPort, identity.fingerprint,
-            requiresCode = pairingCode != null, supportsQueue = true, supportsThumbnails = true,
-            deviceType = "mobile")
-        val ticket = Ticket(offer, hotspot?.ssid, hotspot?.password, hotspot?.wpa3 == true)
-        val contents = summary(selected.map { it.entry }) + ("shareId" to offer.id)
+        val id = QuickTransferProtocol.newId()
+        val name = deviceName()
+        fun listen(address: InetAddress, key: String? = null): SenderEndpoint {
+            val listener = job.own(identity.context.serverSocketFactory.createServerSocket(0, 16, address) as SSLServerSocket)
+            listener.soTimeout = 250
+            val offer = QuickTransferProtocol.Offer(id, name, address, listener.localPort, identity.fingerprint,
+                requiresCode = pairingCode != null, supportsQueue = true, supportsThumbnails = true, deviceType = "mobile")
+            return SenderEndpoint(listener, Ticket(offer, hotspot?.ssid, hotspot?.password, hotspot?.wpa3 == true, key))
+        }
+        val ipv4 = link?.let {
+            try {
+                listen(it.address)
+            } catch (error: SocketException) {
+                if (ipv6Addresses.isEmpty()) throw error
+                null
+            }
+        }
+        val ipv6Key = if (ipv6Addresses.isNotEmpty()) QuickTransferProtocol.newId() else null
+        val ipv6 = ipv6Addresses.firstNotNullOfOrNull { address ->
+            try {
+                listen(address, requireNotNull(ipv6Key))
+            } catch (_: SocketException) {
+                null
+            }
+        }
+        val endpoints = listOfNotNull(ipv4, ipv6)
+        if (endpoints.isEmpty()) throw IOException("ipv6_send_failed")
+        val ticket = ipv4?.ticket?.json()?.toString()
+        val ipv6Ticket = ipv6?.ticket?.json()?.toString()
+        val contents = summary(selected.map { it.entry }) + ("shareId" to id)
         val invitation = contents + mapOf(
-            "code" to pairingCode, "hotspot" to (hotspot != null), "qr" to qrImage(ticket.json().toString()),
+            "code" to pairingCode, "hotspot" to (hotspot != null), "qr" to ticket?.let(::qrImage),
+            "ticket" to ticket, "ipv6Qr" to ipv6Ticket?.let(::qrImage), "ipv6Ticket" to ipv6Ticket,
             "discoverableHotspot" to (hotspot?.discoverable == true),
             "ssid" to hotspot?.ssid, "password" to hotspot?.password,
         )
-        val advertisement = offer.announcement().toString().toByteArray(Charsets.UTF_8)
-        val datagram = DatagramPacket(advertisement, advertisement.size, link.broadcast, QuickTransferProtocol.port)
-        val announcer = job.own(DatagramSocket(InetSocketAddress(link.address, 0))).apply { broadcast = true }
+        val announcement = if (ipv4 != null) {
+            val bytes = ipv4.ticket.offer.announcement().toString().toByteArray(Charsets.UTF_8)
+            val datagram = DatagramPacket(bytes, bytes.size, link.broadcast, QuickTransferProtocol.port)
+            try {
+                val announcer = job.own(DatagramSocket(InetSocketAddress(link.address, 0))).apply { broadcast = true }
+                announcer to datagram
+            } catch (_: SocketException) {
+                null // The connection information remains usable without broadcasts.
+            }
+        } else null
         val manifest = QuickTransferProtocol.manifest(selected.map { it.entry }).toString()
         val share = QuickTransferSendSession(job) { ended, devices ->
             val details = if (ended) contents else invitation
@@ -1006,29 +1121,34 @@ internal class QuickTransfer(
         try {
             var lastBroadcast = Long.MIN_VALUE
             while (!job.closed && !share.expired()) {
-                if (hotspot?.wifiDirect == true && NetworkInterface.getByInetAddress(link.address)?.isUp != true) {
+                if (hotspot?.wifiDirect == true && NetworkInterface.getByInetAddress(hotspot.link.address)?.isUp != true) {
                     throw SocketException("Wi-Fi Direct interface is down")
                 }
                 val now = SystemClock.elapsedRealtime()
-                if (lastBroadcast == Long.MIN_VALUE || now - lastBroadcast >= 500) {
+                if (announcement != null && (lastBroadcast == Long.MIN_VALUE || now - lastBroadcast >= 500)) {
                     // The QR can still connect when a Wi-Fi network suppresses broadcasts.
+                    val (announcer, datagram) = announcement
                     runCatching { announcer.send(datagram) }
                     lastBroadcast = now
                 }
-                val peer = try { listener.accept() as SSLSocket } catch (_: SocketTimeoutException) { continue }
-                if ((peer.inetAddress as? Inet4Address)?.let(link::contains) != true || !share.admit()) {
-                    peer.close()
-                    continue
-                }
-                job.own(peer)
-                workers.execute {
-                    try {
-                        sendToPeer(share, peer, offer, selected, manifest, pairingCode)
-                    } catch (error: Exception) {
-                        if (!job.closed) Log.d("LightlyTransfer", "Peer disconnected: " + error.javaClass.simpleName)
-                    } finally {
-                        job.release(peer)
-                        share.disconnect()
+                for (endpoint in endpoints) {
+                    val peer = try { endpoint.listener.accept() as SSLSocket } catch (_: SocketTimeoutException) { continue }
+                    val allowed = if (endpoint === ipv6) QuickTransferProtocol.isIpv6Address(peer.inetAddress)
+                        else link != null && (peer.inetAddress as? Inet4Address)?.let(link::contains) == true
+                    if (!allowed || !share.admit()) {
+                        peer.close()
+                        continue
+                    }
+                    job.own(peer)
+                    workers.execute {
+                        try {
+                            sendToPeer(share, peer, endpoint.ticket, selected, manifest, pairingCode)
+                        } catch (error: Exception) {
+                            if (!job.closed) Log.d("LightlyTransfer", "Peer disconnected: " + error.javaClass.simpleName)
+                        } finally {
+                            job.release(peer)
+                            share.disconnect()
+                        }
                     }
                 }
             }
@@ -1040,7 +1160,7 @@ internal class QuickTransfer(
     }
 
     private fun sendToPeer(
-        share: QuickTransferSendSession, peer: SSLSocket, offer: QuickTransferProtocol.Offer,
+        share: QuickTransferSendSession, peer: SSLSocket, ticket: Ticket,
         selected: List<QuickTransferStorage.Source>, manifest: String, pairingCode: String?,
     ) {
         val job = share.job
@@ -1049,7 +1169,7 @@ internal class QuickTransfer(
         val input = DataInputStream(peer.inputStream.buffered())
         val out = DataOutputStream(peer.outputStream.buffered())
         if (pairingCode != null) peer.soTimeout = 115_000
-        val request = verifyPeer(job, input, out, offer, pairingCode) ?: return
+        val request = verifyPeer(job, input, out, ticket, pairingCode) ?: return
         val name = request.optString("name").trim().take(60).ifEmpty { "Android" }
         val supportsQueue = request.optBoolean("queue")
         val device = share.addDevice(name, peer.inetAddress.hostAddress.orEmpty())
@@ -1161,12 +1281,17 @@ internal class QuickTransfer(
 
     private fun verifyPeer(
         job: QuickTransferRun, input: DataInputStream, out: DataOutputStream,
-        offer: QuickTransferProtocol.Offer, pairingCode: String?,
+        ticket: Ticket, pairingCode: String?,
     ): JSONObject? {
         repeat(QuickTransferProtocol.pairingAttempts) {
             job.checkActive()
             val request = JSONObject(QuickTransferProtocol.readMessage(input, 1024))
-            if (request.optString("id") != offer.id) return null
+            if (request.optString("id") != ticket.offer.id) return null
+            val requiredKey = ticket.crossSubnetKey
+            if (requiredKey != null) {
+                val key = request.opt("crossSubnetKey") as? String ?: return null
+                if (!MessageDigest.isEqual(requiredKey.toByteArray(Charsets.UTF_8), key.toByteArray(Charsets.UTF_8))) return null
+            }
             val verifying = request.optBoolean("verifyCode")
             if (pairingCode == null && !verifying) return request
             if (pairingCode == null || !verifying) {
@@ -1226,20 +1351,24 @@ internal class QuickTransfer(
         val job = begin(if (useHotspot) "joining_hotspot" else "connecting")
         work(job, "connect_failed", ticket) {
             val offer = ticket.offer
-            val route = if (useHotspot) {
-                network.connectHotspot(job, requireNotNull(ticket.ssid), requireNotNull(ticket.password),
-                    ticket.wpa3, offer.host)
-            } else {
-                network.wifiLinks().firstOrNull { it.contains(offer.host) }?.network ?: throw IOException("no_wifi")
+            val route = when (val host = offer.host) {
+                is Inet6Address -> null // Use the system IPv6 route, including mobile data.
+                is Inet4Address -> if (useHotspot) {
+                    network.connectHotspot(job, requireNotNull(ticket.ssid), requireNotNull(ticket.password),
+                        ticket.wpa3, host)
+                } else {
+                    network.wifiLinks().firstOrNull { it.contains(host) }?.network ?: throw IOException("no_wifi")
+                }
+                else -> throw IOException("connect_failed")
             }
             if (useHotspot) emit(job, "connecting")
             receiveFrom(job, ticket, route)
         }
     }
 
-    private fun receiveFrom(job: QuickTransferRun, ticket: Ticket, route: Network) {
+    private fun receiveFrom(job: QuickTransferRun, ticket: Ticket, route: Network?) {
         val offer = ticket.offer
-        val socket = job.own(route.socketFactory.createSocket())
+        val socket = job.own(route?.socketFactory?.createSocket() ?: Socket())
         socket.connect(InetSocketAddress(offer.host, offer.port), 7_000)
         val peer = job.own(QuickTransferProtocol.receiverContext(offer.fingerprint).socketFactory
             .createSocket(socket, offer.host.hostAddress, offer.port, true) as SSLSocket)
@@ -1250,6 +1379,7 @@ internal class QuickTransfer(
         val request = JSONObject().put("id", offer.id).put("name", deviceName())
             .put("queue", offer.supportsQueue)
             .put("thumbnails", offer.supportsThumbnails)
+        ticket.crossSubnetKey?.let { request.put("crossSubnetKey", it) }
         if (offer.requiresCode) {
             verifySenderCode(job, offer, input, out, request)
             emit(job, "connecting")
@@ -1306,11 +1436,14 @@ internal class QuickTransfer(
             job.own(IncomingThumbnails(job, ticket.offer.id, entries.size))
         } else null
         val albumAvailable = storage.canSaveToAlbum(entries)
+        val rememberedFolder = rememberedReceiveFolder()
         main.post {
             if (running === job && !chosen.isDone) {
                 destination.set(choice)
+                selectedReceiveFolder = rememberedFolder
                 incomingThumbnails.set(previews)
                 publish("confirm", details + mapOf("albumAvailable" to albumAvailable,
+                    "receiveFolder" to rememberedFolder?.label,
                     "incomingId" to previews?.id,
                     "items" to entries.map { entry ->
                         mapOf("path" to entry.path, "folder" to entry.directory, "bytes" to entry.size, "mime" to entry.mime)
@@ -1331,9 +1464,7 @@ internal class QuickTransfer(
         job.checkActive()
         val target = when (locationChoice) {
             ReceiveTarget.Album -> storage.albumDestination(entries)
-            is ReceiveTarget.Folder -> storage.folderDestination(locationChoice.uri, runCatching {
-                DownloadDocuments.label(activity, locationChoice.uri)
-            }.getOrDefault(activity.getString(R.string.authorized_folder)))
+            is ReceiveTarget.Folder -> storage.folderDestination(locationChoice.uri, locationChoice.label)
         }
         val actualEntries = ArrayList<QuickTransferProtocol.Entry>(entries.size)
         var finished = false
@@ -1384,6 +1515,9 @@ internal class QuickTransfer(
             job.checkActive()
             finished = true
             runCatching { out.writeBoolean(true); out.flush() }
+            if (locationChoice is ReceiveTarget.Folder) {
+                preferences.edit().putString(lastReceiveFolder, locationChoice.uri.toString()).apply()
+            }
             val location = target.location
             val saved = runCatching {
                 history.record(ticket.offer.name, location, actualEntries, progress.bytes, target.tree, target.mediaUris)
@@ -1479,15 +1613,24 @@ internal class QuickTransfer(
     private fun parseTicket(value: String): Ticket {
         require(value.length <= 2500)
         val data = JSONObject(value)
-        val bytes = data.getString("host").split(".").map { it.toIntOrNull()?.takeIf { n -> n in 0..255 } }
-        require(bytes.size == 4 && bytes.none { it == null })
-        val host = InetAddress.getByAddress(bytes.map { it!!.toByte() }.toByteArray()) as Inet4Address
+        val address = data.getString("host")
+        val host = if (address.contains(':')) {
+            require(address.matches(Regex("[0-9a-fA-F:]{2,39}")))
+            InetAddress.getByName(address).also { require(it is Inet6Address) }
+        } else {
+            val bytes = address.split(".").map { it.toIntOrNull()?.takeIf { n -> n in 0..255 } }
+            require(bytes.size == 4 && bytes.none { it == null })
+            InetAddress.getByAddress(bytes.map { it!!.toByte() }.toByteArray())
+        }
         require(!host.isLoopbackAddress && !host.isAnyLocalAddress && !host.isMulticastAddress)
         val offer = requireNotNull(QuickTransferProtocol.offer(data, host))
         val ssid = data.optString("ssid").takeIf { it.isNotEmpty() }
         val password = data.optString("password").takeIf { it.isNotEmpty() }
+        val key = if (data.isNull("crossSubnetKey")) null else data.get("crossSubnetKey")
+        require(key == null || (key is String && key.matches(Regex("[a-f0-9]{32}"))))
+        if (host is Inet6Address) require(key != null && ssid == null && QuickTransferProtocol.isIpv6Address(host))
         require(ssid == null || (ssid.toByteArray().size <= 32 && (password?.length ?: 0) in 8..63))
-        return Ticket(offer, ssid, password, data.optBoolean("wpa3"))
+        return Ticket(offer, ssid, password, data.optBoolean("wpa3"), key)
     }
 
     private fun hotspotDetails(ticket: Ticket): Map<String, Any?> =
@@ -1516,6 +1659,7 @@ internal class QuickTransfer(
         job?.close()
         pairing.set(null)
         destination.set(null)
+        selectedReceiveFolder = null
         incomingThumbnails.set(null)
         hotspotSelection.set(null)
         radarHotspots = emptyMap()
@@ -1541,6 +1685,8 @@ internal class QuickTransfer(
     }
 
     private companion object {
+        private const val lastReceiveFolder = "last_receive_folder"
+        private const val receiveFolderGrants = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
         const val RECEIPT_FOLDER = 4191
         const val SEND_FOLDER = 4192
         const val RECEIVE_FOLDER = 4193
@@ -1552,7 +1698,7 @@ internal class QuickTransfer(
         val pickerRequests = setOf(ALBUM, RECEIPT_FOLDER, SEND_FOLDER, RECEIVE_FOLDER)
         val hotspotStartErrors = setOf("hotspot_unsupported", "hotspot_unavailable", "hotspot_busy", "hotspot_no_channel",
             "hotspot_disallowed", "hotspot_permission", "hotspot_stopped", "hotspot_start_timeout", "hotspot_address_unavailable")
-        val visibleErrors = hotspotStartErrors + setOf("no_wifi",
+        val visibleErrors = hotspotStartErrors + setOf("no_wifi", "ipv6_send_failed",
             "hotspot_connect_failed", "hotspot_sender_not_found", "invalid_ticket", "offer_expired", "rejected",
             "not_enough_space", "receive_failed", "cleanup_failed", "destination_conflict", "invalid_pairing_code", "pairing_code_attempts")
     }

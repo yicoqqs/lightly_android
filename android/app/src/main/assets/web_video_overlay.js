@@ -251,14 +251,77 @@
     }
 
     let temporaryPlayback = null;
+    let fastSeekTimer = null;
+
+    function stopFastSeek(state) {
+        if (!state.fastSeek) return;
+        window.clearInterval(fastSeekTimer);
+        fastSeekTimer = null;
+        if (state.video.muted) state.video.muted = state.fastSeek.wasMuted;
+        state.fastSeek = null;
+    }
 
     function restorePlaybackRate() {
         if (!temporaryPlayback) return;
-        const {video, originalRate, rate} = temporaryPlayback;
+        const state = temporaryPlayback;
         temporaryPlayback = null;
+        stopFastSeek(state);
+        const {video, originalRate, rate} = state;
         if (video.playbackRate === rate) {
             try { video.playbackRate = originalRate; } catch (_) {}
         }
+    }
+
+    function fastSeekPosition(state, now) {
+        const {from, started, rate} = state.fastSeek;
+        return Math.min(state.video.duration, from + (now - started) * rate / 1000);
+    }
+
+    function fastSeekTick() {
+        const state = temporaryPlayback;
+        if (!state?.fastSeek) return;
+        const {video} = state;
+        if (video.paused || video.ended || !Number.isFinite(video.duration)) {
+            restorePlaybackRate();
+        } else if (!video.seeking) {
+            const target = fastSeekPosition(state, performance.now());
+            seekVideo(video, target, true);
+            if (target === video.duration) {
+                window.clearInterval(fastSeekTimer);
+                fastSeekTimer = null;
+            }
+        }
+    }
+
+    function changeTemporaryRate(video, rate) {
+        const state = temporaryPlayback ?? {
+            video, originalRate: video.playbackRate, rate: video.playbackRate,
+            rejectedRate: Infinity, fastSeek: null,
+        };
+        if (rate < state.rejectedRate) {
+            try {
+                video.playbackRate = rate;
+                state.rate = video.playbackRate;
+                if (state.rate === rate) {
+                    stopFastSeek(state);
+                    temporaryPlayback = state;
+                    return;
+                }
+            } catch (_) {}
+            state.rejectedRate = rate;
+        }
+        if (rate <= state.originalRate || !Number.isFinite(video.duration) || video.duration <= 0) return;
+        const now = performance.now();
+        const before = state.fastSeek;
+        state.fastSeek = {
+            from: before ? fastSeekPosition(state, now) : video.currentTime,
+            started: now,
+            rate,
+            wasMuted: before?.wasMuted ?? video.muted,
+        };
+        if (!before) video.muted = true;
+        temporaryPlayback = state;
+        if (fastSeekTimer === null) fastSeekTimer = window.setInterval(fastSeekTick, 250);
     }
 
     function fullscreenGesture(command) {
@@ -269,14 +332,10 @@
         }
         if (command.startsWith('rate:')) {
             const rate = Number(command.slice(5));
-            if (!Number.isFinite(rate) || rate < 0.5 || rate > 4 || !Number.isInteger(rate * 2)) return;
+            if (!Number.isFinite(rate) || rate < 0.5 || !Number.isInteger(rate * 2)) return;
             const video = temporaryPlayback?.video ?? fullscreenVideo(document);
             if (!video || video.paused || video.ended || !Number.isFinite(video.playbackRate)) return;
-            const originalRate = temporaryPlayback?.originalRate ?? video.playbackRate;
-            try {
-                video.playbackRate = rate;
-                temporaryPlayback = {video, originalRate, rate: video.playbackRate};
-            } catch (_) {}
+            changeTemporaryRate(video, rate);
             return;
         }
         if (!/^-?\d{1,5}$/.test(command)) return;
@@ -284,7 +343,10 @@
         if (!video) return;
         const offset = Number(command);
         if (offset === 0 || Math.abs(offset) > 30000) return;
-        const target = video.currentTime + offset / 1000;
+        seekVideo(video, video.currentTime + offset / 1000);
+    }
+
+    function seekVideo(video, target, forwardOnly = false) {
         const ranges = video.seekable;
         let closest = null;
         for (let i = 0; i < (ranges?.length ?? 0); ++i) {
@@ -294,7 +356,7 @@
         if (closest === null && Number.isFinite(video.duration) && video.duration > 0) {
             closest = Math.min(video.duration, Math.max(0, target));
         }
-        if (closest !== null) {
+        if (closest !== null && (!forwardOnly || closest > video.currentTime)) {
             try { video.currentTime = closest; } catch (_) {}
         }
     }

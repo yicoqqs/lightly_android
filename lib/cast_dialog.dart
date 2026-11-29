@@ -453,31 +453,50 @@ class CastRemotePage extends StatefulWidget {
   State<CastRemotePage> createState() => _CastRemotePageState();
 }
 
+enum _VolumeFeedback { unknown, unchanged, unsupported }
+
 class _CastRemotePageState extends State<CastRemotePage> {
   late final Timer _timer;
   late CastDevice _device;
   late final AppLifecycleListener _lifecycle;
   late String _media;
+  late String _mediaItem;
   Duration _position = Duration.zero;
   Duration? _duration;
   double? _seekDrag;
+  Duration? _seekTarget;
+  Timer? _seekConfirmation;
+  bool _seeking = false;
+  String? _seekError;
   double? _volumeDrag;
   int? _volume;
+  int? _requestedVolume;
+  int _volumeRevision = 0;
+  bool _pollingVolume = false;
+  bool _settingVolume = false;
+  String? _volumeError;
+  _VolumeFeedback? _volumeFeedback;
   bool _playing = true;
   bool _polling = false;
   bool _busy = false;
+  bool _changingSpeed = false;
   bool _ended = false;
   bool _batteryOptimized = false;
   String? _error;
 
-  bool get _hasVolume => widget.session.device.renderingControlUrl != null;
+  bool get _hasVolume =>
+      widget.session.device.renderingControlUrl != null &&
+      _volumeFeedback != _VolumeFeedback.unsupported;
   bool get _controlsBusy => _busy || widget.session.switching;
+  bool get _volumeBusy =>
+      _settingVolume || (_busy && !_changingSpeed) || widget.session.switching;
 
   @override
   void initState() {
     super.initState();
     _device = widget.session.device;
     _media = widget.session.mediaUrl;
+    _mediaItem = widget.session.media;
     widget.session.addListener(_updateSession);
     _lifecycle = AppLifecycleListener(
       onResume: () => unawaited(_readBatteryOptimization()),
@@ -501,24 +520,38 @@ class _CastRemotePageState extends State<CastRemotePage> {
     widget.session.removeListener(_updateSession);
     _lifecycle.dispose();
     _timer.cancel();
+    _seekConfirmation?.cancel();
     super.dispose();
   }
 
   void _updateSession() {
     setState(() {
-      final deviceChanged = _device != widget.session.device;
-      _device = widget.session.device;
-      if (deviceChanged) _volume = null;
+      final device = widget.session.device;
+      final deviceChanged = _device != device;
+      if (!identical(_device, device)) {
+        _volumeRevision++;
+        _volume = null;
+        _requestedVolume = null;
+        _volumeDrag = null;
+        _volumeError = null;
+        _volumeFeedback = null;
+      }
+      if (deviceChanged) _error = null;
+      _device = device;
       final media = widget.session.mediaUrl;
       if (media != _media) {
         _media = media;
+        final sameMedia = _mediaItem == widget.session.media;
+        _mediaItem = widget.session.media;
+        if (_seeking && sameMedia && !deviceChanged) return;
         if (!deviceChanged) {
           _position = Duration.zero;
           _duration = null;
           _playing = true;
         }
         _seekDrag = null;
-        _volumeDrag = null;
+        _clearSeekTarget();
+        _seekError = null;
         _error = null;
       }
     });
@@ -550,7 +583,9 @@ class _CastRemotePageState extends State<CastRemotePage> {
   }
 
   Future<void> _refresh() async {
-    if (_polling || _controlsBusy || _ended || !widget.session.active) return;
+    if (_ended || !widget.session.active) return;
+    if (!_volumeBusy) unawaited(_refreshVolume());
+    if (_controlsBusy || _polling) return;
     _polling = true;
     try {
       final session = widget.session;
@@ -566,22 +601,19 @@ class _CastRemotePageState extends State<CastRemotePage> {
         return;
       }
       setState(() {
-        _position = info.position ?? _position;
+        if (info.position case final position?) {
+          _position = position;
+          if (_seekTarget case final target?
+              when (_position - target).abs() <= const Duration(seconds: 3)) {
+            _clearSeekTarget();
+          }
+        }
         _duration = info.duration ?? _duration;
         _playing =
             transport != 'PAUSED_PLAYBACK' &&
             transport != 'STOPPED' &&
             transport != 'NO_MEDIA_PRESENT';
       });
-      if (_hasVolume) {
-        final volume = await session.getVolume();
-        if (mounted &&
-            !_controlsBusy &&
-            media == session.mediaUrl &&
-            volume != null) {
-          setState(() => _volume = volume);
-        }
-      }
     } catch (_) {
       // The next poll can recover from a transient TV connection failure.
     } finally {
@@ -589,36 +621,156 @@ class _CastRemotePageState extends State<CastRemotePage> {
     }
   }
 
-  Future<void> _run(Future<void> Function() action) async {
-    if (_controlsBusy) return;
-    setState(() {
-      _busy = true;
-      _error = null;
-    });
+  Future<void> _refreshVolume() async {
+    if (_pollingVolume || !_hasVolume) return;
+    final session = widget.session;
+    final revision = _volumeRevision;
+    _pollingVolume = true;
+    int? volume;
     try {
-      await action();
-    } on CastPlaybackSpeedUnsupported {
-      if (mounted) setState(() => _error = appText('电视不支持所选播放倍速'));
+      volume = await session.getVolume();
     } catch (_) {
-      if (mounted) setState(() => _error = appText('电视未响应，请重试'));
+      // Some renderers accept SetVolume without returning GetVolume.
+    } finally {
+      _pollingVolume = false;
+    }
+    if (!mounted ||
+        _volumeBusy ||
+        !session.active ||
+        revision != _volumeRevision) {
+      return;
+    }
+    setState(() {
+      if (volume != null && (volume == _requestedVolume || volume != _volume)) {
+        _requestedVolume = null;
+      }
+      _volume = volume;
+      _volumeFeedback = switch ((volume, _requestedVolume)) {
+        (null, _) => _VolumeFeedback.unknown,
+        (_, int()) => _VolumeFeedback.unchanged,
+        _ => null,
+      };
+    });
+  }
+
+  Future<void> _setVolume(double value) async {
+    final session = widget.session;
+    if (_volumeBusy || !session.active || !_hasVolume) {
+      if (_volumeDrag != null) setState(() => _volumeDrag = null);
+      return;
+    }
+    final revision = ++_volumeRevision;
+    final level = value.round();
+    setState(() {
+      _settingVolume = true;
+      _volumeError = null;
+    });
+    String? failure;
+    var unsupported = false;
+    try {
+      await session.setVolume(level);
+    } catch (error) {
+      unsupported = error is CastVolumeUnsupported;
+      failure = error is CastVolumeFailure
+          ? error.message
+          : appText('电视未能调整音量');
     } finally {
       if (mounted) {
-        setState(() => _busy = false);
+        setState(() {
+          _settingVolume = false;
+          if (revision == _volumeRevision && session.active) {
+            if (failure == null) _requestedVolume = level;
+            _volumeError = failure;
+            if (unsupported) _volumeFeedback = _VolumeFeedback.unsupported;
+            _volumeDrag = null;
+          }
+        });
         unawaited(_refresh());
       }
     }
   }
 
-  Future<void> _seek(double milliseconds) => _run(() async {
-    final limit = _duration?.inMilliseconds ?? 0;
-    final target = Duration(milliseconds: milliseconds.round().clamp(0, limit));
+  Future<void> _run(
+    Future<void> Function() action, {
+    bool changingSpeed = false,
+  }) async {
+    if (_controlsBusy) return;
+    setState(() {
+      _busy = true;
+      _changingSpeed = changingSpeed;
+      _error = null;
+    });
     try {
-      await widget.session.seek(target);
-      if (mounted) setState(() => _position = target);
+      await action();
+    } on CastPlaybackSpeedFailure catch (failure) {
+      if (mounted) setState(() => _error = failure.message);
+    } catch (_) {
+      if (mounted) setState(() => _error = appText('电视未响应，请重试'));
     } finally {
-      if (mounted) setState(() => _seekDrag = null);
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _changingSpeed = false;
+        });
+        unawaited(_refresh());
+      }
     }
-  });
+  }
+
+  void _clearSeekTarget() {
+    _seekConfirmation?.cancel();
+    _seekConfirmation = null;
+    _seekTarget = null;
+  }
+
+  Future<void> _seek(double milliseconds) async {
+    final session = widget.session;
+    final limit = _duration?.inMilliseconds ?? 0;
+    if (_controlsBusy || !session.active || limit <= 0) {
+      if (_seekDrag != null) setState(() => _seekDrag = null);
+      return;
+    }
+    final media = session.media;
+    final device = session.device;
+    bool onSameMedia() =>
+        mounted &&
+        session.active &&
+        media == session.media &&
+        device == session.device;
+    final target = Duration(milliseconds: milliseconds.round().clamp(0, limit));
+    setState(() {
+      _clearSeekTarget();
+      _seekDrag = null;
+      _seekTarget = target;
+      _seekError = null;
+    });
+    _seeking = true;
+    await _run(() async {
+      try {
+        final applied = await session.seek(target);
+        if (!onSameMedia()) return;
+        setState(() => _seekTarget = applied);
+        _seekConfirmation = Timer(const Duration(seconds: 4), () {
+          if (!onSameMedia()) return;
+          setState(() {
+            _clearSeekTarget();
+            _seekError = appText('电视未能跳转到所选进度');
+          });
+        });
+      } catch (error) {
+        if (!onSameMedia()) return;
+        final heading = appText('电视未能跳转到所选进度');
+        setState(() {
+          _clearSeekTarget();
+          _seekError = error is CastSeekFailure
+              ? '$heading\n${error.detail}'
+              : heading;
+        });
+      } finally {
+        _seeking = false;
+      }
+    });
+  }
 
   Future<void> _showPlaylist() async {
     final session = widget.session;
@@ -650,8 +802,17 @@ class _CastRemotePageState extends State<CastRemotePage> {
                 ? const Icon(Icons.check_rounded, size: 18)
                 : null,
           ),
-          onPressed: () => _run(() => session.setPlaybackSpeed(speed)),
-          child: Text('$speed×'),
+          onPressed: session.rejectsPlaybackSpeed(speed)
+              ? null
+              : () => _run(
+                  () => session.setPlaybackSpeed(speed),
+                  changingSpeed: true,
+                ),
+          child: Text(
+            session.rejectsPlaybackSpeed(speed)
+                ? appText('{0}× · 电视不支持', [speed])
+                : '$speed×',
+          ),
         ),
     ],
     builder: (context, menu, _) => Tooltip(
@@ -689,10 +850,26 @@ class _CastRemotePageState extends State<CastRemotePage> {
     final busy = _controlsBusy;
     final duration = _duration ?? Duration.zero;
     final max = duration.inMilliseconds.toDouble();
-    final position = (_seekDrag ?? _position.inMilliseconds.toDouble()).clamp(
-      0.0,
-      max,
-    );
+    final position =
+        (_seekDrag ?? (_seekTarget ?? _position).inMilliseconds.toDouble())
+            .clamp(0.0, max);
+    final volume = _volumeDrag ?? _volume?.toDouble();
+    final volumeThumb =
+        _volumeDrag ?? (_volume ?? _requestedVolume)?.toDouble() ?? 0;
+    final volumeNotice =
+        _volumeError ??
+        (!_hasVolume
+            ? appText('当前投屏设备不支持音量调节')
+            : _volume == null && _requestedVolume != null
+            ? appText('电视已应答，实际音量未知')
+            : switch (_volumeFeedback) {
+                _VolumeFeedback.unknown => appText('无法读取电视音量，可能不支持遥控调节'),
+                _VolumeFeedback.unchanged => appText('电视音量未变化，可能不支持遥控调节'),
+                _ => null,
+              });
+    final speedUnsupported = castPlaybackSpeeds.keys
+        .where((speed) => speed != 1)
+        .every(session.rejectsPlaybackSpeed);
     return Center(
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(16),
@@ -759,7 +936,11 @@ class _CastRemotePageState extends State<CastRemotePage> {
                     ]),
                     onChanged: busy || max <= 0
                         ? null
-                        : (value) => setState(() => _seekDrag = value),
+                        : (value) => setState(() {
+                            _clearSeekTarget();
+                            _seekError = null;
+                            _seekDrag = value;
+                          }),
                     onChangeEnd: _seek,
                   ),
                   Row(
@@ -769,6 +950,11 @@ class _CastRemotePageState extends State<CastRemotePage> {
                       Text(_clock(duration)),
                     ],
                   ),
+                  if (_seekError case final error?)
+                    Text(
+                      error,
+                      style: TextStyle(color: theme.colorScheme.error),
+                    ),
                   const SizedBox(height: 16),
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceEvenly,
@@ -824,70 +1010,83 @@ class _CastRemotePageState extends State<CastRemotePage> {
                       ),
                     ],
                   ),
-                  const SizedBox(height: 12),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.end,
-                    children: [
-                      if (playlist != null) ...[
-                        Expanded(
-                          child: OutlinedButton.icon(
-                            onPressed: busy ? null : _showPlaylist,
-                            icon: const Icon(Icons.playlist_play),
-                            label: Text(
-                              appText('播放列表 · {0}/{1}', [
-                                playlist.currentIndex + 1,
-                                playlist.items.length,
-                              ]),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
+                  if (playlist != null || !speedUnsupported) ...[
+                    const SizedBox(height: 12),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        if (playlist != null) ...[
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              onPressed: busy ? null : _showPlaylist,
+                              icon: const Icon(Icons.playlist_play),
+                              label: Text(
+                                appText('播放列表 · {0}/{1}', [
+                                  playlist.currentIndex + 1,
+                                  playlist.items.length,
+                                ]),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
                             ),
                           ),
-                        ),
-                        const SizedBox(width: 8),
+                          if (!speedUnsupported) const SizedBox(width: 8),
+                        ],
+                        if (!speedUnsupported) _speedButton(session, busy),
                       ],
-                      _speedButton(session, busy),
-                    ],
-                  ),
-                  if (_hasVolume) ...[
-                    const SizedBox(height: 16),
+                    ),
+                  ],
+                  if (speedUnsupported)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Text(
+                        appText('当前投屏设备不支持可选倍速'),
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  if ((_error ?? session.playlistError) case final error?)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Text(
+                        error,
+                        style: TextStyle(color: theme.colorScheme.error),
+                      ),
+                    ),
+                  const SizedBox(height: 16),
+                  if (_hasVolume)
                     Row(
                       children: [
                         const Icon(Icons.volume_up_outlined),
                         Expanded(
                           child: Slider(
                             max: 100,
-                            value: (_volumeDrag ?? _volume?.toDouble() ?? 0)
-                                .clamp(0, 100),
-                            semanticFormatterCallback: (value) =>
-                                appText('电视音量 {0}%', [value.round()]),
-                            onChanged: busy || _volume == null
+                            value: volumeThumb,
+                            semanticFormatterCallback: (value) => volume == null
+                                ? appText('未知电视音量')
+                                : appText('电视音量 {0}%', [value.round()]),
+                            onChanged: _volumeBusy || !session.active
                                 ? null
                                 : (value) =>
                                       setState(() => _volumeDrag = value),
-                            onChangeEnd: (value) => _run(() async {
-                              try {
-                                await widget.session.setVolume(value.round());
-                                if (mounted) {
-                                  setState(() => _volume = value.round());
-                                }
-                              } finally {
-                                if (mounted) setState(() => _volumeDrag = null);
-                              }
-                            }),
+                            onChangeEnd: _setVolume,
                           ),
                         ),
-                        Text(
-                          _volume == null
-                              ? '–'
-                              : '${(_volumeDrag ?? _volume!).round()}%',
-                        ),
+                        Text(volume == null ? '–' : '${volume.round()}%'),
                       ],
                     ),
-                  ],
-                  if ((_error ?? session.playlistError) case final error?)
-                    Text(
-                      error,
-                      style: TextStyle(color: theme.colorScheme.error),
+                  if (volumeNotice case final notice?)
+                    Semantics(
+                      liveRegion: true,
+                      child: Text(
+                        notice,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: _volumeError == null
+                              ? theme.colorScheme.onSurfaceVariant
+                              : theme.colorScheme.error,
+                        ),
+                      ),
                     ),
                   const SizedBox(height: 16),
                   FilledButton.tonalIcon(

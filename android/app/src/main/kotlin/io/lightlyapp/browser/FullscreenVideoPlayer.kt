@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.TextUtils
 import android.view.ContextThemeWrapper
 import android.view.GestureDetector
@@ -42,6 +43,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 internal class FullscreenVideoPlayer(
@@ -116,6 +118,10 @@ internal class FullscreenVideoPlayer(
     private val speeds = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)
     private var speed = state?.getFloat("speed", 1f) ?: 1f
     private var temporaryPlaybackRate: Float? = null
+    private var fastSeekRate: Float? = null
+    private var fastSeekStartMs = 0.0
+    private var fastSeekStartedAt = 0L
+    private var rejectedPlaybackRate = Float.POSITIVE_INFINITY
     private var muted = state?.getBoolean("muted") ?: false
     private var wantsPlayback = state?.getBoolean("playing", true) ?: activity.intent.getBooleanExtra("playing", true)
     private var positionMs = (state?.getInt("positionMs") ?: activity.intent.getIntExtra("positionMs", 0))
@@ -146,6 +152,19 @@ internal class FullscreenVideoPlayer(
         override fun run() {
             capturePosition()
             if (controlsVisible && playlistPanel?.visibility != View.VISIBLE) updateTimeline()
+            handler.postDelayed(this, 250)
+        }
+    }
+    private val fastSeekTick = object : Runnable {
+        override fun run() {
+            val rate = fastSeekRate ?: return
+            if (!resumed || ended || player == null || !wantsPlayback) return
+            val target = fastSeekPosition(SystemClock.uptimeMillis(), rate).toInt()
+            if (!pendingSeek) {
+                capturePosition()
+                if (target > positionMs) seek(target, revealControls = false)
+                if (target == durationMs) return
+            }
             handler.postDelayed(this, 250)
         }
     }
@@ -544,7 +563,7 @@ internal class FullscreenVideoPlayer(
         seek((positionMs.toLong() + delta).coerceIn(0, durationMs.toLong()).toInt(), precise)
     }
 
-    private fun seek(targetMs: Int, precise: Boolean = false) {
+    private fun seek(targetMs: Int, precise: Boolean = false, revealControls: Boolean = true) {
         val prepared = player ?: return
         if (durationMs <= 0) return
         ended = false
@@ -555,7 +574,7 @@ internal class FullscreenVideoPlayer(
         } else {
             video.seekTo(positionMs)
         }
-        showControls(true)
+        if (revealControls) showControls(true)
     }
 
     private fun capturePosition() {
@@ -586,18 +605,54 @@ internal class FullscreenVideoPlayer(
 
     private fun setTemporaryPlaybackRate(rate: Float?): Boolean {
         if (rate == null) {
+            stopFastSeek()
+            rejectedPlaybackRate = Float.POSITIVE_INFINITY
             if (temporaryPlaybackRate != null) {
                 temporaryPlaybackRate = null
-                if (video.isPlaying && !ended) applySpeed()
+                if (resumed && wantsPlayback && !ended) applySpeed()
             }
             return true
         }
         val current = player ?: return false
         if (!resumed || !video.isPlaying || ended) return false
-        return runCatching {
-            current.playbackParams = current.playbackParams.setSpeed(rate)
-            temporaryPlaybackRate = rate
-        }.isSuccess
+        if (rate < rejectedPlaybackRate) {
+            val applied = runCatching {
+                current.playbackParams = current.playbackParams.setSpeed(rate)
+                abs(current.playbackParams.speed - rate) < 0.15f
+            }
+            if (applied.getOrNull() == true) {
+                stopFastSeek()
+                temporaryPlaybackRate = rate
+                return true
+            }
+            if (applied.isSuccess || applied.exceptionOrNull() is IllegalArgumentException) {
+                rejectedPlaybackRate = rate
+            }
+        }
+        if (rate <= speed || durationMs <= 0) return false
+        val now = SystemClock.uptimeMillis()
+        capturePosition()
+        val previousRate = fastSeekRate
+        fastSeekStartMs = if (previousRate == null) positionMs.toDouble()
+            else fastSeekPosition(now, previousRate)
+        fastSeekStartedAt = now
+        fastSeekRate = rate
+        if (previousRate == null) {
+            applyVolume()
+            handler.postDelayed(fastSeekTick, 250)
+        }
+        return true
+    }
+
+    private fun fastSeekPosition(now: Long, rate: Float): Double =
+        (fastSeekStartMs + (now - fastSeekStartedAt).toDouble() * rate)
+            .coerceAtMost(durationMs.toDouble())
+
+    private fun stopFastSeek() {
+        if (fastSeekRate == null) return
+        fastSeekRate = null
+        handler.removeCallbacks(fastSeekTick)
+        applyVolume()
     }
 
     private fun applySpeed() {
@@ -613,7 +668,7 @@ internal class FullscreenVideoPlayer(
     }
 
     private fun applyVolume() {
-        val volume = if (muted) 0f else 1f
+        val volume = if (muted || fastSeekRate != null) 0f else 1f
         player?.setVolume(volume, volume)
     }
 

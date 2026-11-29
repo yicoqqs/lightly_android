@@ -45,6 +45,7 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
   bool _calling = false;
   bool _pairing = false;
   bool _showInvitationQr = false;
+  bool _useIpv6 = false;
 
   String get _status => _state['status'] as String? ?? 'idle';
   bool get _editingSend =>
@@ -76,9 +77,13 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
             if (next['status'] == 'sharing' &&
                 shareId != null &&
                 shareId == _state['shareId']) {
-              next['qr'] = _state['qr'] ?? next['qr'];
+              for (final field in ['qr', 'ipv6Qr']) {
+                if (next[field] != null)
+                  next[field] = _state[field] ?? next[field];
+              }
             } else {
               _showInvitationQr = false;
+              _useIpv6 = false;
             }
             _state = next;
             if (event['contents'] case final List contents) {
@@ -149,6 +154,18 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
   }
 
   Future<void> _connect(String ticket) => _call('connect', {'ticket': ticket});
+
+  Future<void> _pasteInvitation() async {
+    final ticket = (await Clipboard.getData(
+      Clipboard.kTextPlain,
+    ))?.text?.trim();
+    if (!mounted) return;
+    if (ticket == null || ticket.isEmpty) {
+      _message(appText('剪贴板中没有连接信息'));
+      return;
+    }
+    await _connect(ticket);
+  }
 
   Future<bool> _confirm(
     String title,
@@ -249,6 +266,7 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
     'cleanup_failed' => '传输失败，部分接收文件可能需要手动清理',
     'destination_conflict' => '目标位置已有同名项目，请选择其他保存位置',
     'send_failed' => '发送失败，请重试',
+    'ipv6_send_failed' => '无法启动 IPv6 文件快传',
     'receive_failed' => '接收中断，请重新连接发送方',
     _ => '无法连接发送设备，请重试',
   });
@@ -550,7 +568,11 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
     final completed = devices
         .where((device) => device['status'] == 'completed')
         .length;
-    final qr = _state['qr'] as Uint8List?;
+    final ipv4Qr = _state['qr'] as Uint8List?;
+    final ipv6Qr = _state['ipv6Qr'] as Uint8List?;
+    final useIpv6 = ipv6Qr != null && (_useIpv6 || ipv4Qr == null);
+    final qr = useIpv6 ? ipv6Qr : ipv4Qr;
+    final ticket = _state[useIpv6 ? 'ipv6Ticket' : 'ticket'] as String?;
     final showQr = _showInvitationQr;
     final hotspot = _state['hotspot'] == true;
     return Column(
@@ -566,7 +588,26 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
               : null,
           children: [
             if (active) ...[
-              _note(appText(hotspot ? '正在使用临时热点' : '正在使用当前 Wi-Fi')),
+              if (ipv4Qr != null && ipv6Qr != null)
+                Center(
+                  child: SegmentedButton<bool>(
+                    segments: const [
+                      ButtonSegment(value: false, label: Text('IPv4')),
+                      ButtonSegment(value: true, label: Text('IPv6')),
+                    ],
+                    selected: {useIpv6},
+                    onSelectionChanged: (value) =>
+                        setState(() => _useIpv6 = value.single),
+                  ),
+                ),
+              _note(
+                appText(switch ((hotspot, useIpv6)) {
+                  (true, _) => '正在使用临时热点',
+                  (_, true) => '正在使用公网 IPv6',
+                  _ => '正在使用当前 Wi-Fi',
+                }),
+              ),
+              if (useIpv6) _note(appText('接收方可扫码或粘贴 IPv6 连接信息。')),
               if (hotspot)
                 _note(
                   appText(switch ((
@@ -586,6 +627,17 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
                     width: 160,
                     height: 160,
                     semanticLabel: appText('配对二维码'),
+                  ),
+                ),
+              if (!hotspot && ticket != null)
+                Center(
+                  child: TextButton.icon(
+                    onPressed: () async {
+                      await Clipboard.setData(ClipboardData(text: ticket));
+                      if (mounted) _message(appText('已复制快传连接信息'));
+                    },
+                    icon: const Icon(Icons.copy_rounded),
+                    label: Text(appText('复制连接信息')),
                   ),
                 ),
               if (_state['code'] case final String code)
@@ -800,13 +852,17 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
               FilledButton(
                 onPressed: () => _call('enableWifi'),
                 child: Text(appText('开启 Wi-Fi')),
-              )
-            else
-              OutlinedButton.icon(
-                onPressed: _scan,
-                icon: const Icon(Icons.qr_code_scanner_rounded),
-                label: Text(appText('扫码连接')),
               ),
+            OutlinedButton.icon(
+              onPressed: _scan,
+              icon: const Icon(Icons.qr_code_scanner_rounded),
+              label: Text(appText('扫码连接')),
+            ),
+            TextButton.icon(
+              onPressed: _pasteInvitation,
+              icon: const Icon(Icons.content_paste_outlined),
+              label: Text(appText('粘贴连接信息')),
+            ),
             if (joining)
               TextButton(onPressed: _resumeRadar, child: Text(appText('取消')))
             else if (failed && _state['error'] != 'wifi_permission')
@@ -911,25 +967,65 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
         );
       case 'confirm':
         final albumAvailable = _state['albumAvailable'] == true;
+        final folder = _state['receiveFolder'] as String?;
+        final checkingFolder = _state['receiveFolderBusy'] == true;
+        final location = folder == null
+            ? appText('未选择文件夹')
+            : appText('保存到 {0}', [folder]);
         return _TransferCard(
           icon: Icons.folder_open_outlined,
           title: appText('接收来自 {0} 的文件', [_state['name']]),
           subtitle: _summary(),
           children: [
+            DecoratedBox(
+              decoration: BoxDecoration(
+                color: Theme.of(context).colorScheme.surfaceContainerLow,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Padding(
+                padding: const EdgeInsetsDirectional.only(start: 12, end: 4),
+                child: Row(
+                  children: [
+                    const Icon(Icons.folder_outlined, size: 20),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Tooltip(
+                        message: location,
+                        excludeFromSemantics: true,
+                        child: Text(
+                          location,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: checkingFolder
+                          ? null
+                          : () => _call('chooseDestination'),
+                      child: Text(appText(folder == null ? '选择文件夹' : '更改')),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            if (_state['receiveFolderUnavailable'] == true)
+              _note(appText('文件夹不可写，请重新选择保存位置。')),
             _actions([
               FilledButton.icon(
-                onPressed: albumAvailable
+                onPressed: folder != null && !checkingFolder
+                    ? () => _call('receiveToFolder')
+                    : null,
+                icon: const Icon(Icons.download_outlined),
+                label: Text(appText('接收')),
+              ),
+              OutlinedButton.icon(
+                onPressed: albumAvailable && !checkingFolder
                     ? () => _call('receiveToAlbum')
                     : null,
                 icon: const Icon(Icons.photo_library_outlined),
                 label: Text(appText('放入相册')),
               ),
-              OutlinedButton.icon(
-                onPressed: () => _call('chooseDestination'),
-                icon: const Icon(Icons.folder_open_outlined),
-                label: Text(appText('放入自定义文件夹')),
-              ),
-              _cancel('取消'),
             ]),
             if (!albumAvailable) _note(appText('相册仅支持图片和视频')),
           ],

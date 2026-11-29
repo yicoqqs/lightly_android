@@ -96,6 +96,13 @@ internal class QuickTransferHistory(private val context: Context) {
     }
 
     @Synchronized
+    fun latestFolder(): Uri? = Database(context).use { store ->
+        store.readableDatabase.rawQuery(
+            "SELECT tree_uri FROM receipt WHERE tree_uri IS NOT NULL ORDER BY id DESC LIMIT 1", null,
+        ).use { cursor -> if (cursor.moveToFirst()) Uri.parse(cursor.getString(0)) else null }
+    }
+
+    @Synchronized
     fun receipts(): List<Map<String, Any>> = Database(context).use { store ->
         store.readableDatabase.rawQuery(
             "SELECT id, sender, received_at, location, files, folders, bytes FROM receipt ORDER BY id DESC", null,

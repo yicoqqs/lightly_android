@@ -81,6 +81,66 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('sending switches invitations and supports IPv6-only networks', (
+    tester,
+  ) async {
+    final copied = <String>[];
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied.add((call.arguments as Map)['text'] as String);
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    await open(tester);
+    await chooseMenu(tester, '发送文件');
+    final qr = base64Decode(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aCYsAAAAASUVORK5CYII=',
+    );
+    final invitation = {
+      'status': 'sharing',
+      'shareId': 'dual',
+      'qr': qr,
+      'ticket': 'ipv4-ticket',
+      'ipv6Qr': qr,
+      'ipv6Ticket': 'ipv6-ticket',
+    };
+    await emit(tester, invitation);
+    final copy = find.text('复制连接信息');
+    final qrView = find.bySemanticsLabel('配对二维码');
+    expect(find.text('正在使用当前 Wi-Fi'), findsOneWidget);
+    expect(qrView, findsNothing);
+    await tester.tap(copy);
+    await tester.pump();
+
+    await tester.tap(find.text('IPv6'));
+    await tester.pump();
+    await tester.tap(find.byTooltip('显示二维码'));
+    await tester.pump();
+    expect(qrView, findsOneWidget);
+    await emit(tester, {...invitation, 'devices': <Map>[]});
+    expect(find.text('正在使用公网 IPv6'), findsOneWidget);
+    expect(qrView, findsOneWidget);
+    await tester.tap(copy);
+    await tester.pump();
+    expect(copied, ['ipv4-ticket', 'ipv6-ticket']);
+
+    await emit(tester, {
+      'status': 'sharing',
+      'shareId': 'ipv6-only',
+      'ipv6Qr': qr,
+      'ipv6Ticket': 'ipv6-only-ticket',
+    });
+    expect(find.text('IPv4'), findsNothing);
+    expect(find.text('正在使用公网 IPv6'), findsOneWidget);
+    expect(qrView, findsNothing);
+    await tester.tap(copy);
+    await tester.pump();
+    expect(copied.last, 'ipv6-only-ticket');
+  });
+
   testWidgets('the radar starts on entry and cancels on exit', (tester) async {
     await open(tester);
     expect(find.text('文件快传'), findsOneWidget);
@@ -830,7 +890,7 @@ void main() {
     expect(find.text('输入配对码'), findsNothing);
     expect(calls.last.method, 'connect');
     expect(calls.last.arguments, {'ticket': 'local-test-ticket'});
-    await emit(tester, {
+    final invitation = {
       'status': 'confirm',
       'name': '测试手机',
       'items': [
@@ -846,17 +906,67 @@ void main() {
       'files': 1,
       'bytes': 100,
       'albumAvailable': false,
-    });
+    };
+    await emit(tester, invitation);
+    final receive = find.widgetWithText(FilledButton, '接收');
+    expect(find.text('未选择文件夹'), findsOneWidget);
+    expect(find.text('取消'), findsNothing);
+    expect(tester.widget<FilledButton>(receive).onPressed, isNull);
     await tester.tap(find.text('资料'));
     await tester.pumpAndSettle();
     expect(find.text('说明.txt'), findsOneWidget);
     expect(find.text('相册仅支持图片和视频'), findsOneWidget);
     await tester.tap(find.text('放入相册'));
     expect(calls.last.method, 'connect');
-    await tester.tap(find.text('放入自定义文件夹'));
+    await tester.tap(find.text('选择文件夹'));
     expect(calls.last.method, 'chooseDestination');
+    await emit(tester, {...invitation, 'receiveFolder': '手机存储/Download/资料'});
+    expect(find.text('保存到 手机存储/Download/资料'), findsOneWidget);
+    expect(calls.last.method, 'chooseDestination');
+    await tester.tap(receive);
+    expect(calls.last.method, 'receiveToFolder');
     await emit(tester, {'status': 'error', 'error': 'destination_conflict'});
     expect(find.text('目标位置已有同名项目，请选择其他保存位置'), findsOneWidget);
+  });
+
+  testWidgets('receiving reuses the folder and can choose a new location', (
+    tester,
+  ) async {
+    await open(tester);
+    final invitation = {
+      'status': 'confirm',
+      'name': '测试手机',
+      'files': 1,
+      'receiveFolder': '手机存储/Download/快传',
+      'albumAvailable': true,
+    };
+    await emit(tester, invitation);
+    expect(find.text('保存到 手机存储/Download/快传'), findsOneWidget);
+    final receive = find.widgetWithText(FilledButton, '接收');
+    await tester.tap(receive);
+    expect(calls.last.method, 'receiveToFolder');
+    await emit(tester, {...invitation, 'receiveFolderBusy': true});
+    expect(tester.widget<FilledButton>(receive).onPressed, isNull);
+    await emit(tester, {
+      ...invitation,
+      'receiveFolder': null,
+      'receiveFolderUnavailable': true,
+    });
+    expect(find.text('文件夹不可写，请重新选择保存位置。'), findsOneWidget);
+    await tester.tap(find.text('选择文件夹'));
+    expect(calls.last.method, 'chooseDestination');
+    await emit(tester, {...invitation, 'receiveFolder': '手机存储/Documents/照片'});
+    await tester.tap(find.text('更改'));
+    expect(calls.last.method, 'chooseDestination');
+    await tester.tap(find.byType(BackButton));
+    await tester.pumpAndSettle();
+    expect(find.text('退出本次快传？'), findsOneWidget);
+    await tester.tap(find.text('退出'));
+    await tester.pumpAndSettle();
+    expect(
+      calls.map((call) => call.method),
+      containsAllInOrder(['reset', 'search']),
+    );
   });
 
   testWidgets('receiver requests covers when switching to thumbnail view', (
@@ -1096,6 +1206,19 @@ void main() {
   ) async {
     await open(tester);
     await emit(tester, {'status': 'wifi_disabled'});
+    expect(find.text('扫码连接'), findsOneWidget);
+    const ticket = '{"host":"2001:db8::42","port":1234}';
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.getData') return {'text': ' $ticket '};
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    await tester.tap(find.text('粘贴连接信息'));
+    await tester.pump();
+    expect(calls.last.method, 'connect');
+    expect(calls.last.arguments, {'ticket': ticket});
     await tester.tap(find.text('开启 Wi-Fi'));
     expect(calls.last.method, 'enableWifi');
 

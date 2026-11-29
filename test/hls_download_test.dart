@@ -471,21 +471,25 @@ third.ts
   );
 
   test(
-    'cancellation interrupts an active segment before cache deletion',
+    'refreshes the speed while a segment stalls and cancels cleanly',
     () => _withRealHttp(() async {
       final directory = await Directory.systemTemp.createTemp('lightly-hls-');
       addTearDown(() => directory.delete(recursive: true));
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(() => server.close(force: true));
       final started = Completer<void>();
+      final stalledRate = Completer<int>();
       server.listen((request) async {
         final response = request.response;
         if (request.uri.path == '/video.m3u8') {
-          response.write('#EXTM3U\n#EXTINF:2,\na.ts\n#EXT-X-ENDLIST');
+          response.write(
+            '#EXTM3U\n#EXTINF:2,\na.ts\n#EXTINF:2,\nb.ts\n#EXT-X-ENDLIST',
+          );
+          await response.close();
+        } else if (request.uri.path == '/a.ts') {
+          response.add(List.filled(16 * 1024, 0x47));
           await response.close();
         } else {
-          response.add([0x47, 1, 2]);
-          await response.flush();
           started.complete();
         }
       });
@@ -496,12 +500,28 @@ third.ts
         manifest: manifest,
         canDownload: () async => true,
         taskId: 'http-cancel',
+        connections: 1,
         transfer: transfer,
+        onProgress: (progress) {
+          if (started.isCompleted &&
+              progress.completed == 1 &&
+              progress.bytesPerSecond > 0 &&
+              !stalledRate.isCompleted) {
+            stalledRate.complete(progress.bytesPerSecond);
+          }
+        },
       );
       final cancelled = expectLater(downloading, throwsFormatException);
-      await started.future;
-      transfer.cancel();
-      await cancelled.timeout(const Duration(seconds: 3));
+      try {
+        await started.future;
+        final rate = await stalledRate.future.timeout(
+          const Duration(seconds: 4),
+        );
+        expect(rate, greaterThan(0));
+      } finally {
+        transfer.cancel();
+        await cancelled.timeout(const Duration(seconds: 3));
+      }
       final cache = hlsTransferDirectory(manifest, 'http-cancel');
       await clearHlsTransfer(cache);
       expect(await cache.exists(), isFalse);
@@ -562,6 +582,15 @@ third.ts
 
       expect(result.uri.pathSegments.last, 'video (1).m3u8');
       final offline = (await OfflineHlsVideo.open(result))!;
+      final indexFile = File.fromUri(result.parent.uri.resolve('index.m3u8'));
+      await result.copy(indexFile.path);
+      final indexedPackage = (await OfflineHlsVideo.open(indexFile))!;
+      expect(
+        offline.mp4OutputBase,
+        File.fromUri(directory.uri.resolve('video (1)')).path,
+      );
+      expect(indexedPackage.mp4OutputBase, offline.mp4OutputBase);
+      await indexFile.delete();
       final playlist = await result.readAsString();
       expect(playlist, contains('#EXT-X-DISCONTINUITY'));
       expect(playlist, contains('segments/segment-1.ts'));
@@ -572,10 +601,7 @@ third.ts
         await File('${existing.path}/existing.ts').readAsString(),
         'existing',
       );
-      expect(
-        await File('${result.parent.path}/video (1).mp4').exists(),
-        isFalse,
-      );
+      expect(await File('${offline.mp4OutputBase}.mp4').exists(), isFalse);
 
       final cast = await CastServer.start(
         media: result.path,
@@ -624,101 +650,147 @@ third.ts
     }),
   );
 
-  test(
-    'retries saving a completed HLS from disk even when the source is offline',
-    () => _withRealHttp(() async {
-      final directory = await Directory.systemTemp.createTemp(
-        'hls-save-retry-',
-      );
-      addTearDown(() => directory.delete(recursive: true));
-      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      addTearDown(() => server.close(force: true));
-      final requests = <String>[];
-      server.listen((request) async {
-        requests.add(request.uri.path);
-        final response = request.response;
-        switch (request.uri.path) {
-          case '/master.m3u8':
-            response.write(
-              '#EXTM3U\n'
-              '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Audio",'
-              'DEFAULT=YES,URI="audio.m3u8"\n'
-              '#EXT-X-STREAM-INF:BANDWIDTH=100000,AUDIO="audio"\n'
-              'picture.m3u8\n',
-            );
-          case '/picture.m3u8':
-            response.write('#EXTM3U\n#EXTINF:1,\npicture.ts\n#EXT-X-ENDLIST');
-          case '/audio.m3u8':
-            response.write('#EXTM3U\n#EXTINF:1,\nsound.aac\n#EXT-X-ENDLIST');
-          case '/picture.ts':
-            response.add([0x47, 1, 2]);
-          case '/sound.aac':
-            response.add([0xff, 0xf1, 3]);
-          default:
-            response.statusCode = HttpStatus.notFound;
-        }
-        await response.close();
-      });
-      final source = Uri.http('127.0.0.1:${server.port}', '/master.m3u8');
-      final manifest = File('${directory.path}/episode.m3u8');
-      const taskId = 'hls-save-retry';
-      await expectLater(
-        downloadHlsVideo(
-          source: source,
-          manifest: manifest,
-          canDownload: () async => true,
-          taskId: taskId,
-          onFinalize: () => throw const FileSystemException('Saving failed'),
-        ),
-        throwsA(isA<FileSystemException>()),
-      );
-      expect(requests, hasLength(5));
-      expect(await hasCachedHlsPublication(manifest, taskId), isTrue);
-      final cache = hlsTransferDirectory(manifest, taskId);
-      await File('${cache.path}/segment-0.ts').writeAsBytes([0x47]);
-      requests.clear();
-      await expectLater(
-        downloadHlsVideo(
-          source: source,
-          manifest: manifest,
-          canDownload: () async => true,
-          taskId: taskId,
-          onFinalize: () =>
-              throw const FileSystemException('Saving failed again'),
-        ),
-        throwsA(isA<FileSystemException>()),
-      );
-      expect(requests, [
-        '/master.m3u8',
-        '/picture.m3u8',
-        '/audio.m3u8',
-        '/picture.ts',
-      ]);
-      await server.close(force: true);
-      requests.clear();
+  for (final inPlace in [false, true]) {
+    test(
+      'retries saving a completed HLS offline (${inPlace ? 'final folder' : 'legacy cache'})',
+      () => _withRealHttp(() async {
+        final directory = await Directory.systemTemp.createTemp(
+          'hls-save-retry-',
+        );
+        addTearDown(() => directory.delete(recursive: true));
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+        final requests = <String>[];
+        server.listen((request) async {
+          requests.add(request.uri.path);
+          final response = request.response;
+          switch (request.uri.path) {
+            case '/master.m3u8':
+              response.write(
+                '#EXTM3U\n'
+                '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Audio",'
+                'DEFAULT=YES,URI="audio.m3u8"\n'
+                '#EXT-X-STREAM-INF:BANDWIDTH=100000,AUDIO="audio"\n'
+                'picture.m3u8\n',
+              );
+            case '/picture.m3u8':
+              response.write('#EXTM3U\n#EXTINF:1,\npicture.ts\n#EXT-X-ENDLIST');
+            case '/audio.m3u8':
+              response.write('#EXTM3U\n#EXTINF:1,\nsound.aac\n#EXT-X-ENDLIST');
+            case '/picture.ts':
+              response.add([0x47, 1, 2]);
+            case '/sound.aac':
+              response.add([0xff, 0xf1, 3]);
+            default:
+              response.statusCode = HttpStatus.notFound;
+          }
+          await response.close();
+        });
+        final source = Uri.http('127.0.0.1:${server.port}', '/master.m3u8');
+        final manifest = File('${directory.path}/episode.m3u8');
+        const taskId = 'hls-save-retry';
+        final packageFolder = inPlace
+            ? reserveHlsPackageFolder(manifest, null)
+            : null;
+        await expectLater(
+          downloadHlsVideo(
+            source: source,
+            manifest: manifest,
+            canDownload: () async => true,
+            taskId: taskId,
+            packageFolder: packageFolder,
+            onFinalize: () => throw const FileSystemException('Saving failed'),
+          ),
+          throwsA(isA<FileSystemException>()),
+        );
+        expect(requests, hasLength(5));
+        expect(
+          await hasCachedHlsPublication(
+            manifest,
+            taskId,
+            packageFolder: packageFolder,
+          ),
+          isTrue,
+        );
+        final cache = packageFolder == null
+            ? hlsTransferDirectory(manifest, taskId)
+            : Directory('${packageFolder.path}/segments');
+        await File('${cache.path}/segment-0.ts').writeAsBytes([0x47]);
+        requests.clear();
+        await expectLater(
+          downloadHlsVideo(
+            source: source,
+            manifest: manifest,
+            canDownload: () async => true,
+            taskId: taskId,
+            packageFolder: packageFolder,
+            onFinalize: () =>
+                throw const FileSystemException('Saving failed again'),
+          ),
+          throwsA(isA<FileSystemException>()),
+        );
+        expect(requests, [
+          '/master.m3u8',
+          '/picture.m3u8',
+          '/audio.m3u8',
+          '/picture.ts',
+        ]);
+        await server.close(force: true);
+        requests.clear();
 
-      var saving = false;
-      final result = await downloadHlsVideo(
-        source: source,
-        manifest: manifest,
-        canDownload: () async => fail('The save retry used the network'),
-        taskId: taskId,
-        onFinalize: () => saving = true,
-        onProgress: (_) => fail('The save retry started a segment download'),
-      );
-      expect(saving, isTrue);
-      expect(requests, isEmpty);
-      expect(
-        await result.readAsString(),
-        contains('URI="segments/audio.m3u8"'),
-      );
-      expect(await _segment(result, 0).readAsBytes(), [0x47, 1, 2]);
-      final offline = (await OfflineHlsVideo.open(result))!;
-      final audio = await offline.resolve(['segments', 'segment-1.aac']);
-      expect(await audio!.readAsBytes(), [0xff, 0xf1, 3]);
-      expect(await hasCachedHlsPublication(manifest, taskId), isFalse);
-    }),
-  );
+        var saving = false;
+        final transfer = HlsTransfer();
+        final result = await downloadHlsVideo(
+          source: source,
+          manifest: manifest,
+          canDownload: () async => fail('The save retry used the network'),
+          taskId: taskId,
+          packageFolder: packageFolder,
+          transfer: transfer,
+          onFinalize: () => saving = true,
+          onProgress: (_) => fail('The save retry started a segment download'),
+          onCopyProgress: (_, _) =>
+              fail('The save retry copied video segments'),
+        );
+        expect(saving, isTrue);
+        expect(requests, isEmpty);
+        expect(
+          await result.readAsString(),
+          contains('URI="segments/audio.m3u8"'),
+        );
+        expect(await _segment(result, 0).readAsBytes(), [0x47, 1, 2]);
+        final offline = (await OfflineHlsVideo.open(result))!;
+        expect(transfer.publishedPackageBytes, await offline.size());
+        final audio = await offline.resolve(['segments', 'segment-1.aac']);
+        expect(await audio!.readAsBytes(), [0xff, 0xf1, 3]);
+        expect(
+          await File('${cache.path}/ready-to-save.json').exists(),
+          isFalse,
+        );
+        if (packageFolder != null) {
+          expect(result.parent.path, packageFolder.path);
+          expect(
+            await hasCachedHlsPublication(
+              manifest,
+              taskId,
+              packageFolder: packageFolder,
+            ),
+            isTrue,
+          );
+          final recovered = await downloadHlsVideo(
+            source: source,
+            manifest: manifest,
+            canDownload: () async => fail('Recovery used the network'),
+            taskId: taskId,
+            packageFolder: packageFolder,
+          );
+          expect(recovered.path, result.path);
+          await discardHlsPackageDraft(packageFolder, deletePublished: false);
+          expect(await recovered.exists(), isTrue);
+        }
+      }),
+    );
+  }
 
   test(
     'resumes committed segments and publishes when the cache directory cannot move',
@@ -777,6 +849,8 @@ third.ts
 
       secondAvailable = true;
       final progress = <HlsTransferProgress>[];
+      final copies = <(int, int)>[];
+      final transfer = HlsTransfer();
       final sharedStorage = _BlockHlsDirectoryRename(cache.path);
       final result = await IOOverrides.runWithIOOverrides(
         () => downloadHlsVideo(
@@ -784,11 +858,15 @@ third.ts
           manifest: manifest,
           canDownload: () async => true,
           taskId: 'http-resume-test',
+          transfer: transfer,
           onProgress: progress.add,
+          onCopyProgress: (completed, total) => copies.add((completed, total)),
         ),
         sharedStorage,
       );
       expect(sharedStorage.attempts, 1);
+      expect(copies.first, (0, 2));
+      expect(copies.last, (2, 2));
       expect(progress.first.completed, 1);
       expect(progress.first.remainingBytes, 2);
       expect(progress.last.completed, 2);
@@ -797,6 +875,7 @@ third.ts
       expect(firstRequests, 1);
       expect(secondRequests, 3);
       expect(result.path, endsWith('.m3u8'));
+      expect(transfer.publishedPackageBytes, await result.length() + 4);
       expect(await _segment(result, 0).readAsBytes(), [0x47, 1]);
       expect(await _segment(result, 1).readAsBytes(), [0x47, 2]);
       expect(await cache.exists(), isFalse);

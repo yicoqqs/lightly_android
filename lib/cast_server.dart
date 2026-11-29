@@ -8,6 +8,13 @@ import 'hls_download.dart';
 import 'video_http.dart';
 import 'app_language.dart';
 
+typedef _HlsCastClip = ({
+  String manifest,
+  Uri? base,
+  Duration offset,
+  Duration duration,
+});
+
 /// Serves one media item to a TV on the local network.
 ///
 /// Local files are streamed straight from disk. Remote URLs (the direct video
@@ -25,6 +32,8 @@ class CastServer {
     this._localAddress,
     this._document,
     this._offline,
+    this.dlnaContentFeatures,
+    this._hlsClip,
   );
 
   final HttpServer _server;
@@ -36,6 +45,8 @@ class CastServer {
   final String _localAddress;
   final _CastDocument? _document;
   final OfflineHlsVideo? _offline;
+  final String? dlnaContentFeatures;
+  final _HlsCastClip? _hlsClip;
   int _activeRequests = 0;
   final _elapsed = Stopwatch()..start();
   int _mediaRequests = 0;
@@ -65,6 +76,7 @@ class CastServer {
     required String name,
     required String host,
     String? userAgent,
+    _HlsCastClip? hlsClip,
   }) async {
     final localAddress = await _resolveLocalAddress(host);
     final document = Uri.tryParse(media)?.scheme == 'content'
@@ -72,6 +84,9 @@ class CastServer {
         : null;
     final file = File(media);
     final offline = file.isAbsolute ? await OfflineHlsVideo.open(file) : null;
+    final seekableFile =
+        document != null ||
+        (offline == null && file.isAbsolute && await file.exists());
     final HttpServer server;
     try {
       server = await HttpServer.bind(
@@ -94,6 +109,13 @@ class CastServer {
       localAddress,
       document,
       offline,
+      seekableFile &&
+              !name.toLowerCase().endsWith('.m3u8') &&
+              !name.toLowerCase().endsWith('.mpd')
+          ? 'DLNA.ORG_OP=01;DLNA.ORG_CI=0;'
+                'DLNA.ORG_FLAGS=01700000000000000000000000000000'
+          : null,
+      hlsClip,
     );
     server.listen(instance._handle, onError: (Object _) {});
     return instance;
@@ -108,6 +130,47 @@ class CastServer {
   ).toString();
 
   String get localAddress => _localAddress;
+  bool get isHls =>
+      _offline != null ||
+      (Uri.tryParse(_media)?.path.toLowerCase().endsWith('.m3u8') ?? false);
+  Duration get playbackOffset => _hlsClip?.offset ?? Duration.zero;
+  Duration? get originalDuration => _hlsClip?.duration;
+
+  Future<CastServer?> fromHlsPosition(Duration target, String host) async {
+    if (!isHls) return null;
+    final String playlist;
+    final Uri? base;
+    if (_offline case final video?) {
+      playlist = await _readPlaylist(video.manifest.openRead());
+      base = null;
+    } else {
+      final mediaUrl = Uri.parse(_media);
+      if (mediaUrl.scheme != 'http' && mediaUrl.scheme != 'https') return null;
+      final (:url, :response) = await requestVideo(
+        _client,
+        mediaUrl,
+        referer: _page,
+        userAgent: _browserUserAgent ?? _userAgent,
+        timeout: const Duration(seconds: 8),
+      );
+      if (response.statusCode != HttpStatus.ok) {
+        await response.drain<void>().timeout(const Duration(seconds: 8));
+        return null;
+      }
+      playlist = await _readPlaylist(response);
+      base = url;
+    }
+    final clip = _clipHls(playlist, base, target);
+    if (clip == null) return null;
+    return _start(
+      media: _media,
+      page: _page,
+      name: _name,
+      host: host,
+      userAgent: _browserUserAgent,
+      hlsClip: clip,
+    );
+  }
 
   Future<CastServer> forDevice(String host) => _start(
     media: _media,
@@ -115,6 +178,7 @@ class CastServer {
     name: _name,
     host: host,
     userAgent: _browserUserAgent,
+    hlsClip: _hlsClip,
   );
   bool get isServing => _activeRequests > 0;
   String get diagnostics => appText('视频请求 {0} 次，异常 {1} 次，最近一次在第 {2} 秒', [
@@ -283,6 +347,16 @@ class CastServer {
       authorized = true;
       _mediaRequests++;
       _lastMediaRequest = _elapsed.elapsed.inSeconds;
+      if (_hlsClip case final clip?
+          when segments.length == 3 && segments[2] == _name) {
+        await _sendPlaylist(
+          request,
+          clip.base == null
+              ? clip.manifest
+              : _rewritePlaylist(clip.manifest, clip.base!),
+        );
+        return;
+      }
       if (_offline case final offline?) {
         final file = segments.length == 3 && segments[2] == _name
             ? offline.manifest
@@ -387,6 +461,10 @@ class CastServer {
     final partial = request.headers.value(HttpHeaders.rangeHeader) != null;
     response.statusCode = partial ? HttpStatus.partialContent : HttpStatus.ok;
     response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+    if (dlnaContentFeatures case final features?
+        when request.headers.value('getcontentFeatures.dlna.org') == '1') {
+      response.headers.set('contentFeatures.dlna.org', features);
+    }
     response.headers.set(
       HttpHeaders.contentTypeHeader,
       contentType ?? contentTypeFor(_name),
@@ -447,17 +525,24 @@ class CastServer {
     HttpRequest request,
     Uri target,
     HttpClientResponse response,
-  ) async {
+  ) async => _sendPlaylist(
+    request,
+    _rewritePlaylist(await _readPlaylist(response), target),
+  );
+
+  static Future<String> _readPlaylist(Stream<List<int>> source) async {
     final bytes = <int>[];
-    await for (final chunk in response.timeout(const Duration(seconds: 15))) {
+    await for (final chunk in source.timeout(const Duration(seconds: 15))) {
       if (bytes.length + chunk.length > 1024 * 1024) {
         throw FormatException(appText('播放列表过大'));
       }
       bytes.addAll(chunk);
     }
-    final source = utf8.decode(bytes);
-    final rewritten = _rewritePlaylist(source, target);
-    final body = utf8.encode(rewritten);
+    return utf8.decode(bytes);
+  }
+
+  static Future<void> _sendPlaylist(HttpRequest request, String source) async {
+    final body = utf8.encode(source);
     request.response.statusCode = HttpStatus.ok;
     request.response.headers.set(
       HttpHeaders.contentTypeHeader,
@@ -473,6 +558,106 @@ class CastServer {
     }
     request.response.add(body);
     await request.response.close();
+  }
+
+  static _HlsCastClip? _clipHls(String source, Uri? base, Duration target) {
+    final lines = const LineSplitter()
+        .convert(source)
+        .map((line) => line.trim())
+        .where((line) => line.isNotEmpty)
+        .toList();
+    if (lines.firstOrNull != '#EXTM3U' ||
+        lines.lastOrNull != '#EXT-X-ENDLIST') {
+      return null;
+    }
+    // A single complete media list can be shortened without losing another
+    // rendition, encryption state, or an implicit byte-range offset.
+    final headers = <String>['#EXTM3U'];
+    final media = <String>[];
+    var sequence = 0;
+    var discontinuitySequence = 0;
+    var segment = 0;
+    var discard = 0;
+    var firstLine = 0;
+    var firstDiscontinuity = 0;
+    var elapsedUs = 0;
+    var startUs = 0;
+    String? currentMap;
+    String? firstMap;
+    for (var i = 1; i < lines.length - 1; i++) {
+      final line = lines[i];
+      final colon = line.indexOf(':');
+      final tag = colon < 0 ? line : line.substring(0, colon);
+      switch (tag) {
+        case '#EXT-X-VERSION':
+        case '#EXT-X-TARGETDURATION':
+        case '#EXT-X-PLAYLIST-TYPE':
+        case '#EXT-X-INDEPENDENT-SEGMENTS':
+          headers.add(line);
+        case '#EXT-X-MEDIA-SEQUENCE':
+          final parsed = int.tryParse(line.substring(colon + 1));
+          if (parsed == null || parsed < 0) return null;
+          sequence = parsed;
+        case '#EXT-X-DISCONTINUITY-SEQUENCE':
+          final parsed = int.tryParse(line.substring(colon + 1));
+          if (parsed == null || parsed < 0) return null;
+          discontinuitySequence = parsed;
+        case '#EXT-X-START':
+          break;
+        case '#EXT-X-KEY':
+          if (line != '#EXT-X-KEY:METHOD=NONE') return null;
+        case '#EXT-X-MAP':
+          if (line.contains('BYTERANGE=')) return null;
+          currentMap = line;
+          media.add(line);
+        case '#EXT-X-DISCONTINUITY':
+          discontinuitySequence++;
+          media.add(line);
+        case '#EXT-X-PROGRAM-DATE-TIME':
+          media.add(line);
+        case '#EXTINF':
+          final seconds = double.tryParse(
+            line.substring(colon + 1).split(',').first,
+          );
+          if (seconds == null ||
+              !seconds.isFinite ||
+              seconds <= 0 ||
+              seconds > 86400 ||
+              i + 1 >= lines.length - 1 ||
+              lines[i + 1].startsWith('#')) {
+            return null;
+          }
+          if (segment == 0 || elapsedUs <= target.inMicroseconds) {
+            startUs = elapsedUs;
+            discard = segment;
+            firstLine = media.length;
+            firstMap = currentMap;
+            firstDiscontinuity = discontinuitySequence;
+          }
+          segment++;
+          elapsedUs += (seconds * Duration.microsecondsPerSecond).round();
+          media.addAll([line, lines[++i]]);
+        default:
+          if (!line.startsWith('#') || line.startsWith('#EXT')) return null;
+      }
+    }
+    if (segment == 0) return null;
+    final manifest = [
+      ...headers,
+      '#EXT-X-MEDIA-SEQUENCE:${sequence + discard}',
+      if (firstDiscontinuity > 0)
+        '#EXT-X-DISCONTINUITY-SEQUENCE:$firstDiscontinuity',
+      ?firstMap,
+      ...media.skip(firstLine),
+      '#EXT-X-ENDLIST',
+      '',
+    ].join('\n');
+    return (
+      manifest: manifest,
+      base: base,
+      offset: Duration(microseconds: startUs),
+      duration: Duration(microseconds: elapsedUs),
+    );
   }
 
   String _rewritePlaylist(String source, Uri base) {

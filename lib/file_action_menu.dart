@@ -3,6 +3,9 @@ import 'package:flutter/material.dart';
 const fileActionMenuShape = RoundedRectangleBorder(
   borderRadius: BorderRadius.all(Radius.circular(8)),
 );
+const fileActionMenuItemHeight = 34.0;
+const fileActionMenuIconSize = 16.0;
+const fileActionMenuTextStyle = TextStyle(fontSize: 13);
 
 PopupMenuItem<T> fileActionMenuItem<T>(
   T value,
@@ -12,12 +15,12 @@ PopupMenuItem<T> fileActionMenuItem<T>(
 }) => PopupMenuItem(
   value: value,
   enabled: enabled,
-  height: 34,
+  height: fileActionMenuItemHeight,
   child: Row(
     children: [
-      Icon(icon, size: 16),
+      Icon(icon, size: fileActionMenuIconSize),
       const SizedBox(width: 10),
-      Flexible(child: Text(label, style: const TextStyle(fontSize: 13))),
+      Flexible(child: Text(label, style: fileActionMenuTextStyle)),
     ],
   ),
 );

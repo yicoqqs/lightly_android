@@ -50,6 +50,13 @@ internal object DownloadDocuments {
     fun createFolder(resolver: ContentResolver, parent: Uri, name: String): Uri =
         requireNotNull(DocumentsContract.createDocument(resolver, document(parent), Document.MIME_TYPE_DIR, name))
 
+    fun canCreateChildren(resolver: ContentResolver, uri: Uri): Boolean =
+        resolver.query(document(uri), arrayOf(Document.COLUMN_MIME_TYPE, Document.COLUMN_FLAGS), null, null, null)
+            ?.use { cursor ->
+                cursor.moveToFirst() && cursor.getString(0) == Document.MIME_TYPE_DIR &&
+                    cursor.getInt(1) and Document.FLAG_DIR_SUPPORTS_CREATE != 0
+            } == true
+
     fun isGranted(resolver: ContentResolver, uri: Uri, write: Boolean): Boolean =
         uri.scheme == "content" && DocumentsContract.isTreeUri(uri) &&
             resolver.persistedUriPermissions.any { grant ->

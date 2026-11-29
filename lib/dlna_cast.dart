@@ -19,6 +19,7 @@ class CastDevice {
     required this.location,
     required this.controlUrl,
     required this.serviceType,
+    this.transportDescriptionUrl,
     this.renderingControlUrl,
     this.renderingControlType,
   });
@@ -29,6 +30,7 @@ class CastDevice {
   final Uri location;
   final Uri controlUrl;
   final String serviceType;
+  final Uri? transportDescriptionUrl;
   final Uri? renderingControlUrl;
   final String? renderingControlType;
 
@@ -41,6 +43,7 @@ class CastDevice {
     'location': location.toString(),
     'controlUrl': controlUrl.toString(),
     'serviceType': serviceType,
+    'transportDescriptionUrl': transportDescriptionUrl?.toString(),
     'renderingControlUrl': renderingControlUrl?.toString(),
     'renderingControlType': renderingControlType,
   };
@@ -48,6 +51,12 @@ class CastDevice {
   static CastDevice? fromJson(Map<String, Object?> json) {
     final control = Uri.tryParse(json['controlUrl'] as String? ?? '');
     if (control == null) return null;
+    final renderingControl = Uri.tryParse(
+      json['renderingControlUrl'] as String? ?? '',
+    );
+    final transportDescription = Uri.tryParse(
+      json['transportDescriptionUrl'] as String? ?? '',
+    );
     return CastDevice(
       name: json['name'] as String? ?? '',
       model: json['model'] as String? ?? '',
@@ -57,9 +66,12 @@ class CastDevice {
       serviceType:
           json['serviceType'] as String? ??
           'urn:schemas-upnp-org:service:AVTransport:1',
-      renderingControlUrl: Uri.tryParse(
-        json['renderingControlUrl'] as String? ?? '',
-      ),
+      transportDescriptionUrl: transportDescription?.host.isNotEmpty == true
+          ? transportDescription
+          : null,
+      renderingControlUrl: renderingControl?.host.isNotEmpty == true
+          ? renderingControl
+          : null,
       renderingControlType: json['renderingControlType'] as String?,
     );
   }
@@ -304,13 +316,14 @@ Future<CastDevice?> describeDevice(
 CastDevice? parseDeviceDescription(String xml, String location) {
   final base = Uri.tryParse(location);
   if (base == null) return null;
-  final services = _controlUrls(xml);
+  final services = _deviceServices(xml);
   final transportType = services.keys.firstWhere(
     (type) => type.contains('AVTransport'),
     orElse: () => '',
   );
   if (transportType.isEmpty) return null;
-  final control = _resolveUri(base, services[transportType]!);
+  final transport = services[transportType]!;
+  final control = _resolveUri(base, transport.control);
   if (control == null) return null;
   final renderingType = services.keys.firstWhere(
     (type) => type.contains('RenderingControl'),
@@ -318,7 +331,7 @@ CastDevice? parseDeviceDescription(String xml, String location) {
   );
   final renderingControl = renderingType.isEmpty
       ? null
-      : _resolveUri(base, services[renderingType]!);
+      : _resolveUri(base, services[renderingType]!.control);
   final name = _unescape(_tag(xml, 'friendlyName'))?.trim();
   return CastDevice(
     name: name == null || name.isEmpty ? base.host : name,
@@ -327,13 +340,18 @@ CastDevice? parseDeviceDescription(String xml, String location) {
     location: base,
     controlUrl: control,
     serviceType: transportType,
+    transportDescriptionUrl: transport.description == null
+        ? null
+        : _resolveUri(base, transport.description!),
     renderingControlUrl: renderingControl,
     renderingControlType: renderingType.isEmpty ? null : renderingType,
   );
 }
 
-Map<String, String> _controlUrls(String xml) {
-  final result = <String, String>{};
+Map<String, ({String control, String? description})> _deviceServices(
+  String xml,
+) {
+  final result = <String, ({String control, String? description})>{};
   for (final match in RegExp(
     r'<service[\s>][\s\S]*?</service\s*>',
     caseSensitive: false,
@@ -341,8 +359,12 @@ Map<String, String> _controlUrls(String xml) {
     final block = match.group(0) ?? '';
     final type = _tag(block, 'serviceType')?.trim() ?? '';
     final control = _tag(block, 'controlURL')?.trim() ?? '';
+    final description = _tag(block, 'SCPDURL')?.trim();
     if (type.isNotEmpty && control.isNotEmpty) {
-      result[type] = control;
+      result[type] = (
+        control: control,
+        description: description?.isNotEmpty == true ? description : null,
+      );
     }
   }
   return result;
@@ -404,9 +426,87 @@ final castPlaybackSpeeds = Map<double, String>.unmodifiable({
   2.0: '2',
 });
 
-class CastPlaybackSpeedUnsupported implements Exception {
-  const CastPlaybackSpeedUnsupported();
+double? _parsePlaybackSpeed(String? value) {
+  final parts = value?.trim().split('/');
+  final numerator = double.tryParse(parts?.first ?? '');
+  final denominator = switch (parts?.length) {
+    1 => 1.0,
+    2 => double.tryParse(parts!.last),
+    _ => null,
+  };
+  if (numerator == null || denominator == null) return null;
+  final speed = numerator / denominator;
+  return speed.isFinite && speed > 0 ? speed : null;
 }
+
+class CastPlaybackSpeedFailure implements Exception {
+  const CastPlaybackSpeedFailure(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
+class CastPlaybackSpeedUnsupported extends CastPlaybackSpeedFailure {
+  const CastPlaybackSpeedUnsupported(
+    super.message, {
+    bool confirmedRejection = false,
+  }) : _confirmedRejection = confirmedRejection;
+
+  final bool _confirmedRejection;
+}
+
+class CastSeekFailure implements Exception {
+  const CastSeekFailure(this.detail);
+
+  final String detail;
+}
+
+class CastVolumeFailure implements Exception {
+  const CastVolumeFailure(this.message);
+
+  final String message;
+}
+
+class CastVolumeUnsupported extends CastVolumeFailure {
+  const CastVolumeUnsupported(super.message);
+}
+
+class _DlnaActionError extends StateError {
+  _DlnaActionError(this.statusCode, this.code, this.description)
+    : super(description ?? 'HTTP $statusCode');
+
+  final int statusCode;
+  final int? code;
+  final String? description;
+
+  bool get rejectsSpeedParameter =>
+      code == 402 ||
+      (code == 701 && description?.toLowerCase() == 'invalid name');
+}
+
+String _describeDlnaError(String action, Object error) => switch (error) {
+  _DlnaActionError(:final statusCode, :final code, :final description) => [
+    action,
+    'HTTP $statusCode',
+    if (code != null) 'UPnP $code',
+    if (description != null &&
+        description.isNotEmpty &&
+        !description.contains('://'))
+      description.length <= 160
+          ? description
+          : '${description.substring(0, 160)}…',
+  ].join(' · '),
+  TimeoutException() => appText('{0} 等待电视响应超时', [action]),
+  SocketException(:final osError) => [
+    appText('{0} 网络连接失败', [action]),
+    if (osError != null) 'OS ${osError.errorCode}',
+  ].join(' · '),
+  HttpException() => appText('{0} 的 HTTP 响应异常', [action]),
+  FormatException() => appText('{0} 的响应无法解析', [action]),
+  _ => '$action · ${error.runtimeType}',
+};
 
 /// Issues AVTransport SOAP calls against a discovered renderer.
 class DlnaController {
@@ -415,21 +515,115 @@ class DlnaController {
   final CastDevice device;
   final HttpClient _client = HttpClient()
     ..connectionTimeout = const Duration(seconds: 6);
+  String _seekUnit = 'REL_TIME';
+  late String _volumeService = device.renderingControlType ?? _renderingService;
+  Map<double, String>? _advertisedSpeeds;
+  late final Future<void> _speedCapabilities = _readPlaybackSpeeds();
+
+  Future<void> _readPlaybackSpeeds() async {
+    final url = device.transportDescriptionUrl;
+    if (url == null ||
+        (url.host != device.host && url.host != device.location.host) ||
+        (url.scheme != 'http' && url.scheme != 'https'))
+      return;
+    const timeout = Duration(seconds: 3);
+    try {
+      final request = await _client.getUrl(url).timeout(timeout);
+      request.followRedirects = false;
+      final response = await request.close().timeout(timeout);
+      final xml = await utf8.decoder.bind(response).join().timeout(timeout);
+      if (response.statusCode != HttpStatus.ok) return;
+      for (final match in RegExp(
+        r'<stateVariable\b[^>]*>[\s\S]*?</stateVariable\s*>',
+        caseSensitive: false,
+      ).allMatches(xml)) {
+        final variable = match.group(0)!;
+        if (_tag(variable, 'name')?.trim() != 'TransportPlaySpeed') continue;
+        final values = _tag(variable, 'allowedValueList');
+        if (values == null) return;
+        final speeds = <double, String>{};
+        for (final value in RegExp(
+          r'<allowedValue\s*>([^<]+)</allowedValue\s*>',
+          caseSensitive: false,
+        ).allMatches(values)) {
+          final text = value.group(1)!.trim();
+          if (_parsePlaybackSpeed(text) case final speed?) speeds[speed] = text;
+        }
+        if (speeds.isNotEmpty) _advertisedSpeeds = speeds;
+        return;
+      }
+    } catch (_) {
+      // A missing capability response leaves the explicit Play request available.
+    }
+  }
+
+  bool _rejectsAdvertisedSpeed(double speed) =>
+      speed != 1 && _advertisedSpeeds?.containsKey(speed) == false;
 
   Future<void> setMedia({
     required String url,
     required String title,
     required String mime,
+    String? dlnaContentFeatures,
   }) => _action('SetAVTransportURI', {
     'InstanceID': '0',
     'CurrentURI': url,
-    'CurrentURIMetaData': _metadata(title: title, url: url, mime: mime),
+    'CurrentURIMetaData': _metadata(
+      title: title,
+      url: url,
+      mime: mime,
+      dlnaContentFeatures: dlnaContentFeatures,
+    ),
   });
 
   Future<void> play({Duration? from, double speed = 1}) async {
     final transportSpeed = castPlaybackSpeeds[speed];
     if (transportSpeed == null) throw ArgumentError.value(speed, 'speed');
-    await _action('Play', {'InstanceID': '0', 'Speed': transportSpeed});
+    if (speed != 1) {
+      await _speedCapabilities;
+      if (_rejectsAdvertisedSpeed(speed)) {
+        throw CastPlaybackSpeedUnsupported(
+          appText('电视不支持所选播放倍速'),
+          confirmedRejection: true,
+        );
+      }
+    }
+    final parameter = speed == 1
+        ? '1'
+        : _advertisedSpeeds?[speed] ?? transportSpeed;
+    Future<String> send(String value) =>
+        _action('Play', {'InstanceID': '0', 'Speed': value});
+    try {
+      await send(parameter);
+    } on _DlnaActionError catch (error) {
+      // Some renderers require decimal notation, including for integer speeds.
+      if (speed == 1 || !error.rejectsSpeedParameter) rethrow;
+      if (parameter == '$speed') {
+        throw CastPlaybackSpeedUnsupported(
+          '${appText('电视不支持所选播放倍速')}\n${_describeDlnaError('Play', error)}',
+          confirmedRejection: true,
+        );
+      }
+      try {
+        await send('$speed');
+      } catch (alternateError) {
+        final alternate = alternateError is CastPlaybackSpeedFailure
+            ? alternateError.message
+            : _describeDlnaError('Play', alternateError);
+        final detail =
+            '${_describeDlnaError('Play', error)}\n'
+            'Speed=$speed · $alternate';
+        if (alternateError is CastPlaybackSpeedUnsupported ||
+            alternateError is _DlnaActionError &&
+                alternateError.rejectsSpeedParameter) {
+          throw CastPlaybackSpeedUnsupported(
+            '${appText('电视不支持所选播放倍速')}\n$detail',
+            confirmedRejection: true,
+          );
+        }
+        throw CastPlaybackSpeedFailure(detail);
+      }
+    }
     if (from != null && from > const Duration(seconds: 1)) {
       await Future<void>.delayed(const Duration(milliseconds: 700));
       try {
@@ -444,36 +638,43 @@ class DlnaController {
 
   Future<void> stop() => _action('Stop', {'InstanceID': '0'});
 
-  Future<void> seek(Duration position) => _action('Seek', {
-    'InstanceID': '0',
-    'Unit': 'REL_TIME',
-    'Target': _clock(position),
-  });
+  Future<void> seek(Duration position) async {
+    final unit = _seekUnit;
+    final target = _clock(position);
+    Future<String> send(String unit) =>
+        _action('Seek', {'InstanceID': '0', 'Unit': unit, 'Target': target});
+
+    try {
+      await send(unit);
+    } on _DlnaActionError catch (error) {
+      if (error.code != 710 &&
+          error.code != 711 &&
+          !(error.code == 701 &&
+              error.description?.toLowerCase() == 'invalid name')) {
+        rethrow;
+      }
+      final alternate = unit == 'REL_TIME' ? 'ABS_TIME' : 'REL_TIME';
+      await send(alternate);
+      if (error.code == 710) _seekUnit = alternate;
+    }
+  }
 
   Future<String> transportState() async => (await _transportInfo()).state;
 
   Future<({String state, double? speed})> _transportInfo() async {
     final body = await _action('GetTransportInfo', {'InstanceID': '0'});
-    final parts = _tag(body, 'CurrentSpeed')?.trim().split('/');
-    final numerator = double.tryParse(parts?.first ?? '');
-    final denominator = switch (parts?.length) {
-      1 => 1.0,
-      2 => double.tryParse(parts!.last),
-      _ => null,
-    };
-    final ratio = numerator == null || denominator == null
-        ? null
-        : numerator / denominator;
     return (
       state: _tag(body, 'CurrentTransportState')?.trim() ?? '',
-      speed: ratio != null && ratio.isFinite && ratio > 0 ? ratio : null,
+      speed: _parsePlaybackSpeed(_tag(body, 'CurrentSpeed')),
     );
   }
 
   Future<({Duration? position, Duration? duration})> positionInfo() async {
     final body = await _action('GetPositionInfo', {'InstanceID': '0'});
     return (
-      position: _parseClock(_tag(body, 'RelTime')?.trim()),
+      position:
+          _parseClock(_tag(body, 'RelTime')?.trim()) ??
+          _parseClock(_tag(body, 'AbsTime')?.trim()),
       duration: _parseClock(_tag(body, 'TrackDuration')?.trim()),
     );
   }
@@ -482,22 +683,49 @@ class DlnaController {
 
   Future<void> setVolume(int level) async {
     final url = device.renderingControlUrl;
-    if (url == null) return;
-    await _actionAt(url, _renderingService, 'SetVolume', {
-      'InstanceID': '0',
-      'Channel': 'Master',
-      'DesiredVolume': '${level.clamp(0, 100)}',
-    });
+    if (url == null) {
+      throw CastVolumeUnsupported(appText('当前投屏设备不支持音量调节'));
+    }
+    try {
+      await _volumeAction(url, 'SetVolume', level: level.clamp(0, 100));
+    } catch (error) {
+      final detail = _describeDlnaError('SetVolume', error);
+      if (error is _DlnaActionError &&
+          (error.code == 401 || error.code == 602)) {
+        throw CastVolumeUnsupported('${appText('当前投屏设备不支持音量调节')}\n$detail');
+      }
+      throw CastVolumeFailure('${appText('电视未能调整音量')}\n$detail');
+    }
   }
 
   Future<int?> getVolume() async {
     final url = device.renderingControlUrl;
     if (url == null) return null;
-    final body = await _actionAt(url, _renderingService, 'GetVolume', {
+    final body = await _volumeAction(url, 'GetVolume');
+    final level = int.tryParse(_tag(body, 'CurrentVolume')?.trim() ?? '');
+    return level != null && level >= 0 ? level.clamp(0, 100) : null;
+  }
+
+  Future<String> _volumeAction(Uri url, String action, {int? level}) async {
+    final arguments = {
       'InstanceID': '0',
       'Channel': 'Master',
-    });
-    return int.tryParse(_tag(body, 'CurrentVolume')?.trim() ?? '');
+      if (level != null) 'DesiredVolume': '$level',
+    };
+    final service = _volumeService;
+    try {
+      return await _actionAt(url, service, action, arguments);
+    } on _DlnaActionError catch (error) {
+      if (service == _renderingService || error.code != 401) rethrow;
+      final response = await _actionAt(
+        url,
+        _renderingService,
+        action,
+        arguments,
+      );
+      _volumeService = _renderingService;
+      return response;
+    }
   }
 
   Future<void> dispose() async => _client.close(force: true);
@@ -532,14 +760,24 @@ class DlnaController {
         .bind(response)
         .join()
         .timeout(const Duration(seconds: 8));
-    if (action == 'Play' && _tag(text, 'errorCode')?.trim() == '717') {
-      throw const CastPlaybackSpeedUnsupported();
-    }
-    if (response.statusCode != 200) {
-      final description =
-          _unescape(_tag(text, 'errorDescription'))?.trim() ??
-          'HTTP ${response.statusCode}';
-      throw StateError(description);
+    final codeText = _tag(text, 'errorCode')?.trim();
+    final errorCode = int.tryParse(codeText ?? '');
+    if (response.statusCode != 200 || codeText != null) {
+      final description = _unescape(
+        _tag(text, 'errorDescription'),
+      )?.replaceAll(RegExp(r'\s+'), ' ').trim();
+      final failure = _DlnaActionError(
+        response.statusCode,
+        errorCode,
+        description,
+      );
+      if (action == 'Play' && errorCode == 717) {
+        throw CastPlaybackSpeedUnsupported(
+          '${appText('电视不支持所选播放倍速')}\n${_describeDlnaError(action, failure)}',
+          confirmedRejection: true,
+        );
+      }
+      throw failure;
     }
     return text;
   }
@@ -548,6 +786,7 @@ class DlnaController {
     required String title,
     required String url,
     required String mime,
+    required String? dlnaContentFeatures,
   }) =>
       '<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
       'xmlns:dc="http://purl.org/dc/elements/1.1/" '
@@ -555,7 +794,8 @@ class DlnaController {
       '<item id="0" parentID="-1" restricted="1">'
       '<dc:title>${escapeXml(title)}</dc:title>'
       '<upnp:class>object.item.videoItem</upnp:class>'
-      '<res protocolInfo="http-get:*:${escapeXml(mime)}:*">${escapeXml(url)}</res>'
+      '<res protocolInfo="http-get:*:${escapeXml(mime)}:'
+      '${escapeXml(dlnaContentFeatures ?? '*')}">${escapeXml(url)}</res>'
       '</item></DIDL-Lite>';
 
   static String _clock(Duration value) {
@@ -656,6 +896,7 @@ class CastSession extends ChangeNotifier {
   bool _rendererReportedPlayback = false;
   bool _paused = false;
   double _playbackSpeed = 1;
+  final _rejectedPlaybackSpeeds = <double>{};
   bool _changingPlaybackSpeed = false;
   String? _playlistError;
 
@@ -667,6 +908,20 @@ class CastSession extends ChangeNotifier {
   String? get playlistError => _playlistError;
   bool get switching => _switching;
   double get playbackSpeed => _playbackSpeed;
+  bool rejectsPlaybackSpeed(double speed) =>
+      _controller._rejectsAdvertisedSpeed(speed) ||
+      _rejectedPlaybackSpeeds.contains(speed);
+
+  Future<void> _checkPlaybackSpeedCapabilities() async {
+    final controller = _controller;
+    await controller._speedCapabilities;
+    if (active &&
+        identical(_controller, controller) &&
+        controller._advertisedSpeeds != null) {
+      notifyListeners();
+    }
+  }
+
   bool get active =>
       !_stopped.isCompleted && identical(CastManager.instance.session, this);
   Future<void> get stopped => _stopped.future;
@@ -704,28 +959,122 @@ class CastSession extends ChangeNotifier {
     final controller = _controller;
     final server = _server;
     _changingPlaybackSpeed = true;
+    String requested(String detail) => appText('请求 {0}×（Play Speed={1}）\n{2}', [
+      speed,
+      castPlaybackSpeeds[speed] ?? speed,
+      detail,
+    ]);
     try {
       await controller.play(speed: speed);
       double? reported;
+      String? verificationFailure;
       try {
         reported = (await controller._transportInfo()).speed;
-      } catch (_) {
-        // Some TVs acknowledge Play without implementing GetTransportInfo.
+      } catch (error) {
+        verificationFailure = _describeDlnaError('GetTransportInfo', error);
       }
       if (!active || switching || !identical(_server, server)) return;
-      final applied = reported ?? speed;
       _didPlay(
-        castPlaybackSpeeds.containsKey(applied) ? applied : _playbackSpeed,
+        castPlaybackSpeeds.containsKey(reported) ? reported! : _playbackSpeed,
       );
-      if (applied != speed) throw const CastPlaybackSpeedUnsupported();
+      if (reported == null) {
+        final reason =
+            verificationFailure ??
+            appText('GetTransportInfo 未返回有效的 CurrentSpeed');
+        throw CastPlaybackSpeedFailure(
+          '${appText('电视已接收指令，实际倍速待确认')}\n$reason',
+        );
+      }
+      if (reported != speed) {
+        throw CastPlaybackSpeedUnsupported(
+          '${appText('电视未切换到所选倍速')}\n'
+          '${appText('电视回报 {0}×（GetTransportInfo CurrentSpeed）', [reported])}',
+        );
+      }
+      if (_rejectedPlaybackSpeeds.remove(speed)) notifyListeners();
+    } catch (error) {
+      final failure = switch (error) {
+        CastPlaybackSpeedUnsupported(
+          :final message,
+          :final _confirmedRejection,
+        ) =>
+          CastPlaybackSpeedUnsupported(
+            requested(message),
+            confirmedRejection: _confirmedRejection,
+          ),
+        CastPlaybackSpeedFailure(:final message) => CastPlaybackSpeedFailure(
+          requested(message),
+        ),
+        _ => CastPlaybackSpeedFailure(
+          requested(_describeDlnaError('Play', error)),
+        ),
+      };
+      if (active && !switching && identical(_server, server)) {
+        _recordPlayback(failure.message.replaceAll('\n', ' · '));
+        if (speed != 1 &&
+            error is CastPlaybackSpeedUnsupported &&
+            error._confirmedRejection &&
+            _rejectedPlaybackSpeeds.add(speed)) {
+          notifyListeners();
+        }
+      }
+      throw failure;
     } finally {
       _changingPlaybackSpeed = false;
     }
   }
 
-  Future<void> seek(Duration position) async {
-    await _controller.seek(position);
-    _lastPosition = position;
+  Future<Duration> seek(Duration position) async {
+    if (!active || switching) return position;
+    final server = _server;
+    final controller = _controller;
+    final relative = position - server.playbackOffset;
+    String? failure;
+    try {
+      if (server.originalDuration == null && relative >= Duration.zero) {
+        await controller.seek(relative);
+        if (!server.isHls || await _confirmsHlsSeek(controller, relative)) {
+          if (active && !switching && identical(server, _server)) {
+            _lastPosition = position;
+          }
+          return position;
+        }
+      }
+    } catch (error) {
+      failure = _describeDlnaError('Seek', error);
+      if (!server.isHls || error is! _DlnaActionError) {
+        throw CastSeekFailure(failure);
+      }
+    }
+    if (!active || switching || !identical(server, _server)) return position;
+    try {
+      final reloaded = await CastManager.instance._seekHls(this, position);
+      if (reloaded != null) return reloaded;
+    } catch (error) {
+      final detail = _describeDlnaError('HLS', error);
+      _recordPlayback(detail);
+      throw CastSeekFailure(detail);
+    }
+    throw CastSeekFailure(failure ?? appText('电视未报告新的 HLS 播放位置'));
+  }
+
+  Future<bool> _confirmsHlsSeek(
+    DlnaController controller,
+    Duration target,
+  ) async {
+    for (final delay in [200, 500, 750]) {
+      await Future<void>.delayed(Duration(milliseconds: delay));
+      if (!active || switching || !identical(controller, _controller))
+        return false;
+      final reported = await controller.position().timeout(
+        const Duration(seconds: 3),
+      );
+      if (reported != null &&
+          (reported - target).abs() <= const Duration(seconds: 3)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   Future<void> setVolume(int level) => _controller.setVolume(level);
@@ -734,7 +1083,13 @@ class CastSession extends ChangeNotifier {
 
   Future<({Duration? position, Duration? duration})> positionInfo() async {
     final server = _server;
-    final info = await _controller.positionInfo();
+    final raw = await _controller.positionInfo();
+    final info = (
+      position: raw.position == null
+          ? null
+          : raw.position! + server.playbackOffset,
+      duration: server.originalDuration ?? raw.duration,
+    );
     if (identical(server, _server) && !_switching) {
       if (info.position case final position?
           when position > Duration.zero || _lastPosition == null) {
@@ -832,7 +1187,7 @@ class CastSession extends ChangeNotifier {
     );
   }
 
-  Future<Duration?> position() => _controller.position();
+  Future<Duration?> position() async => (await positionInfo()).position;
 
   Future<Duration?> _readPosition() async {
     try {
@@ -1027,6 +1382,7 @@ class CastManager {
           url: server.playUrl,
           title: title,
           mime: mime ?? CastServer.contentTypeFor(_nameOf(server.playUrl)),
+          dlnaContentFeatures: server.dlnaContentFeatures,
         );
         await controller.play(from: position);
         final started =
@@ -1042,6 +1398,7 @@ class CastManager {
               .._mime = mime
               .._lastPosition = position;
         _current.value = started;
+        unawaited(started._checkPlaybackSpeedCapabilities());
         _watch(started);
         unawaited(_saveDevice(device));
         return started;
@@ -1084,12 +1441,15 @@ class CastManager {
         await controller.setMedia(
           url: server.playUrl,
           title: expected.title,
+          dlnaContentFeatures: server.dlnaContentFeatures,
           mime:
               expected._mime ??
               CastServer.contentTypeFor(_nameOf(server.playUrl)),
         );
         accepted = true;
-        await controller.play(from: position);
+        await controller.play(
+          from: position == null ? null : position - server.playbackOffset,
+        );
         if (paused) await controller.pause();
       } catch (_) {
         await _releaseCastDevice(controller, server, stop: accepted);
@@ -1104,6 +1464,8 @@ class CastManager {
         .._rendererReportedPlayback = false
         .._paused = paused
         .._playbackSpeed = 1;
+      expected._rejectedPlaybackSpeeds.clear();
+      unawaited(expected._checkPlaybackSpeedCapabilities());
       expected._recordPlayback(appText('已切换投屏设备'));
       _watch(expected);
       unawaited(_saveDevice(device));
@@ -1113,6 +1475,79 @@ class CastManager {
       _pendingChange = null;
       change.complete();
       expected._setSwitching(false);
+    }
+  }
+
+  Future<Duration?> _seekHls(CastSession session, Duration position) async {
+    if (_changingSession || !session.active) return null;
+    _changingSession = true;
+    final change = _pendingChange = Completer<void>();
+    session._setSwitching(true);
+    final previous = session._server;
+    final controller = session._controller;
+    final mime =
+        session._mime ?? CastServer.contentTypeFor(_nameOf(previous.playUrl));
+    final previousPosition = session._lastPosition ?? previous.playbackOffset;
+    final previousSpeed = session._playbackSpeed;
+    CastServer? next;
+    var changedMedia = false;
+    var paused = session._paused;
+    try {
+      next = await previous.fromHlsPosition(position, session.device.host);
+      if (next == null) return null;
+      paused = await _readPaused(controller, paused);
+      await controller.setMedia(
+        url: next.playUrl,
+        title: session.title,
+        mime: mime,
+      );
+      changedMedia = true;
+      final speed = await _playAtSavedSpeed(controller, previousSpeed);
+      if (paused) await controller.pause();
+      final newPosition = next.playbackOffset;
+      session
+        .._server = next
+        .._lastPosition = newPosition
+        .._lastDuration = next.originalDuration
+        .._rendererReportedPlayback = false
+        .._paused = paused
+        .._playbackSpeed = speed;
+      next = null;
+      _watch(session);
+      try {
+        await previous.close();
+      } catch (_) {
+        // The new playlist is already active.
+      }
+      return newPosition;
+    } catch (_) {
+      if (changedMedia) {
+        try {
+          await controller.setMedia(
+            url: previous.playUrl,
+            title: session.title,
+            mime: mime,
+          );
+          await _playAtSavedSpeed(
+            controller,
+            previousSpeed,
+            from: previousPosition - previous.playbackOffset,
+          );
+          if (paused) await controller.pause();
+        } catch (_) {
+          // Keep the original session available if the renderer reconnects.
+        }
+      }
+      rethrow;
+    } finally {
+      try {
+        await next?.close();
+      } finally {
+        _changingSession = false;
+        _pendingChange = null;
+        change.complete();
+        session._setSwitching(false);
+      }
     }
   }
 
@@ -1197,6 +1632,7 @@ class CastManager {
           url: source.playUrl,
           title: item.name,
           mime: CastServer.contentTypeFor(_nameOf(source.playUrl)),
+          dlnaContentFeatures: source.dlnaContentFeatures,
         );
         return _playAtSavedSpeed(
           session._controller,
@@ -1218,6 +1654,7 @@ class CastManager {
       session._server = next;
       next = null;
       session._media = item.path;
+      session._rejectedPlaybackSpeeds.clear();
       session._title = item.name;
       session._mime = null;
       session._lastPosition = resume;
@@ -1241,6 +1678,7 @@ class CastManager {
           await session._controller.setMedia(
             url: previous.playUrl,
             title: session.title,
+            dlnaContentFeatures: previous.dlnaContentFeatures,
             mime:
                 session._mime ??
                 CastServer.contentTypeFor(_nameOf(previous.playUrl)),
@@ -1248,7 +1686,9 @@ class CastManager {
           session._playbackSpeed = await _playAtSavedSpeed(
             session._controller,
             session._playbackSpeed,
-            from: session._lastPosition,
+            from: session._lastPosition == null
+                ? null
+                : session._lastPosition! - previous.playbackOffset,
           );
         } catch (_) {
           restoreFailed = true;

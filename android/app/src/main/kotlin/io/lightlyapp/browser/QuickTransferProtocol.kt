@@ -7,7 +7,9 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
 import java.math.BigInteger
-import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.KeyPairGenerator
 import java.security.KeyStore
@@ -39,7 +41,7 @@ internal object QuickTransferProtocol {
     private val pinPattern = Regex("[a-f0-9]{64}")
 
     data class Offer(
-        val id: String, val name: String, val host: Inet4Address, val port: Int,
+        val id: String, val name: String, val host: InetAddress, val port: Int,
         val fingerprint: String, val requiresCode: Boolean = false, val supportsQueue: Boolean = false,
         val supportsThumbnails: Boolean = false,
         val deviceType: String? = null,
@@ -61,7 +63,22 @@ internal object QuickTransferProtocol {
 
     fun newId(): String = hex(ByteArray(16).also(SecureRandom()::nextBytes))
 
-    fun offer(json: JSONObject, host: Inet4Address): Offer? {
+    fun isIpv6Address(address: InetAddress): Boolean {
+        if (address !is Inet6Address) return false
+        val first = address.address.first().toInt() and 255
+        return first and 0xe0 == 0x20 || first and 0xfe == 0xfc
+    }
+
+    fun isPublicIpv6Address(address: Inet6Address): Boolean {
+        val prefix = ByteBuffer.wrap(address.address).int
+        // Match the desktop sender's filters for routable, non-special-use addresses.
+        return prefix ushr 29 == 1 &&
+            prefix ushr 9 != (0x20010000 ushr 9) && // 2001::/23, IETF protocol assignments.
+            prefix != 0x20010db8 && prefix ushr 12 != 0x3fff0 && // Documentation.
+            prefix ushr 16 != 0x2002 // 6to4.
+    }
+
+    fun offer(json: JSONObject, host: InetAddress): Offer? {
         if (json.optString("protocol") != version) return null
         val id = json.optString("id")
         val pin = json.optString("fingerprint")

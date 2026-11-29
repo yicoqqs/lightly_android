@@ -52,6 +52,10 @@ void main() {
     expect(device.serviceType, 'urn:schemas-upnp-org:service:AVTransport:1');
     expect(device.host, '192.168.1.10');
     expect(
+      device.transportDescriptionUrl.toString(),
+      'http://192.168.1.10:49152/AVTransport1.xml',
+    );
+    expect(
       device.renderingControlUrl.toString(),
       'http://192.168.1.10:49152/upnp/control/RenderingControl1',
     );
@@ -70,8 +74,90 @@ void main() {
     expect(restored, isNotNull);
     expect(restored!.controlUrl, device.controlUrl);
     expect(restored.name, device.name);
+    expect(restored.transportDescriptionUrl, device.transportDescriptionUrl);
     expect(restored.renderingControlUrl, device.renderingControlUrl);
+    expect(
+      CastDevice.fromJson(
+        device.toJson()..remove('renderingControlUrl'),
+      )?.renderingControlUrl,
+      isNull,
+    );
   });
+
+  for (final legacy in [false, true]) {
+    test(
+      'uses the TV volume service${legacy ? ' with the legacy fallback' : ''}',
+      () async {
+        final renderer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => renderer.close(force: true));
+        const v1 = 'urn:schemas-upnp-org:service:RenderingControl:1';
+        const v2 = 'urn:schemas-upnp-org:service:RenderingControl:2';
+        final requests = <String>[];
+        var volume = 23;
+        int? volumeError;
+        renderer.listen((request) async {
+          final body = await utf8.decoder.bind(request).join();
+          final header = request.headers
+              .value('SOAPACTION')!
+              .replaceAll('"', '');
+          requests.add(header);
+          final service = legacy ? v1 : v2;
+          if (request.uri.path != '/upnp/control/RenderingControl1' ||
+              !header.startsWith('$service#') ||
+              !body.contains('xmlns:u="$service"') ||
+              !body.contains('<Channel>Master</Channel>')) {
+            request.response
+              ..statusCode = HttpStatus.internalServerError
+              ..write('<UPnPError><errorCode>401</errorCode></UPnPError>');
+          } else if (header.endsWith('#GetVolume')) {
+            request.response.write('<CurrentVolume>$volume</CurrentVolume>');
+          } else if (volumeError case final code?) {
+            request.response
+              ..statusCode = HttpStatus.internalServerError
+              ..write('<UPnPError><errorCode>$code</errorCode></UPnPError>');
+          } else {
+            volume = int.parse(
+              RegExp(r'<DesiredVolume>(\d+)').firstMatch(body)![1]!,
+            );
+          }
+          await request.response.close();
+        });
+        final device = parseDeviceDescription(
+          description.replaceFirst(v1, v2),
+          'http://127.0.0.1:${renderer.port}/description.xml',
+        )!;
+        final controller = DlnaController(device);
+        addTearDown(controller.dispose);
+
+        expect(await controller.getVolume(), 23);
+        await controller.setVolume(57);
+        expect(volume, 57);
+        expect(requests, [
+          '$v2#GetVolume',
+          if (legacy) '$v1#GetVolume',
+          '${legacy ? v1 : v2}#SetVolume',
+        ]);
+        volume = -1;
+        expect(await controller.getVolume(), isNull);
+        volumeError = 501;
+        await expectLater(
+          controller.setVolume(60),
+          throwsA(
+            isA<CastVolumeFailure>().having(
+              (failure) => failure.message,
+              'message',
+              contains('SetVolume · HTTP 500 · UPnP 501'),
+            ),
+          ),
+        );
+        volumeError = 602;
+        await expectLater(
+          controller.setVolume(60),
+          throwsA(isA<CastVolumeUnsupported>()),
+        );
+      },
+    );
+  }
 
   test('resolves an absolute control URL', () {
     final xml = description.replaceFirst(
@@ -162,6 +248,305 @@ void main() {
     );
   });
 
+  test(
+    'retries the Invalid Name playback fault with a decimal speed',
+    () async {
+      final renderer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => renderer.close(force: true));
+      final attempts = <String>[];
+      renderer.listen((request) async {
+        if (request.method == 'GET') {
+          request.response.statusCode = HttpStatus.notFound;
+          await request.response.close();
+          return;
+        }
+        final body = await utf8.decoder.bind(request).join();
+        final speed = RegExp(r'<Speed>([^<]+)').firstMatch(body)![1]!;
+        attempts.add(speed);
+        if (speed == '5/4' || speed == '2') {
+          request.response
+            ..statusCode = HttpStatus.internalServerError
+            ..write(
+              '<UPnPError><errorCode>701</errorCode>'
+              '<errorDescription>Invalid Name</errorDescription></UPnPError>',
+            );
+        }
+        await request.response.close();
+      });
+      final device = parseDeviceDescription(
+        description,
+        'http://127.0.0.1:${renderer.port}/description.xml',
+      )!;
+      final controller = DlnaController(device);
+      addTearDown(controller.dispose);
+      await controller.play(speed: 1.25);
+      await controller.play(speed: 2);
+      expect(attempts, ['5/4', '1.25', '2', '2.0']);
+    },
+  );
+
+  for (final declaresNormalOnly in [false, true]) {
+    test(
+      'rejected speed keeps playback and volume active (declared rates: $declaresNormalOnly)',
+      () async {
+        final directory = await Directory.systemTemp.createTemp('cast-rate-');
+        addTearDown(() => directory.delete(recursive: true));
+        final file = await File.fromUri(
+          directory.uri.resolve('video.mp4'),
+        ).create();
+        final renderer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => renderer.close(force: true));
+        final commands = <String>[];
+        var state = 'STOPPED';
+        var volume = 23;
+        renderer.listen((request) async {
+          final response = request.response;
+          if (request.method == 'GET') {
+            commands.add('Read speed capabilities');
+            if (declaresNormalOnly) {
+              response.write(
+                '<scpd><serviceStateTable><stateVariable sendEvents="no">'
+                '<name>TransportPlaySpeed</name><allowedValueList><allowedValue>1</allowedValue>'
+                '</allowedValueList></stateVariable></serviceStateTable></scpd>',
+              );
+            } else {
+              response.statusCode = HttpStatus.notFound;
+            }
+            await response.close();
+            return;
+          }
+          final body = await utf8.decoder.bind(request).join();
+          final action = request.headers
+              .value('SOAPACTION')!
+              .replaceAll('"', '')
+              .split('#')
+              .last;
+          if (action == 'Pause') {
+            commands.add('Pause');
+            state = 'PAUSED_PLAYBACK';
+          } else if (action == 'Play') {
+            final speed = RegExp(r'<Speed>([^<]+)').firstMatch(body)![1]!;
+            commands.add('Play $speed');
+            if (speed == '1') {
+              state = 'PLAYING';
+            } else {
+              response
+                ..statusCode = HttpStatus.internalServerError
+                ..write(
+                  '<UPnPError><errorCode>701</errorCode>'
+                  '<errorDescription>Invalid Name</errorDescription></UPnPError>',
+                );
+            }
+          } else if (action == 'GetTransportInfo') {
+            response.write(
+              '<CurrentTransportState>$state</CurrentTransportState>'
+              '<CurrentSpeed>1</CurrentSpeed>',
+            );
+          } else if (action == 'GetVolume') {
+            response.write('<CurrentVolume>$volume</CurrentVolume>');
+          } else if (action == 'SetVolume') {
+            volume = int.parse(
+              RegExp(r'<DesiredVolume>(\d+)').firstMatch(body)![1]!,
+            );
+          }
+          await response.close();
+        });
+        final manager = CastManager.instance;
+        addTearDown(manager.stop);
+        final session = await manager.start(
+          device: parseDeviceDescription(
+            description,
+            'http://127.0.0.1:${renderer.port}/description.xml',
+          )!,
+          media: file.path,
+          title: 'video.mp4',
+          page: '',
+        );
+        if (declaresNormalOnly && !session.rejectsPlaybackSpeed(2)) {
+          final capabilities = Completer<void>();
+          void onCapabilities() {
+            if (session.rejectsPlaybackSpeed(2) && !capabilities.isCompleted) {
+              capabilities.complete();
+            }
+          }
+
+          session.addListener(onCapabilities);
+          try {
+            await capabilities.future.timeout(const Duration(seconds: 5));
+          } finally {
+            session.removeListener(onCapabilities);
+          }
+        }
+        await expectLater(
+          session.setPlaybackSpeed(2),
+          throwsA(
+            isA<CastPlaybackSpeedUnsupported>().having(
+              (error) => error.message,
+              'message',
+              contains(declaresNormalOnly ? '电视不支持所选播放倍速' : 'UPnP 701'),
+            ),
+          ),
+        );
+        expect(commands, [
+          'Play 1',
+          'Read speed capabilities',
+          if (!declaresNormalOnly) ...['Play 2', 'Play 2.0'],
+        ]);
+        expect(state, 'PLAYING');
+        expect(session.playbackSpeed, 1);
+        expect(session.rejectsPlaybackSpeed(2), isTrue);
+        expect(session.rejectsPlaybackSpeed(1.5), declaresNormalOnly);
+        expect(await session.getVolume(), 23);
+        await session.setVolume(28);
+        expect(await session.getVolume(), 28);
+      },
+    );
+  }
+
+  test(
+    'reloads a downloaded HLS playlist when the renderer ignores seeking',
+    () async {
+      final folder = await Directory.systemTemp.createTemp('cast-hls-seek-');
+      addTearDown(() => folder.delete(recursive: true));
+      final parts = Directory.fromUri(folder.uri.resolve('segments/'));
+      await parts.create();
+      final manifest = File.fromUri(folder.uri.resolve('video.m3u8'));
+      await manifest.writeAsString(
+        '#EXTM3U\n#LIGHTLY-OFFLINE-HLS\n#EXT-X-VERSION:7\n'
+        '#EXT-X-TARGETDURATION:10\n#EXT-X-PLAYLIST-TYPE:VOD\n'
+        '#EXT-X-MAP:URI="segments/segment-0.mp4"\n'
+        '#EXTINF:10,\nsegments/segment-1.m4s\n'
+        '#EXT-X-DISCONTINUITY\n'
+        '#EXT-X-MAP:URI="segments/segment-2.mp4"\n'
+        '#EXTINF:10,\nsegments/segment-3.m4s\n'
+        '#EXTINF:10,\nsegments/segment-4.m4s\n'
+        '#EXT-X-ENDLIST\n',
+      );
+      await File.fromUri(
+        parts.uri.resolve('segment-3.m4s'),
+      ).writeAsString('data');
+      final renderer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => renderer.close(force: true));
+      final client = HttpClient();
+      addTearDown(() => client.close(force: true));
+      final applied = <Uri>[];
+      var relTime = '00:00:02';
+      var duration = '00:00:30';
+      renderer.listen((request) async {
+        if (request.method == 'GET') {
+          request.response.statusCode = HttpStatus.notFound;
+          await request.response.close();
+          return;
+        }
+        final body = await utf8.decoder.bind(request).join();
+        final action = request.headers.value('SOAPACTION')!.split('#').last;
+        if (action == 'SetAVTransportURI"') {
+          final uri = RegExp(r'<CurrentURI>([^<]+)').firstMatch(body)![1]!;
+          applied.add(Uri.parse(uri));
+          if (applied.length > 1) relTime = '00:00:00';
+        } else if (action == 'GetPositionInfo"') {
+          request.response.write(
+            '<response><RelTime>$relTime</RelTime>'
+            '<TrackDuration>$duration</TrackDuration></response>',
+          );
+        } else if (action == 'GetTransportInfo"') {
+          request.response.write(
+            '<CurrentTransportState>PLAYING</CurrentTransportState>',
+          );
+        }
+        await request.response.close();
+      });
+      final manager = CastManager.instance;
+      addTearDown(manager.stop);
+      final session = await manager.start(
+        device: parseDeviceDescription(
+          description,
+          'http://127.0.0.1:${renderer.port}/description.xml',
+        )!,
+        media: manifest.path,
+        title: 'video.m3u8',
+        page: '',
+      );
+      expect(
+        await session.seek(const Duration(seconds: 16)),
+        const Duration(seconds: 10),
+      );
+      expect(applied, hasLength(2));
+      final response = await (await client.getUrl(applied.last)).close();
+      final slice = await utf8.decoder.bind(response).join();
+      expect(slice, contains('MEDIA-SEQUENCE:1'));
+      expect(slice, contains('DISCONTINUITY-SEQUENCE:1'));
+      expect(slice, isNot(contains('segment-1.m4s')));
+      expect(slice, contains('MAP:URI="segments/segment-2.mp4"'));
+      final segment = await (await client.getUrl(
+        applied.last.resolve('segments/segment-3.m4s'),
+      )).close();
+      expect(await utf8.decoder.bind(segment).join(), 'data');
+      relTime = '00:00:03';
+      duration = '00:00:20';
+      expect(await session.positionInfo(), (
+        position: const Duration(seconds: 13),
+        duration: const Duration(seconds: 30),
+      ));
+
+      expect(await session.seek(const Duration(seconds: 5)), Duration.zero);
+      expect(applied, hasLength(3));
+      final restored = await (await client.getUrl(applied.last)).close();
+      expect(
+        await utf8.decoder.bind(restored).join(),
+        contains('segment-1.m4s'),
+      );
+    },
+  );
+
+  test(
+    'retries an unsupported relative seek and remembers the accepted mode',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final seeks = <(String, String)>[];
+      var position = '00:00:04';
+      server.listen((request) async {
+        final body = await utf8.decoder.bind(request).join();
+        final response = request.response;
+        if (request.headers.value('SOAPACTION')!.endsWith('#Seek"')) {
+          final unit = RegExp(r'<Unit>([^<]+)').firstMatch(body)![1]!;
+          final target = RegExp(r'<Target>([^<]+)').firstMatch(body)![1]!;
+          seeks.add((unit, target));
+          if (unit == 'REL_TIME') {
+            response
+              ..statusCode = HttpStatus.internalServerError
+              ..write('<UPnPError><errorCode>710</errorCode></UPnPError>');
+          } else {
+            position = target;
+          }
+        } else {
+          response.write(
+            '<response><RelTime>NOT_IMPLEMENTED</RelTime>'
+            '<AbsTime>$position</AbsTime></response>',
+          );
+        }
+        await response.close();
+      });
+      final device = parseDeviceDescription(
+        description,
+        'http://127.0.0.1:${server.port}/description.xml',
+      )!;
+      final controller = DlnaController(device);
+      addTearDown(controller.dispose);
+
+      await controller.seek(const Duration(seconds: 20));
+      expect(await controller.position(), const Duration(seconds: 20));
+      await controller.seek(const Duration(seconds: 30));
+      expect(await controller.position(), const Duration(seconds: 30));
+      expect(seeks, [
+        ('REL_TIME', '00:00:20'),
+        ('ABS_TIME', '00:00:20'),
+        ('ABS_TIME', '00:00:30'),
+      ]);
+    },
+  );
+
   test('switches and advances episodes within the active cast', () async {
     final renderer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => renderer.close(force: true));
@@ -187,6 +572,11 @@ void main() {
     var rejectNextPlay = false;
     final sampledNearEnd = Completer<void>();
     renderer.listen((request) async {
+      if (request.method == 'GET') {
+        request.response.statusCode = HttpStatus.notFound;
+        await request.response.close();
+        return;
+      }
       final body = await utf8.decoder.bind(request).join();
       final action = request.headers
           .value('SOAPACTION')!
@@ -208,6 +598,16 @@ void main() {
           request.response
             ..statusCode = HttpStatus.internalServerError
             ..write('<UPnPError><errorCode>717</errorCode></UPnPError>');
+          await request.response.close();
+          return;
+        }
+        if (speed == '5/4') {
+          request.response
+            ..statusCode = HttpStatus.internalServerError
+            ..write(
+              '<UPnPError><errorCode>501</errorCode>'
+              '<errorDescription>Action Failed</errorDescription></UPnPError>',
+            );
           await request.response.close();
           return;
         }
@@ -257,13 +657,44 @@ void main() {
     expect(session.playbackSpeed, 1.0);
     await session.setPlaybackSpeed(1.5);
     expect(session.playbackSpeed, 1.5);
-    final rejected = throwsA(isA<CastPlaybackSpeedUnsupported>());
-    await expectLater(session.setPlaybackSpeed(2), rejected);
-    await expectLater(session.setPlaybackSpeed(0.75), rejected);
+    await expectLater(
+      session.setPlaybackSpeed(2),
+      throwsA(
+        isA<CastPlaybackSpeedUnsupported>().having(
+          (error) => error.message,
+          'message',
+          contains('Play · HTTP 500 · UPnP 717'),
+        ),
+      ),
+    );
+    await expectLater(
+      session.setPlaybackSpeed(1.25),
+      throwsA(
+        isA<CastPlaybackSpeedFailure>().having(
+          (error) => error.message,
+          'message',
+          allOf(
+            contains('Play Speed=5/4'),
+            contains('HTTP 500 · UPnP 501 · Action Failed'),
+          ),
+        ),
+      ),
+    );
+    await expectLater(
+      session.setPlaybackSpeed(0.75),
+      throwsA(
+        isA<CastPlaybackSpeedUnsupported>().having(
+          (error) => error.message,
+          'message',
+          allOf(contains('Play Speed=3/4'), contains('1.5×')),
+        ),
+      ),
+    );
+    expect(session.diagnostics, contains(contains('UPnP 501 · Action Failed')));
     expect(session.playbackSpeed, 1.5);
     await session.pause();
     await session.resume();
-    expect(playSpeeds, ['1', '3/2', '2', '3/4', '3/2']);
+    expect(playSpeeds, ['1', '3/2', '2', '5/4', '3/4', '3/2']);
     expect(actions, isNot(contains('Seek')));
     await session.playPlaylistItem(playlist.adjacent(forward: true)!);
     expect(manager.activeSession.value, same(session));
@@ -352,6 +783,11 @@ void main() {
     void listen(HttpServer server, String name) {
       var state = 'STOPPED';
       server.listen((request) async {
+        if (request.method == 'GET') {
+          request.response.statusCode = HttpStatus.notFound;
+          await request.response.close();
+          return;
+        }
         final body = await utf8.decoder.bind(request).join();
         final action = request.headers
             .value('SOAPACTION')!
