@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 
 import 'bookmark_store.dart';
 import 'download_settings.dart';
+import 'live_tv_playlist.dart';
 
 typedef ProfileResetNotice = ({String directory, String revision});
 final browserProfileResets = ValueNotifier<ProfileResetNotice?>(null);
@@ -28,6 +29,13 @@ String resetLocalBrowserFiles(
   required Map<String, dynamic> downloadSettings,
 }) {
   final root = Directory(directory);
+  final liveTv = LiveTvProfile(root);
+  final liveTvState = liveTv.localStateAfterReset();
+  if (liveTv.legacy.existsSync()) {
+    withProfileFileWriteLock(liveTv.legacy, () {
+      if (liveTv.legacy.existsSync()) liveTv.legacy.deleteSync();
+    });
+  }
   final defaults = <String, Object?>{
     'bookmarks.json': {
       'bookmarks': <String, String>{},
@@ -44,6 +52,7 @@ String resetLocalBrowserFiles(
       'homeUrl': null,
       'openHomeInNewTabs': false,
       'recordHistory': true,
+      if (liveTvState != null) LiveTvProfile.localStateField: liveTvState,
     },
     'bookmarks-bar.json': false,
     'settings.json': {

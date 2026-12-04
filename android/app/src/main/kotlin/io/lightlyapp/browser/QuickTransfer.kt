@@ -21,6 +21,8 @@ import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.Settings
+import android.system.ErrnoException
+import android.system.OsConstants
 import android.util.Log
 import android.util.Size
 import android.view.WindowManager
@@ -38,6 +40,7 @@ import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.EOFException
 import java.io.File
 import java.io.IOException
 import java.net.DatagramPacket
@@ -60,6 +63,7 @@ import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLException
 
 internal class QuickTransfer(
     private val activity: Activity,
@@ -68,11 +72,14 @@ internal class QuickTransfer(
     private val defaultFolder: () -> File?,
 ) : Closeable {
     private val network = QuickTransferNetwork(activity)
-    private val storage = QuickTransferStorage(activity.contentResolver)
+    private val storage = QuickTransferStorage(activity.applicationContext)
     private val history = QuickTransferHistory(activity.applicationContext)
     private val preferences = activity.getSharedPreferences("quick_transfer", Context.MODE_PRIVATE)
     private val main = Handler(Looper.getMainLooper())
     private val workers = Executors.newCachedThreadPool()
+    init {
+        workers.execute { storage.recoverOverwrites() }
+    }
     private val mediaWorkers = Executors.newFixedThreadPool(2)
     private val methods = MethodChannel(messenger, "lightly/quick_transfer")
     private val events = EventChannel(messenger, "lightly/quick_transfer/events")
@@ -85,6 +92,7 @@ internal class QuickTransfer(
     @Volatile private var sources = emptyList<QuickTransferStorage.Source>()
     private val pairing = AtomicReference<Choice<String>?>()
     private val destination = AtomicReference<ReceiveChoice?>()
+    private val receiveConflicts = AtomicReference<ConflictChoice?>()
     private val incomingThumbnails = AtomicReference<IncomingThumbnails?>()
     private val hotspotSelection = AtomicReference<Choice<String>?>()
     private var pendingPermission: Pair<() -> Unit, () -> Unit>? = null
@@ -96,11 +104,14 @@ internal class QuickTransfer(
         val receipt: ReceiptFile?,
         val receiveChoice: ReceiveChoice?,
     )
-    private data class ReceiptFile(val id: Long, val path: List<String>)
+    private data class ReceiptFile(val id: Long, val path: List<String>, val write: Boolean = false)
+    private val archiveExtractionLock = Any()
     private var pendingPicker: Picker? = null
+    private var receiveFolderServiceFor: ReceiveChoice? = null
     private var pendingAlbumPermission: PendingAlbum? = null
     private var selectedReceiveFolder: ReceiveTarget.Folder? = null
-    private var sendFolder: Uri? = null
+    @Volatile private var sendFolder = preferences.getString(lastSendFolder, null)?.let(Uri::parse)
+    private var sendFolderVisit = 0L
     private var sendCode: String? = null
     private var hotspotTicket: Ticket? = null
     private var pendingWifiSettings: (() -> Unit)? = null
@@ -113,6 +124,10 @@ internal class QuickTransfer(
         val future: CompletableFuture<ReceiveRequest>,
     )
     private data class ReceiveRequest(val target: ReceiveTarget, val indices: Set<Int>)
+    private class ReceiveFailure(code: String, cause: Throwable, val sender: String) : IOException(code, cause)
+    private data class ConflictChoice(
+        val job: QuickTransferRun, val id: String, val allowed: Set<Int>, val future: CompletableFuture<Set<Int>>,
+    )
     private data class PendingAlbum(
         val choice: ReceiveChoice, val request: ReceiveRequest, val result: MethodChannel.Result,
     )
@@ -182,15 +197,32 @@ internal class QuickTransfer(
                     "currentSendFolder" -> {
                         val folder = readableSendFolder()
                         if (folder == null) result.success(null)
-                        else query(result, "read_failed") { sendFolderDetails(folder) }
+                        else query(result, "read_failed") { restoreSendFolder(folder) }
                         return@setMethodCallHandler
                     }
                     "listSendFolder" -> {
                         val folder = Uri.parse(requireNotNull(call.argument<String>("uri")))
-                        query(result, "read_failed") { DownloadDocuments.entries(activity.contentResolver, folder) }
+                        val root = requireNotNull(readableSendFolder())
+                        val ancestors = call.argument<List<String>>("ancestors").orEmpty().map(Uri::parse)
+                        val path = ancestors + folder
+                        require(path.first() == DownloadDocuments.document(root) && path.all { inSendTree(root, it) })
+                        val visit = ++sendFolderVisit
+                        query(result, "read_failed") {
+                            val entries = DownloadDocuments.entries(activity.contentResolver, folder)
+                            main.post {
+                                if (sendFolderVisit == visit && sendFolder == root) {
+                                    preferences.edit()
+                                        .putString(lastSendFolder, root.toString())
+                                        .putString(lastSendPath, JSONArray(path.drop(1).map(Uri::toString)).toString())
+                                        .apply()
+                                }
+                            }
+                            entries
+                        }
                         return@setMethodCallHandler
                     }
-                    "readTransferThumbnail", "previewTransferImage", "playTransferVideo" -> {
+                    "readTransferThumbnail", "previewTransferImage", "playTransferVideo",
+                    "previewTransferText", "extractTransferZip", "installTransferApk" -> {
                         val incoming = call.argument<String>("incomingId")
                         if (incoming != null && call.method == "readTransferThumbnail") {
                             val previews = incomingThumbnails.get()?.takeIf { it.job === running && it.id == incoming }
@@ -205,6 +237,7 @@ internal class QuickTransfer(
                         pick(RECEIPT_FOLDER, result, ReceiptFile(
                             requireNotNull(call.argument<Number>("receiptId")).toLong(),
                             requireNotNull(call.argument<List<String>>("path")),
+                            call.argument<Boolean>("write") == true,
                         ))
                         return@setMethodCallHandler
                     }
@@ -301,13 +334,16 @@ internal class QuickTransfer(
                         chooseAlbum(call.argument<List<Int>>("indices").orEmpty(), result)
                         return@setMethodCallHandler
                     }
-                    "chooseDestination" -> activeDestination()?.let { choice ->
-                        if (current["receiveFolderBusy"] != true) {
-                            pick(RECEIVE_FOLDER, receiveChoice = choice)
-                            publishReceiveFolder(busy = true)
+                    "chooseDestination" -> activeDestination()?.let(::chooseReceiveFolder)
+                    "receiveToFolder" -> acceptReceiveFolder(call.argument<List<Int>>("indices").orEmpty())
+                    "resolveReceiveConflicts" -> {
+                        val id = call.argument<String>("id")
+                        val overwrite = call.argument<List<Int>>("overwrite").orEmpty().toSet()
+                        receiveConflicts.get()?.takeIf { it.job === running && it.id == id }?.let { choice ->
+                            require(overwrite.all(choice.allowed::contains))
+                            choice.future.complete(overwrite)
                         }
                     }
-                    "receiveToFolder" -> acceptReceiveFolder(call.argument<List<Int>>("indices").orEmpty())
                     "reset" -> reset()
                     else -> {
                         result.notImplemented()
@@ -354,8 +390,8 @@ internal class QuickTransfer(
             intent.setType("*/*").addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
             intent.putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
         }
-        if (request == RECEIVE_FOLDER) intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-        if (request == RECEIVE_FOLDER || request == RECEIPT_FOLDER) {
+        if (request == RECEIVE_FOLDER || receipt?.write == true) intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        if (request == SEND_FOLDER || request == RECEIVE_FOLDER || request == RECEIPT_FOLDER) {
             intent.addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
         }
         val picker = Picker(request, result, receipt, receiveChoice)
@@ -389,6 +425,7 @@ internal class QuickTransfer(
         pendingPicker = null
         if (request == RECEIVE_FOLDER) {
             val choice = picker.receiveChoice
+            stopReceiveFolderService(choice)
             if (choice != null && activeDestination() === choice) {
                 val uri = data?.data?.takeIf { result == Activity.RESULT_OK }
                 if (uri == null) publishReceiveFolder()
@@ -411,7 +448,9 @@ internal class QuickTransfer(
             request == ALBUM -> collectSources { uris.map { QuickTransferStorage.Selection(it) } }
             request == SEND_FOLDER -> {
                 val folder = uris.first()
+                retainReadGrant(folder, data.flags)
                 sendFolder = folder
+                sendFolderVisit++
                 query(requireNotNull(picker.result), "read_failed") { sendFolderDetails(folder) }
             }
             request == RECEIPT_FOLDER -> {
@@ -420,7 +459,8 @@ internal class QuickTransfer(
                 query(requireNotNull(picker.result), "transfer_folder_mismatch") {
                     history.mediaLocation(receipt.id, receipt.path)
                     storage.findTreeFile(folder, receipt.path)
-                    retainReadGrant(folder, data.flags)
+                    retainReadGrant(folder, data.flags, write = receipt.write)
+                    if (receipt.write) writableArchiveParent(folder, receipt.path.dropLast(1))
                     history.attachTree(receipt.id, DownloadDocuments.document(folder))
                     true
                 }
@@ -429,9 +469,26 @@ internal class QuickTransfer(
         return true
     }
 
-    private fun readableSendFolder(): Uri? = sendFolder?.takeIf {
-        activity.checkUriPermission(it, Process.myPid(), Process.myUid(), Intent.FLAG_GRANT_READ_URI_PERMISSION) ==
-            PackageManager.PERMISSION_GRANTED
+    private fun readableSendFolder(): Uri? = sendFolder?.takeIf(::canRead)
+
+    private fun inSendTree(root: Uri, uri: Uri): Boolean =
+        uri.scheme == "content" && DocumentsContract.isTreeUri(uri) &&
+            uri.authority == root.authority &&
+            DocumentsContract.getTreeDocumentId(uri) == DocumentsContract.getTreeDocumentId(root)
+
+    private fun restoreSendFolder(root: Uri): Map<String, Any> {
+        val details = sendFolderDetails(root)
+        if (preferences.getString(lastSendFolder, null) != root.toString()) return details
+        val savedPath = preferences.getString(lastSendPath, null) ?: return details
+        val path = runCatching { JSONArray(savedPath) }.getOrNull() ?: return details
+        val subfolders = buildList {
+            for (index in 0 until path.length()) {
+                val folder = Uri.parse(path.optString(index))
+                if (!inSendTree(root, folder)) break
+                add(runCatching { sendFolderDetails(folder) }.getOrNull() ?: break)
+            }
+        }
+        return details + ("subfolders" to subfolders)
     }
 
     private fun primarySendPath(folder: Uri): List<String>? {
@@ -450,18 +507,28 @@ internal class QuickTransfer(
     }
 
     private fun sendFolderDetails(folder: Uri): Map<String, Any> {
+        val document = DownloadDocuments.document(folder)
+        val name = activity.contentResolver.query(document,
+            arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE),
+            null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst() && cursor.getString(1) == DocumentsContract.Document.MIME_TYPE_DIR) {
+                cursor.getString(0)
+            } else null
+        } ?: throw IOException("read_failed")
         val path = primarySendPath(folder)
         return buildMap {
-            put("uri", DownloadDocuments.document(folder).toString())
-            put("name", if (path == null) DownloadDocuments.label(activity, folder) else path.lastOrNull().orEmpty())
+            put("uri", document.toString())
+            put("name", if (path == null) name else path.lastOrNull().orEmpty())
             put("folder", true)
             if (!path.isNullOrEmpty()) put("parentNames", path.dropLast(1))
         }
     }
 
-    private fun retainReadGrant(uri: Uri, flags: Int) {
+    private fun retainReadGrant(uri: Uri, flags: Int, write: Boolean = false) {
         if ((flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) == 0) return
-        runCatching { activity.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        val wanted = if (write) receiveFolderGrants else Intent.FLAG_GRANT_READ_URI_PERMISSION
+        val granted = flags and wanted
+        if (granted != 0) runCatching { activity.contentResolver.takePersistableUriPermission(uri, granted) }
     }
 
     private fun activeDestination(): ReceiveChoice? = destination.get()?.takeIf {
@@ -484,12 +551,46 @@ internal class QuickTransfer(
         return uri?.let { inspectReceiveFolder(it, persistedOnly = true) }
     }
 
-    private fun publishReceiveFolder(busy: Boolean = false, unavailable: Boolean = false) {
+    private fun publishReceiveFolder(
+        busy: Boolean = false, unavailable: Boolean = false, pickerUnavailable: Boolean = false,
+    ) {
         publish("confirm", current + mapOf(
             "receiveFolder" to selectedReceiveFolder?.label,
             "receiveFolderBusy" to busy,
             "receiveFolderUnavailable" to unavailable,
+            "receivePickerUnavailable" to pickerUnavailable,
         ))
+    }
+
+    private fun chooseReceiveFolder(choice: ReceiveChoice) {
+        if (current["receiveFolderBusy"] == true || pendingPicker != null || receiveFolderServiceFor != null) return
+        receiveFolderServiceFor = choice
+        publishReceiveFolder(busy = true)
+        val openPicker = {
+            if (activeDestination() !== choice || activity.isFinishing || activity.isDestroyed) {
+                stopReceiveFolderService(choice)
+            } else {
+                try {
+                    pick(RECEIVE_FOLDER, receiveChoice = choice)
+                } catch (error: Exception) {
+                    Log.w("LightlyTransfer", "Could not open the receive folder picker: ${error.javaClass.simpleName}")
+                    stopReceiveFolderService(choice)
+                    publishReceiveFolder(pickerUnavailable = true)
+                }
+            }
+        }
+        try {
+            QuickTransferFolderService.start(activity, main, openPicker)
+        } catch (error: Exception) {
+            Log.w("LightlyTransfer", "Could not start protection for the receive folder picker: ${error.javaClass.simpleName}")
+            openPicker()
+        }
+    }
+
+    private fun stopReceiveFolderService(choice: ReceiveChoice? = receiveFolderServiceFor) {
+        if (choice == null || receiveFolderServiceFor !== choice) return
+        receiveFolderServiceFor = null
+        QuickTransferFolderService.stop(activity)
     }
 
     private fun selectReceiveFolder(choice: ReceiveChoice, uri: Uri, flags: Int) {
@@ -538,9 +639,7 @@ internal class QuickTransfer(
         call.argument<String>("entryUri")?.let { value ->
             val uri = Uri.parse(value)
             val granted = requireNotNull(readableSendFolder())
-            require(uri.scheme == "content" && DocumentsContract.isTreeUri(uri) &&
-                uri.authority == granted.authority &&
-                DocumentsContract.getTreeDocumentId(uri) == DocumentsContract.getTreeDocumentId(granted))
+            require(inSendTree(granted, uri))
             return uri to requireNotNull(call.argument<String>("name"))
         }
         val path = requireNotNull(call.argument<List<String>>("path"))
@@ -577,8 +676,27 @@ internal class QuickTransfer(
         } else workers
         jobs.execute {
             try {
+                if (call.method == "extractTransferZip") {
+                    result.success(extractReceiptZip(call))
+                    return@execute
+                }
                 val (uri, name) = mediaSource(call)
-                if (call.method == "playTransferVideo") {
+                if (call.method == "previewTransferText") {
+                    val input = requireNotNull(activity.contentResolver.openInputStream(uri)).buffered()
+                    result.success(input.use(QuickTransferDocuments::preview))
+                } else if (call.method == "installTransferApk") {
+                    require(name.endsWith(".apk", ignoreCase = true))
+                    main.post {
+                        runCatching {
+                            check(!activity.isFinishing && !activity.isDestroyed)
+                            activity.startActivity(Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(uri, "application/vnd.android.package-archive")
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            })
+                        }.onSuccess { result.success(null) }
+                            .onFailure { result.error("file_unavailable", null, null) }
+                    }
+                } else if (call.method == "playTransferVideo") {
                     val playlist = buildList {
                         add(uri to name)
                         val entries = call.argument<List<Map<String, Any?>>>("playlist").orEmpty()
@@ -609,8 +727,57 @@ internal class QuickTransfer(
                 }
             } catch (_: ReceiptFolderRequired) {
                 result.error("transfer_folder_required", null, null)
+            } catch (error: IOException) {
+                val code = error.message?.takeIf { it in archiveErrors }
+                result.error(code ?: "file_unavailable", null, null)
             } catch (_: Exception) {
                 result.error("file_unavailable", null, null)
+            }
+        }
+    }
+
+    private fun writableArchiveParent(tree: Uri, path: List<String>): Uri {
+        val resolver = activity.contentResolver
+        if (!DownloadDocuments.isGranted(resolver, tree, write = true) &&
+            activity.checkUriPermission(tree, Process.myPid(), Process.myUid(), receiveFolderGrants) !=
+                PackageManager.PERMISSION_GRANTED) throw ReceiptFolderRequired()
+        val parent = storage.findTreeEntry(tree, path, folder = true)
+        if (!DownloadDocuments.canCreateChildren(resolver, parent)) throw ReceiptFolderRequired()
+        return parent
+    }
+
+    private fun extractReceiptZip(call: MethodCall): String = synchronized(archiveExtractionLock) {
+        val id = requireNotNull(call.argument<Number>("receiptId")).toLong()
+        val path = requireNotNull(call.argument<List<String>>("path"))
+        val archive = history.mediaLocation(id, path)
+        require(path.last().endsWith(".zip", ignoreCase = true))
+        val tree = archive.tree ?: throw ReceiptFolderRequired()
+        val parentPath = path.dropLast(1)
+        val parent = writableArchiveParent(tree, parentPath)
+        val resolver = activity.contentResolver
+        val names = (DownloadDocuments.entries(resolver, parent) + history.contents(id, parentPath))
+            .mapTo(hashSetOf()) { it.getValue("name") as String }
+        val stem = path.last().dropLast(4).trim().takeUnless { it.isBlank() || it == "." || it == ".." } ?: "ZIP"
+        var directory = stem
+        var number = 2
+        while (directory in names) {
+            val suffix = " (${number++})"
+            directory = stem.take(255 - suffix.length) + suffix
+        }
+        val source = storage.findTreeFile(tree, path)
+        val destination = storage.folderDestination(parent, archive.location)
+        var complete = false
+        try {
+            val input = requireNotNull(resolver.openInputStream(source))
+            val extracted = input.buffered().use {
+                QuickTransferDocuments.extractZip(it, destination, directory, parentPath.size)
+            }
+            history.addExtracted(id, extracted.map { it.copy(path = parentPath + it.path) })
+            complete = true
+            directory
+        } finally {
+            if (!complete && !runCatching { destination.discard() }.getOrDefault(false)) {
+                throw IOException("cleanup_failed")
             }
         }
     }
@@ -808,11 +975,13 @@ internal class QuickTransfer(
 
     private fun begin(status: String): QuickTransferRun {
         running?.close()
+        stopReceiveFolderService()
         val job = QuickTransferRun()
         running = job
         activeShare = null
         pairing.set(null)
         destination.set(null)
+        receiveConflicts.set(null)
         selectedReceiveFolder = null
         incomingThumbnails.set(null)
         hotspotSelection.set(null)
@@ -828,8 +997,12 @@ internal class QuickTransfer(
             } catch (error: Exception) {
                 if (!job.closed) {
                     val code = transferErrorCode(error, errorCode)
-                    Log.w("LightlyTransfer", "$code: ${error.javaClass.simpleName}")
-                    if (ticket?.ssid != null && (code == "hotspot_connect_failed" || code == "no_wifi")) {
+                    val causes = generateSequence<Throwable>(error) { it.cause }
+                        .take(6).joinToString(" → ") { it.javaClass.simpleName }
+                    Log.w("LightlyTransfer", "$code: $causes")
+                    if (error is ReceiveFailure) {
+                        emit(job, "receive_error", mapOf("error" to code, "name" to error.sender))
+                    } else if (ticket?.ssid != null && (code == "hotspot_connect_failed" || code == "no_wifi")) {
                         emit(job, "manual_wifi", hotspotDetails(ticket) + ("error" to code))
                     } else {
                         emit(job, "error", mapOf("error" to code, "hasSelection" to sources.isNotEmpty()))
@@ -848,7 +1021,8 @@ internal class QuickTransfer(
     private fun publish(status: String, details: Map<String, Any?> = emptyMap()) {
         current = details + ("status" to status)
         sink?.success(current)
-        val keepOn = status in setOf("sharing", "hotspot_connected", "hotspot_sender_choice", "pairing_code", "queued", "receiving")
+        val keepOn = status in setOf("sharing", "hotspot_connected", "hotspot_sender_choice", "pairing_code",
+            "checking_conflicts", "receive_conflicts", "queued", "receiving")
         val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
         if (keepOn && (activity.window.attributes.flags and flag) == 0) {
             keepsScreenOn = true
@@ -963,6 +1137,7 @@ internal class QuickTransfer(
                 receiveFrom(job, Ticket(offer), connection.network)
             } catch (error: Exception) {
                 if (job.closed) return@work
+                if (error is ReceiveFailure) throw error
                 val code = if (connection.lost.isDone) "hotspot_connect_failed"
                     else transferErrorCode(error, "connect_failed")
                 if (code == "hotspot_sender_not_found") {
@@ -1456,9 +1631,23 @@ internal class QuickTransfer(
         try {
             receiveFiles(job, peer, ticket, input, out, entries)
         } catch (error: Exception) {
-            if (error.message in visibleErrors) throw error
-            throw IOException("receive_failed", error)
+            val code = when (error) {
+                is SocketTimeoutException -> "receive_connection_timeout"
+                is EOFException, is SocketException, is SSLException -> "receive_connection_lost"
+                else -> transferErrorCode(error, "receive_failed")
+            }
+            throw ReceiveFailure(code, error, offer.name)
         }
+    }
+
+    private inline fun <T> receiveStorage(code: String = "receive_write_failed", action: () -> T): T = try {
+        action()
+    } catch (error: Exception) {
+        val found = transferErrorCode(error, code)
+        val reason = if (generateSequence<Throwable>(error) { it.cause }.any {
+                it is ErrnoException && it.errno == OsConstants.ENOSPC
+            }) "not_enough_space" else found
+        throw IOException(reason, error)
     }
 
     private fun verifySenderCode(
@@ -1516,11 +1705,14 @@ internal class QuickTransfer(
                     }))
             }
         }
-        val (locationChoice, indices) = try {
+        val (locationChoice, requested) = try {
             if (previews == null) chosen.get(110, TimeUnit.SECONDS)
             else awaitDestinationWithThumbnails(peer, input, out, chosen, previews)
+        } catch (error: TimeoutException) {
+            throw IOException("offer_expired", error)
         } finally {
             destination.compareAndSet(choice, null)
+            main.post { stopReceiveFolderService(choice) }
             if (previews != null) {
                 incomingThumbnails.compareAndSet(previews, null)
                 job.release(previews)
@@ -1528,15 +1720,35 @@ internal class QuickTransfer(
             job.release(cancel)
         }
         job.checkActive()
-        val selected = entries.filterIndexed { index, _ -> index in indices }
-        val details = summary(selected) + ("name" to ticket.offer.name)
         val target = when (locationChoice) {
-            ReceiveTarget.Album -> storage.albumDestination(selected)
+            ReceiveTarget.Album -> storage.albumDestination(requested.map(entries::get))
             is ReceiveTarget.Folder -> storage.folderDestination(locationChoice.uri, locationChoice.label)
         }
-        val actualEntries = ArrayList<QuickTransferProtocol.Entry>(selected.size)
         var finished = false
         try {
+            val conflicts = if (locationChoice is ReceiveTarget.Folder) {
+                emit(job, "checking_conflicts")
+                receiveStorage("receive_folder_unreadable") {
+                    target.receiveConflicts(entries.withIndex().filter { it.index in requested }, job::checkActive)
+                }
+            } else emptyList()
+            val overwrite = if (conflicts.isEmpty()) emptySet() else {
+                awaitReceiveConflicts(job, peer, ticket, input, out, conflicts)
+            }
+            target.allowOverwrites(conflicts.filter { it.index in overwrite }.mapTo(hashSetOf()) { it.path })
+            val skippedPaths = conflicts.filterNot { it.index in overwrite }.mapTo(hashSetOf()) { it.path }
+            val indices = QuickTransferProtocol.selectionAfterSkipping(entries, requested, skippedPaths)
+            val selected = entries.filterIndexed { index, _ -> index in indices }
+            val skipped = requested.count { it !in indices && (!entries[it].directory || entries[it].path in skippedPaths) }
+            val details = summary(selected) + mapOf("name" to ticket.offer.name, "skipped" to skipped)
+            job.checkActive()
+            if (indices.isEmpty()) {
+                runCatching { out.writeBoolean(false); out.flush() }
+                finished = true
+                emit(job, "received", details + ("allSkipped" to true))
+                return
+            }
+            val actualEntries = ArrayList<QuickTransferProtocol.Entry>(selected.size)
             val partialTransfer = ticket.offer.supportsSelection && selected.size != entries.size
             if (partialTransfer) {
                 out.writeByte(QuickTransferProtocol.selectionRequest)
@@ -1557,7 +1769,7 @@ internal class QuickTransfer(
                 if (partialTransfer && !keep) continue
                 if (entry.directory) {
                     if (keep) {
-                        target.createFolder(entry.path)
+                        receiveStorage { target.createFolder(entry.path) }
                         actualEntries.add(entry)
                     }
                     continue
@@ -1565,7 +1777,7 @@ internal class QuickTransfer(
                 if (keep) progress.file = entry.path.last()
                 val hash = if (keep) MessageDigest.getInstance("SHA-256") else null
                 var bytes = 0L
-                val output = if (keep) target.createFile(entry) else null
+                val output = if (keep) receiveStorage { target.createFile(entry) } else null
                 output.use { file ->
                     while (true) {
                         job.checkActive()
@@ -1577,7 +1789,7 @@ internal class QuickTransfer(
                         input.readFully(buffer, 0, count)
                         bytes += count
                         if (file != null) {
-                            file.write(buffer, 0, count)
+                            receiveStorage { file.write(buffer, 0, count) }
                             hash?.update(buffer, 0, count)
                             progress.bytes += count
                             progress.report()
@@ -1586,7 +1798,11 @@ internal class QuickTransfer(
                     val digest = ByteArray(32).also(input::readFully)
                     if ((hash != null && !MessageDigest.isEqual(digest, hash.digest())) ||
                         entry.size?.let { it != bytes } == true) {
-                        throw IOException("File verification failed")
+                        throw IOException("receive_integrity_failed")
+                    }
+                    if (file != null) receiveStorage {
+                        file.flush()
+                        target.verified(entry, digest)
                     }
                 }
                 if (!keep) continue
@@ -1595,10 +1811,12 @@ internal class QuickTransfer(
                 progress.report(force = true)
             }
             job.checkActive()
-            target.publish(job::checkActive)
+            receiveStorage { target.publish(job::checkActive) }
             job.checkActive()
+            receiveStorage { target.commitOverwrites() }
             finished = true
             runCatching { out.writeBoolean(true); out.flush() }
+            val overwritesClean = target.finishOverwrites()
             if (locationChoice is ReceiveTarget.Folder) {
                 preferences.edit().putString(lastReceiveFolder, locationChoice.uri.toString()).apply()
             }
@@ -1609,7 +1827,7 @@ internal class QuickTransfer(
                 .onFailure { Log.w("LightlyTransfer", "Could not save transfer history: ${it.javaClass.simpleName}") }
             emit(job, "received", details + mapOf("folder" to location, "bytes" to progress.bytes,
                 "album" to (locationChoice == ReceiveTarget.Album), "historySaved" to saved.isSuccess,
-                "receiptId" to saved.getOrNull()))
+                "receiptId" to saved.getOrNull(), "overwritesClean" to overwritesClean))
         } finally {
             if (!finished && !runCatching { target.discard() }.getOrDefault(false) && !job.closed) {
                 throw IOException("cleanup_failed")
@@ -1617,20 +1835,73 @@ internal class QuickTransfer(
         }
     }
 
+    private fun awaitReceiveConflicts(
+        job: QuickTransferRun, peer: SSLSocket, ticket: Ticket, input: DataInputStream,
+        out: DataOutputStream, conflicts: List<QuickTransferStorage.ReceiveConflict>,
+    ): Set<Int> {
+        val id = QuickTransferProtocol.newId()
+        val response = CompletableFuture<Set<Int>>()
+        val allowed = conflicts.filter { it.canOverwrite }.mapTo(hashSetOf()) { it.index }
+        val choice = ConflictChoice(job, id, allowed, response)
+        val cancel = job.own(Closeable { response.cancel(false) })
+        try {
+            job.checkActive()
+            val details = mapOf("conflictId" to id, "conflicts" to conflicts.map {
+                mapOf("index" to it.index, "path" to it.path.joinToString("/"), "canOverwrite" to it.canOverwrite)
+            })
+            main.post {
+                if (running === job && !response.isDone) {
+                    receiveConflicts.set(choice)
+                    publish("receive_conflicts", details)
+                }
+            }
+            if (!ticket.offer.supportsThumbnails) return response.get(105, TimeUnit.SECONDS)
+            val until = SystemClock.elapsedRealtime() + 105_000
+            peer.soTimeout = 8_000
+            while (!response.isDone) {
+                job.checkActive()
+                val remaining = until - SystemClock.elapsedRealtime()
+                if (remaining <= 0) throw TimeoutException()
+                // Peers return an empty preview for an invalid index. This keeps acceptance open.
+                readOfferThumbnail(input, out, -1)
+                try { return response.get(minOf(remaining, 20_000), TimeUnit.MILLISECONDS) }
+                catch (_: TimeoutException) { continue }
+            }
+            return response.get()
+        } catch (error: TimeoutException) {
+            throw IOException("offer_expired", error)
+        } finally {
+            receiveConflicts.compareAndSet(choice, null)
+            job.release(cancel)
+        }
+    }
+
     private fun awaitDestinationWithThumbnails(
         peer: SSLSocket, input: DataInputStream, out: DataOutputStream,
         chosen: CompletableFuture<ReceiveRequest>, previews: IncomingThumbnails,
     ): ReceiveRequest {
-        val until = SystemClock.elapsedRealtime() + 110_000
+        val started = SystemClock.elapsedRealtime()
+        val until = started + 300_000
+        var nextKeepAlive = started + receiveReviewKeepAliveMillis
         peer.soTimeout = 8_000
         while (!chosen.isDone) {
             previews.job.checkActive()
-            val remaining = until - SystemClock.elapsedRealtime()
+            val now = SystemClock.elapsedRealtime()
+            val remaining = until - now
             if (remaining <= 0) throw IOException("offer_expired")
-            val request = previews.next(remaining) ?: continue
+            if (now >= nextKeepAlive) {
+                // A preview request also keeps older senders with thumbnail support connected.
+                readOfferThumbnail(input, out, -1)
+                nextKeepAlive = SystemClock.elapsedRealtime() + receiveReviewKeepAliveMillis
+                continue
+            }
+            val request = previews.next(minOf(remaining, nextKeepAlive - now)) ?: continue
             var preview: Map<String, Any?>? = null
             try {
-                if (!chosen.isDone) preview = readOfferThumbnail(input, out, request.index)
+                if (!chosen.isDone) {
+                    preview = readOfferThumbnail(input, out, request.index)
+                    nextKeepAlive = SystemClock.elapsedRealtime() + receiveReviewKeepAliveMillis
+                }
             } finally {
                 request.result.success(preview)
             }
@@ -1741,8 +2012,10 @@ internal class QuickTransfer(
         running = null
         activeShare = null
         job?.close()
+        stopReceiveFolderService()
         pairing.set(null)
         destination.set(null)
+        receiveConflicts.set(null)
         selectedReceiveFolder = null
         incomingThumbnails.set(null)
         hotspotSelection.set(null)
@@ -1772,7 +2045,10 @@ internal class QuickTransfer(
     }
 
     private companion object {
+        private const val lastSendFolder = "last_send_folder"
+        private const val lastSendPath = "last_send_path"
         private const val lastReceiveFolder = "last_receive_folder"
+        private const val receiveReviewKeepAliveMillis = 25_000L
         private const val receiveFolderGrants = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
         const val RECEIPT_FOLDER = 4191
         const val SEND_FOLDER = 4192
@@ -1783,11 +2059,14 @@ internal class QuickTransfer(
         const val WRITE_ALBUM_PERMISSION = 4197
         const val HOTSPOT_SCAN_PERMISSION = 4199
         val pickerRequests = setOf(ALBUM, RECEIPT_FOLDER, SEND_FOLDER, RECEIVE_FOLDER)
+        val archiveErrors = setOf("archive_invalid", "archive_limit", "destination_conflict", "cleanup_failed")
         val hotspotStartErrors = setOf("hotspot_unsupported", "hotspot_unavailable", "hotspot_busy", "hotspot_no_channel",
             "hotspot_disallowed", "hotspot_permission", "hotspot_stopped", "hotspot_start_timeout", "hotspot_address_unavailable")
         val visibleErrors = hotspotStartErrors + setOf("no_wifi", "ipv6_send_failed",
             "hotspot_connect_failed", "hotspot_sender_not_found", "invalid_ticket", "offer_expired", "rejected",
             "not_enough_space", "receive_failed", "cleanup_failed", "destination_conflict", "invalid_receive_selection",
+            "receive_connection_timeout", "receive_connection_lost", "receive_folder_unreadable", "receive_write_failed",
+            "receive_integrity_failed",
             "invalid_pairing_code", "pairing_code_attempts")
     }
 }

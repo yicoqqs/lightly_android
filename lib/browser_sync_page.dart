@@ -165,7 +165,7 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
         title: Text(appText('断开同步并清除本机数据？')),
         content: Text(
           appText(
-            '将删除本机所有书签、浏览历史、网站登录密码和夸克登录会话，并将浏览器及下载设置恢复默认。\n\n同时删除全部本地同步信息，包括 Key、同步密码、设备标识、同步记录和待同步数据。\n\n此操作不可恢复。云端数据和已下载的文件不会删除。',
+            '将删除本机所有书签、浏览历史、网站登录密码、已导入的 M3U 源和夸克登录会话，并将浏览器及下载设置恢复默认。\n\n同时删除全部本地同步信息，包括 Key、同步密码、设备标识、同步记录和待同步数据。\n\n此操作不可恢复。云端数据和已下载的文件不会删除。',
           ),
         ),
         actions: [
@@ -226,7 +226,7 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
                     ),
                     const SizedBox(height: 8),
                     Text(
-                      appText('在多台设备间同步设置、书签、网站密码和夸克登录会话。'),
+                      appText('在多台设备间同步设置、书签、网站密码、直播源和夸克登录会话。'),
                       style: theme.textTheme.bodyMedium,
                     ),
                     const SizedBox(height: 20),

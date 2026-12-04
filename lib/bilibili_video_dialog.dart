@@ -55,7 +55,7 @@ class _BilibiliVideoDialogState extends State<BilibiliVideoDialog> {
         }
       }
     } on Exception {
-      _authError = appText('无法验证 B 站登录状态，可重新登录后重试');
+      _authError = appText('无法检查 B 站登录状态');
     } finally {
       candidate?.close();
     }
@@ -72,61 +72,6 @@ class _BilibiliVideoDialogState extends State<BilibiliVideoDialog> {
       }
       return video;
     });
-  }
-
-  void _changeSession(String? nickname, BilibiliClient client) {
-    _client.close();
-    _client = client;
-    _nickname = nickname;
-    _qualities = {};
-    _quality = null;
-    _media = null;
-    _inspection = _inspect();
-  }
-
-  Future<void> _signIn() async {
-    setState(() {
-      _authBusy = true;
-      _authError = null;
-    });
-    BilibiliClient? signedIn;
-    try {
-      final cookie = await androidQuarkLogin.invokeMethod<String>(
-        'openBilibili',
-      );
-      if (!mounted || cookie == null) return;
-      signedIn = BilibiliClient(cookie: cookie);
-      final nickname = await signedIn.accountName();
-      if (!mounted) return;
-      setState(() => _changeSession(nickname, signedIn!));
-      signedIn = null;
-    } catch (error) {
-      if (mounted) {
-        setState(
-          () => _authError = error is FormatException
-              ? error.message
-              : appText('无法登录或保存 B 站账号，请重试'),
-        );
-      }
-    } finally {
-      signedIn?.close();
-      if (mounted) setState(() => _authBusy = false);
-    }
-  }
-
-  Future<void> _signOut() async {
-    setState(() {
-      _authBusy = true;
-      _authError = null;
-    });
-    try {
-      await androidQuarkLogin.invokeMethod<void>('clearBilibiliWebSession');
-      if (mounted) setState(() => _changeSession(null, BilibiliClient()));
-    } catch (_) {
-      if (mounted) setState(() => _authError = appText('无法清除 B 站登录会话'));
-    } finally {
-      if (mounted) setState(() => _authBusy = false);
-    }
   }
 
   void _select(BilibiliVideo video, int index, {int? quality}) {
@@ -183,37 +128,21 @@ class _BilibiliVideoDialogState extends State<BilibiliVideoDialog> {
                   : (
                       url: resolved.url,
                       audioUrl: resolved.audioUrl,
+                      audioBackups: resolved.audioBackups,
                       title: video.parts.length > 1
                           ? '${video.title} - P${part!.index} ${part.title}'
                           : video.title,
                     ),
               children: [
-                Wrap(
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    Text(
-                      _authBusy
-                          ? appText('正在检查 B 站登录状态…')
-                          : _nickname == null
-                          ? appText('未登录')
-                          : appText('已登录 · {0}', [_nickname]),
-                    ),
-                    TextButton(
-                      onPressed: _authBusy ? null : _signIn,
-                      child: Text(
-                        _nickname == null
-                            ? appText('登录 B 站获取高清')
-                            : appText('重新登录'),
-                      ),
-                    ),
-                    if (_nickname != null)
-                      TextButton(
-                        onPressed: _authBusy ? null : _signOut,
-                        child: Text(appText('退出登录')),
-                      ),
-                  ],
+                Text(
+                  _authBusy
+                      ? appText('正在检查 B 站登录状态…')
+                      : _authError ??
+                            (_nickname == null
+                                ? appText('未登录')
+                                : appText('已登录 · {0}', [_nickname])),
                 ),
-                if (_authError case final error?) Text(error),
+                const SizedBox(height: 12),
                 if (inspection.hasError)
                   Text(_error(inspection.error))
                 else if (video == null) ...[

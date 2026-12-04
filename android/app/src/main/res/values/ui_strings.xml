@@ -1,5 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="tv_channels">Channels</string>
+    <string name="previous_tv_channel">Previous channel</string>
+    <string name="next_tv_channel">Next channel</string>
+    <string name="current_tv_channel">Current channel: %1$s</string>
+    <string name="live_tv_status">Live</string>
+    <string name="could_not_play_tv_channel">This channel is unavailable. Check the stream or switch channels.</string>
+    <string name="could_not_connect_to_tv_stream">Could not connect to this live stream. Check the address or switch channels.</string>
     <string name="could_not_access_saved_browser_credentials">Could not access saved browser credentials</string>
     <string name="could_not_read_the_video_for">Could not read the video for casting</string>
     <string name="reading_diagnostics">Reading diagnostics</string>
@@ -18,9 +25,24 @@
     <string name="phone_storage_path">Phone storage / %1$s</string>
     <string name="authorized_folder">Authorized folder</string>
     <string name="download_task">Download task</string>
+    <string name="quick_transfer_notification">File transfer</string>
+    <string name="quick_transfer_select_destination">File transfer · Choosing a save folder</string>
     <string name="downloading_app_title">lightly · Downloading</string>
     <string name="tap_to_view_downloads">Tap to view downloads</string>
     <string name="lock_playback_controls">Lock playback controls</string>
+    <string name="show_playback_video_info">Show video information</string>
+    <string name="hide_playback_video_info">Hide video information</string>
+    <string name="playback_video_source">Video source</string>
+    <string name="playback_video_output">Playback output</string>
+    <string name="playback_video_resolution">Resolution</string>
+    <string name="playback_video_fps">Frame rate</string>
+    <string name="playback_video_bitrate">Bitrate</string>
+    <string name="playback_video_metric_unknown">Unknown</string>
+    <string name="playback_video_metric_sampling">Sampling…</string>
+    <string name="playback_video_declared_fps">Nominal %1$s</string>
+    <string name="playback_video_fields_per_second">%1$s fields/s</string>
+    <string name="playback_video_samples_per_second">%1$s samples/s</string>
+    <string name="playback_original_stream_bitrate">Original · %1$s</string>
     <string name="playback_seek_forward">Forward</string>
     <string name="playback_seek_back">Back</string>
     <string name="seconds_unit">s</string>
@@ -118,14 +140,10 @@
     <string name="current_playlist_video">%1$s, current video</string>
     <string name="close_playlist">Close playlist</string>
     <string name="no_playable_videos_in_this_folder">No playable videos in this folder</string>
-    <string name="sign_in_to_douyin">Sign in to Douyin</string>
-    <string name="sign_in_to_bilibili">Sign in to Bilibili</string>
     <string name="invalid_douyin_video_link">Invalid Douyin video link</string>
-    <string name="the_sign_in_window_is_open">The sign-in window is open</string>
-    <string name="loading_douyin_video">Loading Douyin video</string>
+    <string name="douyin_resolver_busy">Another Douyin video is being read</string>
     <string name="could_not_start_the_system_webview">Could not start the system WebView</string>
     <string name="timed_out_loading_the_douyin_video">Timed out loading the Douyin video</string>
-    <string name="close_web_session">%1$s · Close</string>
     <string name="canceled">Canceled</string>
     <string name="exit_fullscreen">Exit fullscreen</string>
     <string name="download_video">Download video</string>

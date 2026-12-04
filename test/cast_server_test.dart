@@ -9,9 +9,31 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:lightly_android/android_storage.dart';
 import 'package:lightly_android/cast_server.dart';
 import 'package:lightly_android/dlna_cast.dart';
+import 'package:lightly_android/live_cast_transcoder.dart';
 import 'package:lightly_android/video_playlist.dart';
 
 class _CastTestHttpOverrides extends HttpOverrides {}
+
+class _LiveEncoder extends Fake implements Process {
+  final packets = StreamController<List<int>>();
+  final _exit = Completer<int>();
+
+  @override
+  Stream<List<int>> get stdout => packets.stream;
+
+  @override
+  Stream<List<int>> get stderr => const Stream.empty();
+
+  @override
+  Future<int> get exitCode => _exit.future;
+
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
+    if (!_exit.isCompleted) _exit.complete(0);
+    if (!packets.isClosed) unawaited(packets.close());
+    return true;
+  }
+}
 
 final class _CastTestFiles extends IOOverrides {
   _CastTestFiles(this.deviceFile);
@@ -26,6 +48,121 @@ final class _CastTestFiles extends IOOverrides {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   HttpOverrides.global = _CastTestHttpOverrides();
+  test(
+    'advertises a live MPEG stream before the TV requests its media',
+    () async {
+      final server = await CastServer.start(
+        media: 'https://example.test/live.m3u8',
+        page: '',
+        title: 'Live channel',
+        host: '127.0.0.1',
+        transcoder: LiveCastTranscoder('not-run-for-head'),
+      );
+      addTearDown(server.close);
+      final client = HttpClient();
+      addTearDown(() => client.close(force: true));
+      expect(Uri.parse(server.playUrl).pathSegments.last, 'live.ts');
+      expect(server.mime, 'video/mpeg');
+      final response = await (await client.headUrl(
+        Uri.parse(server.playUrl),
+      )).close();
+      expect(response.statusCode, HttpStatus.ok);
+      expect(response.contentLength, -1);
+      expect(response.headers.contentType?.mimeType, server.mime);
+      expect(
+        response.headers.value('contentfeatures.dlna.org'),
+        server.dlnaContentFeatures,
+      );
+      expect(response.headers.value('transfermode.dlna.org'), 'Streaming');
+      expect(response.headers.value(HttpHeaders.acceptRangesHeader), 'none');
+      await response.drain<void>();
+
+      final direct = server.asDirect();
+      addTearDown(direct.close);
+      expect(direct.playUrl, 'https://example.test/live.m3u8');
+      expect(direct.dlnaContentFeatures, isNull);
+      final directHandoff = await direct.forDevice('127.0.0.1');
+      addTearDown(directHandoff.close);
+      expect(directHandoff.playUrl, direct.playUrl);
+
+      final original = await direct.forDevice(
+        '127.0.0.1',
+        transcoder: LiveCastTranscoder('not-run-for-head', original: true),
+      );
+      addTearDown(original.close);
+      expect(original.playUrl, isNot(server.playUrl));
+      expect(original.liveTranscoder?.original, isTrue);
+      expect(original.dlnaContentFeatures, contains('DLNA.ORG_CI=0'));
+      final switchedDevice = await original.forDevice('127.0.0.1');
+      addTearDown(switchedDevice.close);
+      expect(switchedDevice.liveTranscoder?.original, isTrue);
+    },
+  );
+
+  test(
+    'acknowledges a cast when the TV probes the relay before its first packet',
+    () async {
+      final encoder = _LiveEncoder();
+      final transcoder = LiveCastTranscoder(
+        'test-encoder',
+        original: true,
+        startEncoder: (_, _) async => encoder,
+      );
+      final server = await CastServer.start(
+        media: 'https://example.test/live.m3u8',
+        page: '',
+        title: 'Live channel',
+        host: '127.0.0.1',
+        transcoder: transcoder,
+      );
+      addTearDown(server.close);
+      final client = HttpClient();
+      addTearDown(() => client.close(force: true));
+      var mediaStarted = false;
+      unawaited(transcoder.started.then((_) => mediaStarted = true));
+
+      final receiver = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => receiver.close(force: true));
+      final media = Completer<HttpClientResponse>();
+      receiver.listen((request) async {
+        await request.drain<void>();
+        final probe = await client.getUrl(Uri.parse(server.playUrl));
+        media.complete(await probe.close());
+        await request.response.close();
+      });
+      final control = Uri.http('127.0.0.1:${receiver.port}', '/transport');
+      final controller = DlnaController(
+        CastDevice(
+          name: 'Testing receiver',
+          model: '',
+          manufacturer: '',
+          location: control,
+          controlUrl: control,
+          serviceType: 'urn:schemas-upnp-org:service:AVTransport:1',
+        ),
+      );
+      addTearDown(controller.dispose);
+      await controller.setMedia(
+        url: server.playUrl,
+        title: 'Live channel',
+        mime: server.mime,
+        timeout: const Duration(seconds: 2),
+      );
+      final response = await media.future;
+      expect(response.statusCode, HttpStatus.ok);
+      expect(response.headers.contentType?.mimeType, 'video/mpeg');
+      expect(response.headers.value('transfermode.dlna.org'), 'Streaming');
+      expect(mediaStarted, isFalse);
+
+      final packet = [0x47, 0x40, 0x00, 0x10];
+      encoder.packets.add(packet);
+      unawaited(encoder.packets.close());
+      expect(await response.expand((chunk) => chunk).toList(), packet);
+      await transcoder.started;
+      expect(mediaStarted, isTrue);
+    },
+  );
+
   test('parses range headers', () {
     expect(CastServer.parseRangeForTest(null, 1000), (0, 1000));
     expect(CastServer.parseRangeForTest('bytes=0-99', 1000), (0, 100));
@@ -35,6 +172,28 @@ void main() {
     expect(CastServer.parseRangeForTest('bytes=1000-', 1000), isNull);
     expect(CastServer.parseRangeForTest('bytes=0-1,4-5', 1000), isNull);
   });
+
+  test(
+    'identifies download previews without treating LAN sources as local tasks',
+    () async {
+      for (final (url, preview) in [
+        ('http://127.0.0.1:5700/preview/id/token', true),
+        ('http://127.0.0.1:5700/bt-preview/id/0/token/video.mkv', true),
+        ('http://127.0.0.1:5700/preview/token/video.m3u8', true),
+        ('http://127.0.0.1:5700/cast/id/video.mkv', false),
+        ('http://192.168.1.5:5700/preview/id/video.mkv', false),
+      ]) {
+        final server = await CastServer.start(
+          media: url,
+          page: '',
+          title: 'Fixture',
+          host: '127.0.0.1',
+        );
+        addTearDown(server.close);
+        expect(server.isDownloadPreview, preview, reason: url);
+      }
+    },
+  );
 
   test('serves a local file with range requests', () async {
     final directory = await Directory.systemTemp.createTemp('cast-test');
@@ -279,6 +438,17 @@ void main() {
           case '/cdn/quality/list.m3u8':
             response.write('#EXTM3U\n#EXTINF:2,\nsegment.ts\n#EXT-X-ENDLIST');
           case '/cdn/quality/segment.ts':
+            if (request.headers.value(HttpHeaders.rangeHeader) != 'bytes=0-') {
+              response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+              break;
+            }
+            response.statusCode = HttpStatus.partialContent;
+            response.headers
+              ..contentLength = 13
+              ..set(HttpHeaders.contentRangeHeader, 'bytes 0-12/13')
+              ..noFolding(HttpHeaders.acceptRangesHeader)
+              ..add(HttpHeaders.acceptRangesHeader, 'bytes')
+              ..add(HttpHeaders.acceptRangesHeader, 'bytes');
             response.write('segment bytes');
           default:
             response.statusCode = HttpStatus.notFound;
@@ -311,6 +481,15 @@ void main() {
 
     final master = await read(cast.playUrl);
     final variant = await read(firstLink(master));
-    expect(await read(firstLink(variant)), 'segment bytes');
+    final segment = await client.getUrl(Uri.parse(firstLink(variant)));
+    segment.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
+    final response = await segment.close();
+    expect(response.statusCode, HttpStatus.partialContent);
+    expect(
+      response.headers.value(HttpHeaders.contentRangeHeader),
+      'bytes 0-12/13',
+    );
+    expect(response.headers.value(HttpHeaders.acceptRangesHeader), 'bytes');
+    expect(await utf8.decoder.bind(response).join(), 'segment bytes');
   });
 }

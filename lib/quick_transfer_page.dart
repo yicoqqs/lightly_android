@@ -291,6 +291,8 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
     if (const {
       'sharing',
       'pairing_code',
+      'checking_conflicts',
+      'receive_conflicts',
       'queued',
       'receiving',
       'confirm',
@@ -350,6 +352,11 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
     'destination_conflict' => '目标位置已有同名项目，请选择其他保存位置',
     'send_failed' => '发送失败，请重试',
     'ipv6_send_failed' => '无法启动 IPv6 文件快传',
+    'receive_connection_timeout' => '等待发送端响应超时，请重新连接',
+    'receive_connection_lost' => '传输连接已断开，请重新连接发送方',
+    'receive_folder_unreadable' => '无法读取接收文件夹，请重新选择',
+    'receive_write_failed' => '无法写入接收位置，请检查文件夹权限和可用空间',
+    'receive_integrity_failed' => '接收的文件校验未通过，请重新传输',
     'receive_failed' => '接收中断，请重新连接发送方',
     _ => '无法连接发送设备，请重试',
   });
@@ -1171,6 +1178,8 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
             ),
             if (_state['receiveFolderUnavailable'] == true)
               _note(appText('文件夹不可写，请重新选择保存位置。')),
+            if (_state['receivePickerUnavailable'] == true)
+              _note(appText('无法打开文件夹选择器，请重试。')),
             _actions([
               FilledButton.icon(
                 onPressed: hasSelection && folder != null && !checkingFolder
@@ -1197,8 +1206,30 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
               _note(appText('此发送端会传输整批文件，手机只保存已选文件。')),
           ],
         );
+      case 'checking_conflicts':
+        return _busy('正在检查同名文件…', canCancel: true);
+      case 'receive_conflicts':
+        final id = _state['conflictId'] as String;
+        return _ReceiveConflictCard(
+          key: ValueKey(id),
+          conflicts: (_state['conflicts'] as List).cast<Map>(),
+          onContinue: (overwrite) => _call('resolveReceiveConflicts', {
+            'id': id,
+            'overwrite': overwrite.toList(),
+          }),
+        );
       case 'receiving':
         return _progress('正在接收');
+      case 'receive_error':
+        return _TransferCard(
+          icon: Icons.error_outline_rounded,
+          title: _errorLabel(_state['error'] as String?),
+          subtitle: _state['name'] as String?,
+          amber: true,
+          children: [
+            FilledButton(onPressed: _goHome, child: Text(appText('重新搜索'))),
+          ],
+        );
       case 'queued':
         return _busy(
           '排队中…',
@@ -1206,7 +1237,7 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
           canCancel: true,
         );
       case 'received':
-        return _done('接收完成');
+        return _done(_state['allSkipped'] == true ? '已跳过本次选择' : '接收完成');
       case 'manual_wifi':
         final canRetry = _state['canRetry'] == true;
         final failure = _state['error'] as String?;
@@ -1349,6 +1380,10 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
           ),
       ],
       if (_state['historySaved'] == false) _note(appText('文件已保存，未能写入接收历史')),
+      if (_state['skipped'] case final int skipped when skipped > 0)
+        _note(appText('已跳过 {0} 项', [skipped])),
+      if (_state['overwritesClean'] == false)
+        _note(appText('接收完成，部分旧文件的备份仍保存在目标文件夹。')),
       FilledButton(onPressed: _goHome, child: Text(appText('完成'))),
     ],
   );
@@ -1368,6 +1403,108 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
     text,
     style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
   );
+}
+
+class _ReceiveConflictCard extends StatefulWidget {
+  const _ReceiveConflictCard({
+    super.key,
+    required this.conflicts,
+    required this.onContinue,
+  });
+
+  final List<Map> conflicts;
+  final Future<void> Function(Set<int>) onContinue;
+
+  @override
+  State<_ReceiveConflictCard> createState() => _ReceiveConflictCardState();
+}
+
+class _ReceiveConflictCardState extends State<_ReceiveConflictCard> {
+  final _overwrite = <int>{};
+  bool _submitting = false;
+
+  Future<void> _continue(Set<int> overwrite) async {
+    setState(() => _submitting = true);
+    await widget.onContinue(overwrite);
+    if (mounted) setState(() => _submitting = false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final eligible = widget.conflicts
+        .where((item) => item['canOverwrite'] == true)
+        .map((item) => item['index'] as int)
+        .toSet();
+    final all = eligible.isNotEmpty && _overwrite.length == eligible.length;
+    return _TransferCard(
+      icon: Icons.file_copy_outlined,
+      amber: true,
+      title: appText('发现同名项目'),
+      subtitle: appText('勾选要覆盖的文件，其余项目会跳过。'),
+      children: [
+        if (eligible.isNotEmpty)
+          CheckboxListTile(
+            title: Text(appText('覆盖全部同名文件')),
+            controlAffinity: ListTileControlAffinity.leading,
+            contentPadding: EdgeInsets.zero,
+            value: all,
+            onChanged: _submitting
+                ? null
+                : (value) => setState(() {
+                    _overwrite.clear();
+                    if (value == true) _overwrite.addAll(eligible);
+                  }),
+          ),
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 250),
+          child: ListView.builder(
+            primary: false,
+            shrinkWrap: true,
+            padding: EdgeInsets.zero,
+            itemCount: widget.conflicts.length,
+            itemBuilder: (context, position) {
+              final conflict = widget.conflicts[position];
+              final index = conflict['index'] as int;
+              final allowed = eligible.contains(index);
+              return CheckboxListTile(
+                dense: true,
+                title: Text(conflict['path'] as String, softWrap: true),
+                subtitle: allowed ? null : Text(appText('此项目无法覆盖，将跳过')),
+                controlAffinity: ListTileControlAffinity.leading,
+                contentPadding: EdgeInsets.zero,
+                value: _overwrite.contains(index),
+                onChanged: !allowed || _submitting
+                    ? null
+                    : (value) => setState(() {
+                        if (value == true) {
+                          _overwrite.add(index);
+                        } else {
+                          _overwrite.remove(index);
+                        }
+                      }),
+              );
+            },
+          ),
+        ),
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: [
+            OutlinedButton(
+              onPressed: _submitting ? null : () => _continue(const {}),
+              child: Text(appText('全部跳过')),
+            ),
+            FilledButton(
+              onPressed: _submitting || _overwrite.isEmpty
+                  ? null
+                  : () => _continue(Set.of(_overwrite)),
+              child: Text(appText('覆盖所选并继续')),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
 }
 
 class _TransferCard extends StatelessWidget {

@@ -238,9 +238,24 @@ Future<T?> _readMedia<T>(
   String action,
   QuickTransferMediaItem item, [
   Map<String, Object?> options = const {},
-]) async {
-  final methods = thumbnails.methods;
-  final source = item.source;
+]) => openQuickTransferFile<T>(
+  context,
+  thumbnails.methods,
+  action,
+  item.source,
+  options: options,
+  onLocated: () => thumbnails.retry(item.key),
+);
+
+Future<T?> openQuickTransferFile<T>(
+  BuildContext context,
+  MethodChannel methods,
+  String action,
+  Map<String, Object?> source, {
+  Map<String, Object?> options = const {},
+  bool write = false,
+  VoidCallback? onLocated,
+}) async {
   final arguments = {...source, ...options};
   try {
     return await methods.invokeMethod<T>(action, arguments);
@@ -251,7 +266,9 @@ Future<T?> _readMedia<T>(
       context: context,
       builder: (context) => AlertDialog(
         title: Text(appText('选择接收文件夹')),
-        content: Text(appText('请在系统中选中这次接收生成的文件夹。')),
+        content: Text(
+          appText(write ? '请在系统中选中这次接收的保存位置。' : '请在系统中选中这次接收生成的文件夹。'),
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -265,12 +282,12 @@ Future<T?> _readMedia<T>(
       ),
     );
     if (!context.mounted || locate != true) return null;
-    final found = await methods.invokeMethod<bool>(
-      'locateTransferReceipt',
-      source,
-    );
+    final found = await methods.invokeMethod<bool>('locateTransferReceipt', {
+      ...source,
+      if (write) 'write': true,
+    });
     if (!context.mounted || found != true) return null;
-    thumbnails.retry(item.key);
+    onLocated?.call();
     return methods.invokeMethod<T>(action, arguments);
   }
 }

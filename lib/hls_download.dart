@@ -49,7 +49,7 @@ typedef HlsTransferProgress = ({
   int total,
   int bytes,
   int bytesPerSecond,
-  int? remainingBytes,
+  int? estimatedTotalBytes,
 });
 
 /// The downloader and player share the same committed segments and requests.
@@ -116,10 +116,9 @@ class HlsTransfer {
         response.contentLength = bytes.length;
         if (request.method == 'GET') response.add(bytes);
       } else {
-        final match = RegExp(
-          r'^segment-(\d+)\.(?:ts|mp4|m4s|aac)$',
-        ).firstMatch(path[2]);
-        final index = int.tryParse(match?.group(1) ?? '');
+        final index = _offlinePartName.hasMatch(path[2])
+            ? int.tryParse(path[2])
+            : null;
         final segments = _segments!;
         if (index == null ||
             index >= segments.parts.length ||
@@ -188,11 +187,7 @@ Future<void> _serveSegment(HttpRequest request, File file) async {
   final length = await file.length();
   var start = 0;
   var end = length - 1;
-  response.headers.contentType = switch (file.path.split('.').last) {
-    'aac' => ContentType('audio', 'aac'),
-    'ts' => ContentType('video', 'mp2t'),
-    _ => ContentType('video', 'mp4'),
-  };
+  response.headers.contentType = await hlsSegmentContentType(file);
   response.headers.set('accept-ranges', 'bytes');
   if (request.headers.value(HttpHeaders.rangeHeader) case final range?) {
     final match = RegExp(r'^bytes=(\d+)-(\d*)$').firstMatch(range);
@@ -213,6 +208,42 @@ Future<void> _serveSegment(HttpRequest request, File file) async {
   response.contentLength = end - start + 1;
   if (request.method == 'GET') {
     await response.addStream(file.openRead(start, end + 1));
+  }
+}
+
+/// Identify extensionless HLS fragments for HTTP playback.
+Future<ContentType> hlsSegmentContentType(File file) async {
+  final input = await file.open();
+  try {
+    var header = await input.read(10);
+    if (header.length == 10 &&
+        String.fromCharCodes(header, 0, 3) == 'ID3' &&
+        header.skip(6).every((byte) => byte < 0x80)) {
+      final size = header.skip(6).fold(0, (size, byte) => (size << 7) | byte);
+      final footer = header[3] == 4 && (header[5] & 0x10) != 0 ? 10 : 0;
+      await input.setPosition(10 + size + footer);
+      header = await input.read(10);
+    }
+    if (header.length >= 2 && header[0] == 0xff && (header[1] & 0xf6) == 0xf0) {
+      return ContentType('audio', 'aac');
+    }
+    if (header.length >= 8 &&
+        const {
+          'ftyp',
+          'styp',
+          'moof',
+          'moov',
+          'mdat',
+          'sidx',
+          'emsg',
+          'prft',
+          'free',
+        }.contains(String.fromCharCodes(header, 4, 8))) {
+      return ContentType('video', 'mp4');
+    }
+    return ContentType('video', 'mp2t');
+  } finally {
+    await input.close();
   }
 }
 
@@ -474,6 +505,7 @@ Future<File> downloadHlsVideo({
     final checkpoint = await Sha256().hash(
       utf8.encode(
         jsonEncode([
+          if (!dash) 'numeric-segments',
           if (audioStart != null) ['audio', audioStart],
           for (final period in [...periods, ...?audio])
             [
@@ -506,9 +538,7 @@ Future<File> downloadHlsVideo({
       keys: keys,
       directory: scratch,
       parallelism: connections.clamp(1, _maxParallelSegments),
-      fragmentedMp4: fragmentedMp4,
       audioStart: audioStart,
-      fragmentedAudio: fragmentedAudio,
       dash: dash,
       canDownload: canDownload,
       referer: referer,
@@ -607,7 +637,7 @@ Future<File> downloadHlsVideo({
 
 const _partsFolder = 'segments';
 const _offlineMarker = '#LIGHTLY-OFFLINE-HLS';
-final _offlinePartName = RegExp(r'^segment-\d+\.(?:ts|mp4|m4s|aac)$');
+final _offlinePartName = RegExp(r'^\d+$');
 const _trackPlaylists = {'picture.m3u8', 'audio.m3u8'};
 
 final _offlineTags = RegExp(
@@ -867,7 +897,7 @@ Future<({int bytes, List<File> tracks})> _writeHlsPlaylists(
       .replaceFirst('#EXTM3U\n', '#EXTM3U\n$_offlineMarker\n')
       .replaceAllMapped(
         RegExp(
-          r'(^|URI=")(segment-\d+\.\w+|picture\.m3u8|audio\.m3u8)',
+          r'(^|URI=")(\d+|picture\.m3u8|audio\.m3u8)(?=$|")',
           multiLine: true,
         ),
         (match) => '${match[1]}$_partsFolder/${match[2]}',
@@ -905,19 +935,49 @@ class OfflineHlsVideo {
             FileSystemEntityType.file) {
       return null;
     }
-    final parts = Directory('${manifest.parent.path}/$_partsFolder');
+    final parts = _hlsPackageParts(manifest.parent);
     if (await FileSystemEntity.type(parts.path, followLinks: false) !=
         FileSystemEntityType.directory) {
       return null;
     }
+    return await _hasOfflineHeader(manifest)
+        ? OfflineHlsVideo._(manifest, parts)
+        : null;
+  }
+
+  static Future<List<File>> publishedPlaylists(Directory folder) async {
+    try {
+      if (await FileSystemEntity.type(
+            _hlsPackageParts(folder).path,
+            followLinks: false,
+          ) !=
+          FileSystemEntityType.directory) {
+        return const [];
+      }
+      final playlists = <File>[];
+      await for (final entry in folder.list(followLinks: false)) {
+        if (entry is! File) continue;
+        final name = entry.uri.pathSegments.last.toLowerCase();
+        if (name.startsWith('.') || !name.endsWith('.m3u8')) continue;
+        if (await _hasOfflineHeader(
+          entry,
+        ).onError<FileSystemException>((_, _) => false)) {
+          playlists.add(entry);
+        }
+      }
+      return playlists;
+    } on FileSystemException {
+      return const [];
+    }
+  }
+
+  static Future<bool> _hasOfflineHeader(File manifest) async {
     final header = await manifest
         .openRead(0, 32)
         .fold<List<int>>(<int>[], (bytes, chunk) => bytes..addAll(chunk));
     return utf8
-            .decode(header, allowMalformed: true)
-            .startsWith('#EXTM3U\n$_offlineMarker\n')
-        ? OfflineHlsVideo._(manifest, parts)
-        : null;
+        .decode(header, allowMalformed: true)
+        .startsWith('#EXTM3U\n$_offlineMarker\n');
   }
 
   static bool _isPart(String name) =>
@@ -1026,6 +1086,7 @@ Future<File> mergeDownloadedVideoToMp4(
       scratch,
       video: (picture ?? source).absolute.path,
       audio: audio?.absolute.path,
+      offlineHls: offline != null,
       durationUs: durationUs,
       onProgress: onProgress,
     );
@@ -1108,6 +1169,7 @@ Future<File?> _remuxWithFfmpeg(
   Directory scratch, {
   required String video,
   String? audio,
+  bool offlineHls = false,
   int? durationUs,
   void Function(double)? onProgress,
 }) async {
@@ -1133,9 +1195,16 @@ Future<File?> _remuxWithFfmpeg(
       '-y',
       '-protocol_whitelist',
       'file',
+      if (offlineHls) ..._numericHlsInputOptions,
       '-i',
       video,
-      if (audio != null) ...['-protocol_whitelist', 'file', '-i', audio],
+      if (audio != null) ...[
+        '-protocol_whitelist',
+        'file',
+        if (offlineHls) ..._numericHlsInputOptions,
+        '-i',
+        audio,
+      ],
       '-map',
       '0:v:0',
       '-map',
@@ -1195,6 +1264,9 @@ Future<File?> _remuxWithFfmpeg(
   if (await output.exists()) await output.delete();
   return null;
 }
+
+// These options are only applied to verified app-generated offline playlists.
+const _numericHlsInputOptions = ['-allowed_extensions', 'ALL', '-extension_picky', '0'];
 
 final _ffmpegDuration = RegExp(
   r'^\s*Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?),',
@@ -1295,25 +1367,14 @@ class _HlsSegments {
     required this.keys,
     required this.directory,
     required this.parallelism,
-    required bool fragmentedMp4,
     required this.audioStart,
-    required bool fragmentedAudio,
     required bool dash,
     required this.canDownload,
     required this.referer,
     required this.onProgress,
   }) : parts = [
          for (var index = 0; index < sources.length; index++)
-           File(
-             '${directory.path}/segment-$index.'
-             '${dash || sources[index].initialization
-                 ? 'mp4'
-                 : (audioStart != null && index >= audioStart ? fragmentedAudio : fragmentedMp4)
-                 ? 'm4s'
-                 : RegExp(r'\.(aac|adts)$', caseSensitive: false).hasMatch(sources[index].uri.path)
-                 ? 'aac'
-                 : 'ts'}',
-           ),
+           File('${directory.path}/${dash ? 'segment-$index.mp4' : index}'),
        ];
 
   final HlsTransfer job;
@@ -1500,19 +1561,17 @@ class _HlsSegments {
       total: parts.length,
       bytes: bytes,
       bytesPerSecond: _bytesPerSecond,
-      remainingBytes: _estimateRemainingBytes(bytes),
+      estimatedTotalBytes: _estimateTotalBytes(bytes),
     ));
   }
 
-  int? _estimateRemainingBytes(int received) {
+  int? _estimateTotalBytes(int received) {
     final completed = _sizes.length;
-    final remaining = parts.length - completed;
-    if (remaining == 0) return 0;
     if (completed == 0) return null;
     // Only completed segments have known sizes across the whole video.
-    final estimate = (_bytes / completed * remaining).ceil();
-    final pending = estimate - (received - _bytes);
-    return pending > 0 ? pending : null;
+    final remaining = parts.length - completed;
+    final estimate = _bytes + (_bytes / completed * remaining).ceil();
+    return max(estimate, received);
   }
 }
 

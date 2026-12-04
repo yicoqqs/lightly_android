@@ -1,7 +1,12 @@
 import 'package:flutter/material.dart';
 import 'app_language.dart';
 
-typedef VideoSelection = ({Uri url, Uri? audioUrl, String title});
+typedef VideoSelection = ({
+  Uri url,
+  Uri? audioUrl,
+  List<Uri> audioBackups,
+  String title,
+});
 
 class VideoDownloadDialog extends StatelessWidget {
   const VideoDownloadDialog({

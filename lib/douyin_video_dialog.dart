@@ -21,36 +21,19 @@ class DouyinVideoDialog extends StatefulWidget {
 }
 
 class _DouyinVideoDialogState extends State<DouyinVideoDialog> {
+  late final _sessionStatus = androidQuarkLogin
+      .invokeMethod<bool>('hasDouyinSession')
+      .timeout(const Duration(seconds: 5));
   late Future<DouyinVideo> _pending;
   var _attempt = 0;
   var _selected = 0;
   var _readingWork = false;
-  var _signingIn = false;
-  bool? _signedIn;
   String? _requestId;
-  String? _loginError;
 
   @override
   void initState() {
     super.initState();
-    _readSession();
     _resolve();
-  }
-
-  Future<void> _readSession() async {
-    try {
-      final signedIn = await androidQuarkLogin
-          .invokeMethod<bool>('hasDouyinSession')
-          .timeout(const Duration(seconds: 5));
-      if (mounted && !_signingIn) setState(() => _signedIn = signedIn ?? false);
-    } on Exception {
-      if (mounted && !_signingIn) {
-        setState(() {
-          _signedIn = false;
-          _loginError ??= appText('无法检查抖音登录状态');
-        });
-      }
-    }
   }
 
   void _resolve() {
@@ -77,36 +60,11 @@ class _DouyinVideoDialogState extends State<DouyinVideoDialog> {
           ..ignore();
   }
 
-  Future<void> _signIn() async {
-    final requestId = _requestId;
-    setState(() {
-      _signingIn = true;
-      _loginError = null;
-      _attempt++;
-    });
-    try {
-      if (requestId != null) await DouyinVideo.cancel(requestId);
-      if (!mounted) return;
-      await DouyinVideo.signIn();
-    } catch (_) {
-      if (mounted) _loginError = appText('无法打开抖音登录窗口，请重试');
-    } finally {
-      if (mounted) {
-        setState(() {
-          _signingIn = false;
-          _signedIn = null;
-          _resolve();
-        });
-        await _readSession();
-      }
-    }
-  }
-
   @override
   void dispose() {
     _attempt++;
     final requestId = _requestId;
-    if (requestId != null && !_signingIn) {
+    if (requestId != null) {
       DouyinVideo.cancel(requestId).ignore();
     }
     super.dispose();
@@ -118,40 +76,35 @@ class _DouyinVideoDialogState extends State<DouyinVideoDialog> {
     return FutureBuilder<DouyinVideo>(
       future: _pending,
       builder: (context, snapshot) {
-        final ready =
-            !_signingIn && snapshot.connectionState == ConnectionState.done;
+        final ready = snapshot.connectionState == ConnectionState.done;
         final video = ready ? snapshot.data : null;
         final error = ready ? snapshot.error : null;
         return VideoDownloadDialog(
           site: appText('抖音'),
           forCasting: widget.forCasting,
-          selection: video == null || _signedIn == null
+          selection: video == null
               ? null
               : (
                   url: video.options[_selected].url,
                   audioUrl: null,
+                  audioBackups: const [],
                   title: video.title,
                 ),
           children: [
-            Wrap(
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                Text(
-                  _signedIn == null
-                      ? appText('正在检查抖音登录状态…')
-                      : _signedIn!
-                      ? appText('已登录')
-                      : appText('未登录'),
-                ),
-                TextButton(
-                  onPressed: _signingIn || _signedIn == null ? null : _signIn,
-                  child: Text(
-                    _signedIn == true ? appText('重新登录') : appText('登录抖音'),
-                  ),
-                ),
-              ],
+            FutureBuilder<bool?>(
+              future: _sessionStatus,
+              builder: (context, session) {
+                final label = session.connectionState != ConnectionState.done
+                    ? '正在检查抖音登录状态…'
+                    : switch (session.data) {
+                        true => '已登录',
+                        false => '未登录',
+                        null => '无法检查抖音登录状态',
+                      };
+                return Text(appText(label));
+              },
             ),
-            if (_loginError case final message?) Text(message),
+            const SizedBox(height: 12),
             if (video != null) ...[
               VideoWorkInfo(title: video.title, author: video.author),
               const SizedBox(height: 16),
@@ -185,9 +138,7 @@ class _DouyinVideoDialogState extends State<DouyinVideoDialog> {
               ),
             ] else ...[
               Text(
-                _signingIn
-                    ? appText('请在抖音网页中完成登录…')
-                    : _readingWork
+                _readingWork
                     ? appText('正在读取抖音作品页并等待视频地址…')
                     : appText('正在展开抖音分享短链…'),
               ),

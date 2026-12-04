@@ -7,6 +7,7 @@ import 'package:lightly_android/browser_settings.dart';
 import 'package:lightly_android/browser_sync.dart';
 import 'package:lightly_android/browser_sync_state.dart';
 import 'package:lightly_android/download_settings.dart';
+import 'package:lightly_android/live_tv_playlist.dart';
 import 'package:lightly_android/quark_session_sync.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -181,6 +182,90 @@ class _Fixture {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test(
+    'syncs M3U sources independently and propagates source deletion',
+    () async {
+      final f = _Fixture();
+      final first = f.client('first');
+      final second = f.client('second');
+      final newDevice = f.client('new-device');
+      final a = LiveTvProfile(first.directory);
+      final b = LiveTvProfile(second.directory);
+      final url = Uri.parse('https://tv.example/list.m3u');
+      final firstList = LiveTvPlaylist.parse(
+        'News,https://tv.example/news.m3u8',
+        name: 'Subscription',
+        subscription: url,
+      );
+      final local = LiveTvLibrary().importSource(firstList);
+      final edited = local.updateCurrent(
+        local.current.withChecks({
+          firstList.channels.single.url: LiveTvCheck.playable,
+        }),
+      );
+      edited
+          .selectSource(null)
+          .updateCurrent(
+            edited.manual.addManualChannel(
+              'Local manual',
+              Uri.parse('http://tv.local/live'),
+            ),
+          )
+          .selectSource(0)
+          .save(a.legacy);
+
+      final remoteLocal = b.read();
+      b.save(
+        remoteLocal,
+        remoteLocal.importSource(
+          LiveTvPlaylist.parse(
+            'Movies,https://tv.example/movies.m3u8',
+            name: 'Pasted',
+          ),
+        ),
+      );
+      await f.sync(first);
+      await f.sync(second);
+      await f.sync(first);
+
+      final saved = a.read();
+      final index = saved.sources.indexWhere(
+        (source) => source.subscription == url,
+      );
+      expect(saved.sources, hasLength(2));
+      expect(saved.sources[index].checks.values, [LiveTvCheck.playable]);
+      expect(saved.manual.channels.single.name, 'Local manual');
+      expect(
+        b.read().sources.map((source) => source.name),
+        containsAll(['Subscription', 'Pasted']),
+      );
+      expect(b.read().sources.every((source) => source.checks.isEmpty), isTrue);
+      expect(b.read().manual.channels, isEmpty);
+
+      a.save(saved, saved.removeSource(index));
+      await f.sync(first);
+      await f.sync(second);
+      await f.sync(newDevice);
+      expect(b.read().sources.single.name, 'Pasted');
+      expect(
+        LiveTvProfile(newDevice.directory).read().sources.single.name,
+        'Pasted',
+      );
+      expect(a.read().manual.channels.single.name, 'Local manual');
+      final state = await f.gist.state();
+      expect(
+        state.records.values.any(
+          (versions) => versions.any((version) => version['deleted'] == true),
+        ),
+        isTrue,
+      );
+      expect(
+        syncCanonical(state.toJson()),
+        isNot(contains(LiveTvProfile.localStateField)),
+      );
+    },
+  );
 
   test('transfers an encrypted Quark session and propagates its removal', () async {
     final f = _Fixture();

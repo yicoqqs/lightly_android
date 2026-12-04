@@ -37,17 +37,19 @@ class MainActivity : FlutterActivity() {
         const val SHOW_DOWNLOADS = "io.lightlyapp.browser.SHOW_DOWNLOADS"
         const val STOP_CAST = "io.lightlyapp.browser.STOP_CAST"
         private const val SAVE_PHOTO_PERMISSION = 4122
+        private const val PICK_LIVE_TV_PLAYLIST = 4113
     }
 
     private var quarkLogin: QuarkLogin? = null
     private var videoWebSessions: VideoWebSessions? = null
     private var browserCredentialVault: BrowserCredentialVault? = null
     private val webFullscreen = WebFullscreen(this)
-    private var torrentPicker: MethodChannel.Result? = null
+    private var downloadFilePicker: MethodChannel.Result? = null
     private var pendingPhotoSave: Pair<() -> Unit, MethodChannel.Result>? = null
     private var scanResult: MethodChannel.Result? = null
     private var mediaResult: MethodChannel.Result? = null
     private var localVideoPicker: MethodChannel.Result? = null
+    private val liveTvChecks = LiveTvPlaybackChecks(this)
     private val castDocuments = lazy { CastDocuments(this, ::verifiedVideoDocument) }
     private val directPublicDownloadRoot: File? by lazy {
         if (Build.VERSION.SDK_INT < 30) null
@@ -295,6 +297,8 @@ class MainActivity : FlutterActivity() {
                     else result.notImplemented()
                 }
             }
+        MobileMediaActivity.livePlaylistChannel =
+            MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "clear_download/live_tv_playlist")
         browserCredentialVault = BrowserCredentialVault(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
         flutterEngine.platformViewsController.registry.registerViewFactory(
             "clear_download/mobile_browser",
@@ -395,7 +399,7 @@ class MainActivity : FlutterActivity() {
                             val name = call.argument<String>("name")
                             require(name == null || (name.isNotBlank() && name != "." && name != ".." &&
                                 '/' !in name && '\\' !in name && '\u0000' !in name))
-                            if (Build.VERSION.SDK_INT >= 29 && PublicDownloads.isFileUri(uri)) {
+                            val updated = if (Build.VERSION.SDK_INT >= 29 && PublicDownloads.isFileUri(uri)) {
                                 PublicDownloads.manageFile(applicationContext, uri, operation, name,
                                     call.argument<String>("relative"))
                             } else {
@@ -403,7 +407,7 @@ class MainActivity : FlutterActivity() {
                                     call.argument<String>("sourceParent")?.let(Uri::parse),
                                     call.argument<String>("destination")?.let(Uri::parse))
                             }
-                            runOnUiThread { result.success(null) }
+                            runOnUiThread { result.success(updated?.toString()) }
                         } catch (_: Exception) {
                             runOnUiThread { result.error("storage_operation_failed", getString(R.string.could_not_change_this_file_or), null) }
                         }
@@ -503,19 +507,21 @@ class MainActivity : FlutterActivity() {
                     } catch (_: IllegalArgumentException) {
                         result.success(null)
                     }
-                } else if (call.method == "pickTorrent") {
-                    if (torrentPicker != null) {
-                        result.error("busy", getString(R.string.selecting_a_torrent), null)
+                } else if (call.method == "pickTorrent" || call.method == "pickLiveTvPlaylist") {
+                    val playlist = call.method == "pickLiveTvPlaylist"
+                    if (downloadFilePicker != null) {
+                        result.error("busy", getString(if (playlist) R.string.file_picker_opened else R.string.selecting_a_torrent), null)
                         return@setMethodCallHandler
                     }
-                    torrentPicker = result
+                    downloadFilePicker = result
                     try {
                         startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                             addCategory(Intent.CATEGORY_OPENABLE)
                             type = "*/*"
-                        }, 4102)
+                            if (playlist) putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+                        }, if (playlist) PICK_LIVE_TV_PLAYLIST else 4102)
                     } catch (_: android.content.ActivityNotFoundException) {
-                        torrentPicker = null
+                        downloadFilePicker = null
                         result.error("picker_unavailable", getString(R.string.could_not_open_the_file_picker), null)
                     }
                 } else if (call.method == "takeIncomingLink") {
@@ -661,7 +667,23 @@ class MainActivity : FlutterActivity() {
                     }
                 } else if (call.method in CastDocuments.methods) {
                     castDocuments.value.handle(call, result)
-                } else if (call.method == "playMedia") {
+                } else if (call.method == "readCastVideoFormat") {
+                    val uri = webAddress(call.argument<String>("source"))
+                    if (uri == null) {
+                        result.success(null)
+                    } else {
+                        readCastVideoFormat(applicationContext, uri, call.argument<Boolean>("hls") == true) {
+                            result.success(it)
+                        }
+                    }
+                } else if (call.method == "checkLiveTv") {
+                    val uri = webAddress(call.argument<String>("source"))
+                    if (uri == null) result.success("unverified")
+                    else liveTvChecks.check(uri, call.argument<Boolean>("quick") == true) { result.success(it) }
+                } else if (call.method == "cancelLiveTvChecks") {
+                    liveTvChecks.cancel()
+                    result.success(null)
+                } else if (call.method == "playMedia" || call.method == "playLiveTv") {
                     if (mediaResult != null) {
                         result.error("busy", getString(R.string.player_opened), null)
                         return@setMethodCallHandler
@@ -669,7 +691,9 @@ class MainActivity : FlutterActivity() {
                     try {
                         val source = requireNotNull(call.argument<String>("source"))
                         val parsed = Uri.parse(source)
+                        val live = call.method == "playLiveTv"
                         val uri = when {
+                            live -> requireNotNull(webAddress(source))
                             parsed.scheme == "content" -> verifiedVideoDocument(parsed)
                             parsed.scheme == "http" && parsed.host == "127.0.0.1" &&
                                 parsed.path?.startsWith("/preview/") == true -> parsed
@@ -680,6 +704,7 @@ class MainActivity : FlutterActivity() {
                             call.argument<String>("title"), call.argument<Int>("positionMs") ?: 0)
                             .putExtra("playbackUrl", call.argument<String>("playbackUrl"))
                             .putExtra("playlistId", call.argument<Int>("playlistId") ?: -1)
+                            .putExtra("liveTv", live)
                             .putExtra("playing", call.argument<Boolean>("playing") ?: true)
                         startActivityForResult(playback, 4105)
                     } catch (_: Exception) {
@@ -780,9 +805,10 @@ class MainActivity : FlutterActivity() {
                 return
             }
         }
-        if (requestCode != 4102) return
-        val result = torrentPicker ?: return
-        torrentPicker = null
+        if (requestCode != 4102 && requestCode != PICK_LIVE_TV_PLAYLIST) return
+        val playlist = requestCode == PICK_LIVE_TV_PLAYLIST
+        val result = downloadFilePicker ?: return
+        downloadFilePicker = null
         val uri = data?.data
         if (resultCode != Activity.RESULT_OK || uri == null) {
             result.success(null)
@@ -791,7 +817,8 @@ class MainActivity : FlutterActivity() {
         Thread {
             try {
                 val name = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                    ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "download.torrent"
+                    ?.use { if (it.moveToFirst()) it.getString(0) else null }
+                    ?: if (playlist) "playlist.m3u" else "download.torrent"
                 val bytes = requireNotNull(contentResolver.openInputStream(uri)).use { input ->
                     val output = ByteArrayOutputStream()
                     val buffer = ByteArray(8192)
@@ -805,7 +832,10 @@ class MainActivity : FlutterActivity() {
                 }
                 runOnUiThread { result.success(mapOf("name" to name, "bytes" to bytes)) }
             } catch (_: Exception) {
-                runOnUiThread { result.error("torrent_unreadable", getString(R.string.could_not_read_the_torrent), null) }
+                runOnUiThread {
+                    if (playlist) result.error("playlist_unreadable", null, null)
+                    else result.error("torrent_unreadable", getString(R.string.could_not_read_the_torrent), null)
+                }
             }
         }.start()
     }
@@ -851,6 +881,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        liveTvChecks.cancel()
         searchKeyboardMotion?.close()
         searchKeyboardMotion = null
         pendingPhotoSave?.second?.error("image_save_failed", null, null)
@@ -860,6 +891,7 @@ class MainActivity : FlutterActivity() {
         if (castDocuments.isInitialized()) castDocuments.value.close()
         MobileMediaActivity.playlistChannel?.setMethodCallHandler(null)
         MobileMediaActivity.playlistChannel = null
+        MobileMediaActivity.livePlaylistChannel = null
         webFullscreen.close()
         setCastDiscoveryEnabled(false)
         stopService(Intent(this, CastForegroundService::class.java))
@@ -869,8 +901,8 @@ class MainActivity : FlutterActivity() {
         downloadNetworkCallback = null
         scanResult?.success(null)
         scanResult = null
-        torrentPicker?.success(null)
-        torrentPicker = null
+        downloadFilePicker?.success(null)
+        downloadFilePicker = null
         mediaResult?.success(null)
         mediaResult = null
         downloadsChannel?.setMethodCallHandler(null)

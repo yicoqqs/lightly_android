@@ -1,20 +1,22 @@
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use librqbit::storage::{
-    filesystem::FilesystemStorageFactory, BoxStorageFactory, StorageFactory, TorrentStorage,
+    BoxStorageFactory, StorageFactory, TorrentStorage, filesystem::FilesystemStorageFactory,
 };
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, MagnetPeerStats, ManagedTorrent,
     ManagedTorrentShared, Session, SessionOptions, TorrentMetadata, TorrentStatsState,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::io::{self, Read, SeekFrom};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{atomic::Ordering, Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Request, Response};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::runtime::Runtime;
 
 #[derive(Serialize, Deserialize)]
@@ -40,9 +42,50 @@ struct BtTask {
     in_flight: bool,
     #[serde(skip)]
     reception: PeerReception,
+    #[serde(skip)]
+    files: Option<Vec<BtFile>>,
 }
 
 type Shared = Arc<Mutex<BtTask>>;
+
+struct BtFile {
+    index: usize,
+    path: PathBuf,
+    length: u64,
+}
+
+fn torrent_files(task: &BtTask) -> Option<Vec<BtFile>> {
+    let bytes = STANDARD.decode(task.torrent_bytes.as_ref()?).ok()?;
+    let torrent = librqbit::torrent_from_bytes(&bytes).ok()?;
+    let info = torrent.info.data.validate().ok()?;
+    // The session is opened with an explicit output_folder equal to task.dir.
+    let root = Path::new(&task.dir);
+    Some(
+        info.iter_file_details()
+            .enumerate()
+            .filter(|(index, file)| {
+                !file.attrs().padding
+                    && task
+                        .only_files
+                        .as_ref()
+                        .is_none_or(|ids| ids.binary_search(index).is_ok())
+            })
+            .map(|(index, file)| BtFile {
+                index,
+                path: root.join(file.filename.to_pathbuf()),
+                length: file.len,
+            })
+            .collect(),
+    )
+}
+
+struct BtPreviewReader<F>(F);
+
+impl<F: FnMut(&mut [u8]) -> io::Result<usize>> Read for BtPreviewReader<F> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        (self.0)(buffer)
+    }
+}
 
 const TRACKERLESS_HTTPS_FALLBACK: &str = "https://tracker.tamersunion.org/announce";
 
@@ -170,7 +213,10 @@ fn status(task: &mut BtTask) -> Value {
     let mut checking = false;
     let mut checked_bytes = 0;
     let mut speed = 0;
-    let mut files = Vec::new();
+    if task.files.is_none() {
+        task.files = torrent_files(task);
+    }
+    let mut file_progress = Vec::new();
     let mut name = task.name.clone();
     let mut info_hash = String::new();
     let mut peers_connected = 0;
@@ -188,6 +234,7 @@ fn status(task: &mut BtTask) -> Value {
             checked_bytes = stats.progress_bytes;
         } else {
             completed = stats.progress_bytes;
+            file_progress = stats.file_progress;
         }
         speed = stats
             .live
@@ -228,32 +275,30 @@ fn status(task: &mut BtTask) -> Value {
         if let Some(value) = handle.name() {
             name = value;
         }
-        let root = handle.output_folder();
-        if let Ok(paths) = handle.with_metadata(|metadata| {
-            metadata
-                .info
-                .iter_file_details()
-                .enumerate()
-                .filter(|(index, file)| {
-                    !file.attrs().padding
-                        && task
-                            .only_files
-                            .as_ref()
-                            .is_none_or(|ids| ids.contains(index))
-                })
-                .map(|(_, file)| {
-                    root.join(file.filename.to_pathbuf())
-                        .to_string_lossy()
-                        .into_owned()
-                })
-                .collect::<Vec<_>>()
-        }) {
-            files = paths
-                .into_iter()
-                .map(|path| json!({"path": path, "uris": [{"uri": task.source}]}))
-                .collect();
-        }
     }
+    let files: Vec<Value> = task
+        .files
+        .iter()
+        .flatten()
+        .map(|file| {
+            let done = if state == "complete" {
+                file.length
+            } else {
+                file_progress
+                    .get(file.index)
+                    .copied()
+                    .unwrap_or_default()
+                    .min(file.length)
+            };
+            json!({
+                "index": file.index,
+                "path": file.path,
+                "length": file.length.to_string(),
+                "completedLength": done.to_string(),
+                "uris": [{"uri": task.source}],
+            })
+        })
+        .collect();
     json!({
         "gid": task.gid,
         "source": task.source,
@@ -296,6 +341,86 @@ fn sync_state(task: &mut BtTask, state_dir: &Path) {
 }
 
 impl BtEngine {
+    pub fn serve_preview(&self, request: Request, gid: &str, index: usize) {
+        let Some(task) = self.tasks.get(gid).cloned() else {
+            let _ = request.respond(Response::empty(404));
+            return;
+        };
+        let source = task.lock().ok().and_then(|task| {
+            if !matches!(task.status.as_str(), "active" | "complete")
+                || task
+                    .only_files
+                    .as_ref()
+                    .is_some_and(|ids| ids.binary_search(&index).is_err())
+            {
+                return None;
+            }
+            let handle = task.handle.clone()?;
+            let (length, content_type) = handle
+                .with_metadata(|metadata| {
+                    let file = metadata.file_infos.get(index)?;
+                    let extension = file
+                        .relative_filename
+                        .extension()?
+                        .to_str()?
+                        .to_ascii_lowercase();
+                    let content_type = match extension.as_str() {
+                        "mp4" | "m4v" => "video/mp4",
+                        "mkv" => "video/x-matroska",
+                        "webm" => "video/webm",
+                        "mov" => "video/quicktime",
+                        "avi" => "video/x-msvideo",
+                        "ts" | "m2ts" => "video/mp2t",
+                        "mpg" | "mpeg" => "video/mpeg",
+                        "3gp" => "video/3gpp",
+                        "wmv" => "video/x-ms-wmv",
+                        "flv" => "video/x-flv",
+                        _ => "application/octet-stream",
+                    };
+                    (!file.attrs.padding && file.len > 0).then_some((file.len, content_type))
+                })
+                .ok()??;
+            Some((handle, length, content_type, task.generation))
+        });
+        let Some((handle, length, content_type, generation)) = source else {
+            let _ = request.respond(Response::empty(409));
+            return;
+        };
+        let runtime = self.runtime.handle().clone();
+        std::thread::spawn(move || {
+            super::preview::serve_media(request, length, content_type, |start, _| {
+                let mut stream = None;
+                BtPreviewReader(move |buffer: &mut [u8]| {
+                    let current = task.lock().is_ok_and(|task| {
+                        task.generation == generation
+                            && matches!(task.status.as_str(), "active" | "complete")
+                    });
+                    if !current {
+                        return Err(io::Error::other("Torrent preview is no longer active"));
+                    }
+                    runtime.block_on(async {
+                        tokio::time::timeout(Duration::from_secs(45), async {
+                            if stream.is_none() {
+                                let mut reader = handle
+                                    .clone()
+                                    .stream(index)
+                                    .await
+                                    .map_err(io::Error::other)?;
+                                reader.seek(SeekFrom::Start(start)).await?;
+                                stream = Some(reader);
+                            }
+                            stream.as_mut().unwrap().read(buffer).await
+                        })
+                        .await
+                        .map_err(|_| {
+                            io::Error::new(io::ErrorKind::TimedOut, "Waiting for torrent pieces")
+                        })?
+                    })
+                })
+            });
+        });
+    }
+
     pub fn resolve_magnet(&self, request: Request, source: String) {
         let session = self.session.clone();
         let preview_peers = self.preview_peers.clone();
@@ -775,6 +900,7 @@ impl BtEngine {
                     handle: None,
                     in_flight: false,
                     reception: PeerReception::default(),
+                    files: None,
                 };
                 save(&task, &self.state_dir)?;
                 self.tasks.insert(gid.clone(), Arc::new(Mutex::new(task)));

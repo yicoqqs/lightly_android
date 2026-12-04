@@ -16,6 +16,7 @@ import 'browser_sync_scheduler.dart';
 import 'browser_sync_conflicts.dart';
 import 'browser_profile_reset.dart';
 import 'download_settings.dart';
+import 'live_tv_playlist.dart';
 import 'quark_session_sync.dart';
 import 'app_language.dart';
 
@@ -286,7 +287,7 @@ class BrowserSync extends ChangeNotifier {
   bool automatic = true;
   bool busy = false;
   bool loaded = false;
-  String status = appText('配置后可同步设置、书签、网站密码和夸克会话');
+  String status = appText('配置后可同步设置、书签、网站密码、直播源和夸克会话');
   DateTime? lastSync;
   List<String> conflicts = [];
   SyncConflictReview? _conflictReview;
@@ -672,10 +673,14 @@ class BrowserSync extends ChangeNotifier {
 
   Future<Map<String, dynamic>> _snapshot() async {
     final result = <String, dynamic>{};
+    LiveTvProfile(directory).migrate();
     for (final name in _files) {
       final file = File('${directory.path}/$name');
       if (file.existsSync()) {
-        result['file:$name'] = jsonDecode(file.readAsStringSync());
+        result['file:$name'] = _syncFileData(
+          name,
+          jsonDecode(file.readAsStringSync()),
+        );
       }
     }
     for (final login in await loadBrowserLogins()) {
@@ -694,6 +699,11 @@ class BrowserSync extends ChangeNotifier {
     return result;
   }
 
+  Object? _syncFileData(String name, Object? data) =>
+      name == 'browser-settings.json' && data is Map
+      ? (Map<String, dynamic>.from(data)..remove(LiveTvProfile.localStateField))
+      : data;
+
   void _validate(Map<String, dynamic> records) {
     for (final entry in records.entries) {
       if (entry.key.startsWith('file:')) {
@@ -705,6 +715,18 @@ class BrowserSync extends ChangeNotifier {
         }
         if (entry.key == 'file:bookmarks-bar.json' && entry.value is! bool) {
           throw const FormatException();
+        }
+        if (entry.key == 'file:browser-settings.json') {
+          final settings = entry.value as Map;
+          for (final field in settings.entries) {
+            final key = field.key as String;
+            if (key.startsWith(LiveTvProfile.sourcePrefix)) {
+              LiveTvProfile.validateSourceField(key, field.value);
+            }
+            if (key == LiveTvProfile.localStateField) {
+              throw const FormatException('Local live TV state in sync data');
+            }
+          }
         }
         if (entry.key == 'file:bookmarks.json') {
           final data = entry.value as Map;
@@ -822,10 +844,22 @@ class BrowserSync extends ChangeNotifier {
         final actual = file.existsSync()
             ? jsonDecode(file.readAsStringSync())
             : null;
-        if (syncCanonical(actual) != syncCanonical(before[key])) {
+        if (syncCanonical(_syncFileData(name, actual)) !=
+            syncCanonical(before[key])) {
           throw _LocalSyncChanged();
         }
-        if (after.containsKey(key)) {
+        final liveTvState = name == 'browser-settings.json' && actual is Map
+            ? actual[LiveTvProfile.localStateField]
+            : null;
+        if (liveTvState != null) {
+          _replaceFile(
+            file,
+            jsonEncode({
+              ...?after[key] as Map?,
+              LiveTvProfile.localStateField: liveTvState,
+            }),
+          );
+        } else if (after.containsKey(key)) {
           _replaceFile(file, jsonEncode(after[key]));
         } else if (file.existsSync()) {
           file.deleteSync();
@@ -905,8 +939,9 @@ class BrowserSync extends ChangeNotifier {
       final fileName = '$syncDevicePrefix$device.json';
       final api = _apiFactory(platform, token, gistId);
       final gist = await api.request('GET');
-      if (gist['truncated'] == true)
+      if (gist['truncated'] == true) {
         throw SyncFailure(appText('代码片段文件列表不完整，已停止同步'));
+      }
       final names =
           ((gist['files'] as Map?)?.keys.cast<String>() ?? const <String>[])
               .where(

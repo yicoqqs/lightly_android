@@ -6,6 +6,7 @@ import 'package:cryptography/cryptography.dart';
 import 'package:flutter/services.dart';
 
 import 'android_storage.dart';
+import 'download_settings.dart';
 import 'quark_share.dart';
 import 'app_language.dart';
 
@@ -14,6 +15,15 @@ class DownloadTaskNotFound implements Exception {
   @override
   String toString() => appText('下载引擎中已不存在此任务');
 }
+
+typedef QuarkRecoveryInfo = ({
+  String source,
+  int revision,
+  String id,
+  String? name,
+  int size,
+  String? directory,
+});
 
 /// One Rust process handles HTTP, magnet links, and torrent files.
 class DownloadEngine {
@@ -175,13 +185,16 @@ class DownloadEngine {
   }
 
   Future<dynamic> call(String method, [List<Object?> params = const []]) async {
-    await ensureReady();
+    final ready = ensureReady();
+    await ready;
     try {
       return await _callAt(_port, method, params);
     } on SocketException {
       if (_external || method.startsWith('add')) rethrow;
-      _ready = null;
-      _ownedPid = null;
+      if (identical(_ready, ready)) {
+        _ready = null;
+        _ownedPid = null;
+      }
       await ensureReady();
       return _callAt(_port, method, params);
     }
@@ -245,7 +258,7 @@ class DownloadEngine {
   }) async {
     final options = <String, String>{
       if (directory != null) 'dir': directory,
-      'split': '${connections.clamp(1, 32)}',
+      'split': '${connections.clamp(1, DownloadSettings.maxConnections)}',
       if (sha256 != null && sha256.isNotEmpty) 'sha256': sha256,
       if (filename != null && filename.isNotEmpty) 'out': filename,
       if (referer != null) 'videoReferer': referer,
@@ -269,7 +282,7 @@ class DownloadEngine {
             [source],
             {
               'dir': directory,
-              'split': '${connections.clamp(1, 32)}',
+              'split': '${connections.clamp(1, DownloadSettings.maxConnections)}',
               'douyinTitle': title,
             },
           ])
@@ -281,14 +294,16 @@ class DownloadEngine {
     required int connections,
     required String title,
     String? audio,
+    List<String> audioBackups = const [],
   }) async =>
       await call('addUri', [
             [source],
             {
               'dir': directory,
-              'split': '${connections.clamp(1, 32)}',
+              'split': '${connections.clamp(1, DownloadSettings.maxConnections)}',
               'bilibiliTitle': title,
               if (audio != null) 'bilibiliAudio': audio,
+              if (audioBackups.isNotEmpty) 'bilibiliAudioBackups': audioBackups,
             },
           ])
           as String;
@@ -319,7 +334,10 @@ class DownloadEngine {
   }) async =>
       await call(session == null ? 'addQuarkCloudFile' : 'addQuarkShareFile', [
             [source],
-            {'dir': directory, 'split': '${connections.clamp(1, 32)}'},
+            {
+              'dir': directory,
+              'split': '${connections.clamp(1, DownloadSettings.maxConnections)}',
+            },
             _quarkFileInfo(session, file),
           ])
           as String;
@@ -333,7 +351,10 @@ class DownloadEngine {
   }) async =>
       await call('addCloudShareFile', [
             [source],
-            {'dir': directory, 'split': '${connections.clamp(1, 32)}'},
+            {
+              'dir': directory,
+              'split': '${connections.clamp(1, DownloadSettings.maxConnections)}',
+            },
             _cloudShareFile(file, passcode),
           ])
           as String;
@@ -360,6 +381,42 @@ class DownloadEngine {
           ])
           as String;
 
+  Future<QuarkRecoveryInfo> quarkRecoveryInfo(String gid) async {
+    final data = await call('getQuarkRecoveryInfo', [gid]) as Map;
+    return (
+      source: data['source'] as String,
+      revision: data['revision'] as int,
+      id: data['id'] as String,
+      name: data['name'] as String?,
+      size: data['size'] as int,
+      directory: data['directory'] as String?,
+    );
+  }
+
+  Future<void> markQuarkShareFileMissing(String gid, int revision) async {
+    await call('markQuarkShareFileMissing', [gid, revision]);
+  }
+
+  Future<void> recoverQuarkShareFile(
+    String gid,
+    int revision,
+    String source,
+    QuarkShareSession session,
+    QuarkShareEntry file, {
+    bool skipContentVerification = false,
+  }) async {
+    await call('recoverQuarkShareFile', [
+      gid,
+      revision,
+      source,
+      _quarkFileInfo(session, file),
+      if (skipContentVerification) true,
+    ]);
+  }
+
+  Future<bool> skipQuarkSourceVerification(String gid) async =>
+      await call('skipQuarkSourceVerification', [gid]) == true;
+
   Map<String, Object> _quarkFileInfo(
     QuarkShareSession? session,
     QuarkShareEntry file,
@@ -367,6 +424,7 @@ class DownloadEngine {
     'id': file.id,
     if (session != null) 'token': file.token,
     if (session != null) 'session': session.token,
+    if (session != null) 'directory': file.parentId,
     'name': file.name,
     'size': file.size,
   };
@@ -421,11 +479,28 @@ class DownloadEngine {
 
   Future<Uri> previewUri(String gid) async {
     await call('previewReady', [gid]);
-    final hash = await Sha256().hash(utf8.encode('preview:$secret:$gid'));
-    final token = hash.bytes
+    return Uri.http(
+      '127.0.0.1:$_port',
+      '/preview/$gid/${await _previewToken(gid)}',
+    );
+  }
+
+  Future<Uri> btPreviewUri(String gid, int index, String name) async {
+    await ensureReady();
+    final token = await _previewToken('$gid:$index');
+    return Uri(
+      scheme: 'http',
+      host: '127.0.0.1',
+      port: _port,
+      pathSegments: ['bt-preview', gid, '$index', token, name],
+    );
+  }
+
+  Future<String> _previewToken(String resource) async {
+    final hash = await Sha256().hash(utf8.encode('preview:$secret:$resource'));
+    return hash.bytes
         .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
         .join();
-    return Uri.http('127.0.0.1:$_port', '/preview/$gid/$token');
   }
 
   Future<void> changeConnections(String gid, int count) async =>
@@ -441,7 +516,8 @@ class DownloadEngine {
       await call('setQuarkAccount', [nickname, cookie]) as String;
   Future<void> clearQuarkAccount() async => call('clearQuarkAccount');
   Future<void> resume(String gid) async => call('unpause', [gid]);
-  Future<void> remove(String gid) async => call('remove', [gid]);
+  Future<void> remove(String gid, {bool deletePartial = false}) async =>
+      call('remove', [gid, if (deletePartial) true]);
 
   void dispose() {
     if (_ownedPid == null) {

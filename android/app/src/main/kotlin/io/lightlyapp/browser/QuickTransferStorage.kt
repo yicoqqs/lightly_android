@@ -1,7 +1,7 @@
 package io.lightlyapp.browser
 
-import android.content.ContentResolver
 import android.content.ContentValues
+import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -15,10 +15,21 @@ import java.io.IOException
 import java.io.OutputStream
 import java.util.Locale
 
-internal class QuickTransferStorage(private val resolver: ContentResolver) {
+internal class QuickTransferStorage(context: Context) {
+    private val resolver = context.contentResolver
+    private val overwriteJournal = QuickTransferOverwrites(context)
+
+    fun recoverOverwrites() = overwriteJournal.recoverPending()
+
     data class Source(val entry: QuickTransferProtocol.Entry, val uri: Uri)
     data class Selection(
         val uri: Uri, val folder: Boolean = false, val children: List<Selection>? = null,
+    )
+    data class ReceiveConflict(val index: Int, val path: List<String>, val canOverwrite: Boolean)
+
+    private data class Replacement(
+        val record: QuickTransferOverwrites.Entry, val original: Map<String, Any>, val incoming: Uri,
+        var digest: ByteArray? = null,
     )
 
     fun listSources(selections: List<Selection>, previous: List<Source>, checkActive: () -> Unit): List<Source> {
@@ -75,12 +86,14 @@ internal class QuickTransferStorage(private val resolver: ContentResolver) {
         return sources.also { require(it.isNotEmpty()) }
     }
 
-    fun findTreeFile(tree: Uri, path: List<String>): Uri {
+    fun findTreeFile(tree: Uri, path: List<String>): Uri = findTreeEntry(tree, path, folder = false)
+
+    fun findTreeEntry(tree: Uri, path: List<String>, folder: Boolean): Uri {
         var current = DownloadDocuments.document(tree)
         for ((index, part) in path.withIndex()) {
             val last = index == path.lastIndex
             val entry = DownloadDocuments.entries(resolver, current).firstOrNull {
-                it["name"] == part && (it["folder"] == true) != last
+                it["name"] == part && (it["folder"] == true) == (!last || folder)
             } ?: throw IOException("Missing received file")
             current = Uri.parse(entry.getValue("uri") as String)
         }
@@ -126,9 +139,16 @@ internal class QuickTransferStorage(private val resolver: ContentResolver) {
         val location: String
         val tree: Uri? get() = null
         val mediaUris: Map<List<String>, Uri> get() = emptyMap()
-        fun createFolder(path: List<String>)
+        fun receiveConflicts(
+            entries: List<IndexedValue<QuickTransferProtocol.Entry>>, checkActive: () -> Unit,
+        ): List<ReceiveConflict> = emptyList()
+        fun allowOverwrites(paths: Set<List<String>>) = Unit
+        fun createFolder(path: List<String>, reuseExisting: Boolean = true)
         fun createFile(entry: QuickTransferProtocol.Entry): OutputStream
+        fun verified(entry: QuickTransferProtocol.Entry, digest: ByteArray) = Unit
         fun publish(checkActive: () -> Unit) = Unit
+        fun commitOverwrites() = Unit
+        fun finishOverwrites(): Boolean = true
         fun discard(): Boolean
     }
 
@@ -137,12 +157,45 @@ internal class QuickTransferStorage(private val resolver: ContentResolver) {
         private val directories = mutableMapOf(emptyList<String>() to root)
         private val children = mutableMapOf<Uri, Map<String, Map<String, Any>>>()
         private val created = mutableListOf<Pair<Uri, Boolean>>()
+        private val originals = mutableMapOf<List<String>, Map<String, Any>>()
+        private var overwrites = emptySet<List<String>>()
+        private val replacements = mutableMapOf<List<String>, Replacement>()
+        private var overwriteBatch: QuickTransferOverwrites.Batch? = null
 
-        override fun createFolder(path: List<String>) {
+        override fun receiveConflicts(
+            entries: List<IndexedValue<QuickTransferProtocol.Entry>>, checkActive: () -> Unit,
+        ): List<ReceiveConflict> {
+            recoverOverwrites()
+            val existingParents = mutableMapOf(emptyList<String>() to root)
+            return buildList {
+                for ((index, entry) in entries) {
+                    checkActive()
+                    val parent = existingParents[entry.path.dropLast(1)] ?: continue
+                    val existing = childrenOf(parent)[entry.path.last()] ?: continue
+                    val existingIsFolder = existing["folder"] == true
+                    if (entry.directory && existingIsFolder) {
+                        existingParents[entry.path] = Uri.parse(existing.getValue("uri") as String)
+                        continue
+                    }
+                    val flags = existing["flags"] as Int
+                    val needed = Document.FLAG_SUPPORTS_RENAME or Document.FLAG_SUPPORTS_DELETE
+                    val canOverwrite = !entry.directory && !existingIsFolder && (flags and needed) == needed
+                    if (canOverwrite) originals[entry.path] = existing
+                    add(ReceiveConflict(index, entry.path, canOverwrite))
+                }
+            }
+        }
+
+        override fun allowOverwrites(paths: Set<List<String>>) {
+            check(paths.all(originals::containsKey))
+            overwrites = paths
+        }
+
+        override fun createFolder(path: List<String>, reuseExisting: Boolean) {
             val parent = directories.getValue(path.dropLast(1))
             val name = path.last()
             val existing = childrenOf(parent)[name]
-            directories[path] = if (existing == null) {
+            directories[path] = if (existing == null || !reuseExisting) {
                 create(parent, name, folder = true)
             } else {
                 if (existing["folder"] != true) throw IOException("destination_conflict")
@@ -152,12 +205,24 @@ internal class QuickTransferStorage(private val resolver: ContentResolver) {
 
         override fun createFile(entry: QuickTransferProtocol.Entry): OutputStream {
             val path = entry.path
-            val uri = create(directories.getValue(path.dropLast(1)), path.last(), folder = false)
+            val parent = directories.getValue(path.dropLast(1))
+            val uri = if (path in overwrites) {
+                val batch = overwriteBatch ?: overwriteJournal.begin().also { overwriteBatch = it }
+                val record = batch.stage(parent, path.last())
+                val staged = create(parent, record.stagedName, folder = false)
+                created.removeAt(created.lastIndex)
+                replacements[path] = Replacement(record, originals.getValue(path), staged)
+                staged
+            } else create(parent, path.last(), folder = false)
             return requireNotNull(resolver.openOutputStream(uri, "w")).buffered()
         }
 
+        override fun verified(entry: QuickTransferProtocol.Entry, digest: ByteArray) {
+            replacements[entry.path]?.digest = digest
+        }
+
         private fun childrenOf(parent: Uri) = children.getOrPut(parent) {
-            DownloadDocuments.entries(resolver, parent).associateBy { it.getValue("name") as String }
+            DownloadDocuments.entries(resolver, parent, includeFlags = true).associateBy { it.getValue("name") as String }
         }
 
         private fun create(parent: Uri, name: String, folder: Boolean): Uri {
@@ -171,8 +236,40 @@ internal class QuickTransferStorage(private val resolver: ContentResolver) {
             return uri
         }
 
+        override fun publish(checkActive: () -> Unit) {
+            // Keep every original available for rollback until the whole batch has been verified.
+            val byParent = replacements.values.groupBy { it.record.parent }
+            for ((parent, group) in byParent) {
+                val siblings = DownloadDocuments.entries(resolver, parent, includeFlags = true)
+                    .associateBy { it.getValue("name") }
+                for (replacement in group) {
+                    checkActive()
+                    val original = replacement.original
+                    val name = original.getValue("name") as String
+                    if (siblings[name] != original) throw IOException("destination_conflict")
+                    val backup = requireNotNull(DocumentsContract.renameDocument(
+                        resolver, Uri.parse(original.getValue("uri") as String), replacement.record.backupName,
+                    ))
+                    if (metadata(backup).first != replacement.record.backupName) {
+                        throw IOException("destination_conflict")
+                    }
+                    replacement.record.beforePublish(requireNotNull(replacement.digest))
+                    val incoming = requireNotNull(DocumentsContract.renameDocument(
+                        resolver, replacement.incoming, name,
+                    ))
+                    if (metadata(incoming).first != name) throw IOException("destination_conflict")
+                }
+            }
+        }
+
+        override fun commitOverwrites() {
+            overwriteBatch?.commit()
+        }
+
+        override fun finishOverwrites(): Boolean = overwriteBatch?.finish() ?: true
+
         override fun discard(): Boolean {
-            var removed = true
+            var removed = finishOverwrites()
             for ((uri, folder) in created.asReversed()) {
                 val clean = runCatching {
                     // Leave any items another app has added to a newly created folder.
@@ -189,7 +286,7 @@ internal class QuickTransferStorage(private val resolver: ContentResolver) {
         override val mediaUris = mutableMapOf<List<String>, Uri>()
         private val legacyFiles = mutableMapOf<List<String>, Pair<File, String>>()
 
-        override fun createFolder(path: List<String>) = Unit
+        override fun createFolder(path: List<String>, reuseExisting: Boolean) = Unit
 
         override fun createFile(entry: QuickTransferProtocol.Entry): OutputStream {
             val mime = requireNotNull(visualMime(entry))

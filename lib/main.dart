@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:ui' show AppExitResponse, FontFeature;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
@@ -34,6 +35,7 @@ import 'hls_download.dart';
 import 'hls_download_options.dart';
 import 'lightly_palette.dart';
 import 'quark_login_platform.dart';
+import 'quark_recovery.dart';
 import 'quark_share.dart';
 import 'quark_share_dialog.dart';
 import 'quick_transfer_page.dart';
@@ -44,6 +46,7 @@ import 'task_folder.dart' show createDownloadSubdirectory;
 import 'transfer_format.dart';
 import 'video_download_dialog.dart' show VideoSelection;
 import 'video_playlist.dart';
+import 'video_positions.dart';
 import 'app_language.dart';
 
 Future<void> main() async {
@@ -222,10 +225,58 @@ class _DownloadAppState extends State<DownloadApp> with WidgetsBindingObserver {
   );
 }
 
+class _TorrentFile {
+  const _TorrentFile(this.index, this.path, this.length, this.completed);
+
+  final int index;
+  final String path;
+  final int length;
+  final int completed;
+
+  String get name => File(path).uri.pathSegments.last;
+  bool get isComplete => completed >= length;
+  double get progress => length == 0 ? 1 : completed / length;
+  (int, String, int) get identity => (index, path, length);
+
+  static List<_TorrentFile> readList(Object? value) {
+    if (value is! List) return const [];
+    return [
+      for (final item in value)
+        if (item case {
+          'index': final int index,
+          'path': final String path,
+        } when index >= 0 && path.isNotEmpty)
+          if (int.tryParse('${item['length']}') case final int length
+              when length >= 0)
+            _TorrentFile(
+              index,
+              path,
+              length,
+              (int.tryParse('${item['completedLength']}') ?? 0).clamp(
+                0,
+                length,
+              ),
+            ),
+    ];
+  }
+
+  Map<String, Object> toRecord() => {
+    'index': index,
+    'path': path,
+    'length': length,
+    'completedLength': completed,
+  };
+}
+
+typedef _TorrentFileRow = ({DownloadTask task, _TorrentFile file});
+
 class DownloadTask {
   DownloadTask(this.source, this.kind);
+  static final _recordRandom = Random.secure();
+  String recordId =
+      '${DateTime.now().microsecondsSinceEpoch}:${_recordRandom.nextInt(1 << 32)}';
   static const _unsupportedShareSuffix = '分享下载尚未接入';
-  final String source;
+  String source;
   final String kind;
   String? gid;
   List<int>? torrentBytes;
@@ -234,15 +285,23 @@ class DownloadTask {
   String state = appText('正在提交');
   double progress = 0;
   bool checkingLocalFiles = false;
+  bool verifyingSource = false;
+  bool canSkipSourceVerification = false;
   int downloadBytesPerSecond = 0;
   final _downloadRate = DownloadRate();
-  int? remainingDownloadBytes;
+  final _torrentFileRates = <int, DownloadRate>{};
+  int downloadedBytes = 0;
+  int? totalDownloadBytes;
   String progressDetail = '';
   String? pendingAction;
   ({double? fraction})? mp4Conversion;
   String? errorMessage;
   String? filename;
   String? outputPath;
+  bool outputMissing = false;
+  bool originalVideoAvailable = false;
+  List<String>? relocatedTorrentFiles;
+  List<_TorrentFile>? _torrentFileEntries;
   String? originalOutputPath;
   String? mp4SourcePath;
   String? downloadDirectory;
@@ -251,6 +310,7 @@ class DownloadTask {
   final speedSamples = <int>[];
   String? expectedSha256;
   String? bilibiliAudio;
+  List<String> bilibiliAudioBackups = const [];
   String? videoReferer;
   String? videoUserAgent;
   bool isHlsDownload = false;
@@ -266,12 +326,20 @@ class DownloadTask {
   bool hlsRunning = false;
   bool hlsDownloading = false;
   bool get isDownloading => state == 'active' || hlsDownloading;
-  String get speed => isDownloading && !checkingLocalFiles
+  String get speed => isDownloading && !checkingLocalFiles && !verifyingSource
       ? '${formatTransferBytes(downloadBytesPerSecond)}/s'
       : '';
 
+  String _speedForTorrentFile(_TorrentFile file) {
+    if (file.isComplete || !isDownloading || checkingLocalFiles) return '';
+    if (_torrentFileEntries?.length == 1) return speed;
+    final rate = _torrentFileRates[file.index]?.bytesPerSecond ?? 0;
+    return '${formatTransferBytes(rate)}/s';
+  }
+
   void _resetDownloadRate() {
     _downloadRate.reset();
+    _torrentFileRates.clear();
     speedSamples.clear();
     downloadBytesPerSecond = 0;
   }
@@ -307,6 +375,7 @@ class DownloadTask {
       record['kind'] as String? ?? '下载任务',
     );
     task.gid = record['gid'] as String?;
+    task.recordId = record['recordId'] as String? ?? task.recordId;
     task.state = record['state'] as String? ?? 'waiting';
     task.progress = (record['progress'] as num?)?.toDouble() ?? 0;
     task.progressDetail = record['progressDetail'] as String? ?? '';
@@ -315,6 +384,12 @@ class DownloadTask {
     task.outputPath = record['outputPath'] as String?;
     task.originalOutputPath = record['originalOutputPath'] as String?;
     task.mp4SourcePath = record['mp4SourcePath'] as String?;
+    if (record['relocatedTorrentFiles'] case final List paths) {
+      task.relocatedTorrentFiles = paths.whereType<String>().toList();
+    }
+    if (record['torrentFiles'] is List) {
+      task._torrentFileEntries = _TorrentFile.readList(record['torrentFiles']);
+    }
     task.downloadDirectory = record['downloadDirectory'] as String?;
     if (record
         case {
@@ -331,6 +406,9 @@ class DownloadTask {
     task.connections = record['connections'] as int?;
     task.expectedSha256 = record['expectedSha256'] as String?;
     task.bilibiliAudio = record['bilibiliAudio'] as String?;
+    if (record['bilibiliAudioBackups'] case final List urls) {
+      task.bilibiliAudioBackups = urls.whereType<String>().toList();
+    }
     task.videoReferer = record['videoReferer'] as String?;
     task.videoUserAgent = record['videoUserAgent'] as String?;
     task.isHlsDownload =
@@ -367,6 +445,7 @@ class DownloadTask {
   }
 
   Map<String, dynamic> toRecord() => {
+    'recordId': recordId,
     'source': source,
     'kind': kind,
     'gid': gid,
@@ -378,6 +457,10 @@ class DownloadTask {
     'outputPath': outputPath,
     if (originalOutputPath != null) 'originalOutputPath': originalOutputPath,
     if (mp4SourcePath != null) 'mp4SourcePath': mp4SourcePath,
+    if (relocatedTorrentFiles != null)
+      'relocatedTorrentFiles': relocatedTorrentFiles,
+    if (_torrentFileEntries case final files?)
+      'torrentFiles': files.map((file) => file.toRecord()).toList(),
     'downloadDirectory': downloadDirectory,
     if (_cloudLocation case final location?) ...{
       'cloudFolderBase': location.baseDirectory,
@@ -386,6 +469,8 @@ class DownloadTask {
     'connections': connections,
     'expectedSha256': expectedSha256,
     if (bilibiliAudio != null) 'bilibiliAudio': bilibiliAudio,
+    if (bilibiliAudioBackups.isNotEmpty)
+      'bilibiliAudioBackups': bilibiliAudioBackups,
     if (videoReferer != null) 'videoReferer': videoReferer,
     if (videoUserAgent != null) 'videoUserAgent': videoUserAgent,
     if (isHlsDownload) 'isHlsDownload': true,
@@ -435,6 +520,10 @@ class DownloadTask {
 
   String get fileFormat {
     final name = outputPath ?? filename ?? Uri.tryParse(source)?.path ?? '';
+    return _formatForName(name);
+  }
+
+  static String _formatForName(String name) {
     final extension = _extensionPattern
         .firstMatch(name)
         ?.group(1)
@@ -459,7 +548,9 @@ class DownloadTask {
     };
   }
 
-  IconData get fileIcon => switch (fileFormat) {
+  IconData get fileIcon => _iconForFormat(fileFormat);
+
+  static IconData _iconForFormat(String format) => switch (format) {
     '视频' => Icons.play_circle_outline_rounded,
     '音频' => Icons.audio_file_outlined,
     '图片' => Icons.image_outlined,
@@ -508,36 +599,25 @@ class DownloadTask {
     return percent.toStringAsFixed(2);
   }
 
-  ({String eta, String percent})? get _downloadMetrics {
+  String? get downloadAmounts {
     if (!isDownloading ||
         checkingLocalFiles ||
+        verifyingSource ||
         (pendingAction != null && !hlsDownloading)) {
       return null;
     }
-    final remaining = remainingDownloadBytes;
-    final seconds = remaining == null
-        ? null
-        : remaining == 0
-        ? 0
-        : downloadBytesPerSecond > 0
-        ? (remaining / downloadBytesPerSecond).ceil()
-        : null;
-    final eta = seconds == null
-        ? appText('剩余时间估算中')
-        : appText('剩余 {0}', [formatTransferTimeLeft(seconds)]);
-    final percent = hlsDownloading || remaining != null
-        ? _formatPercent(progress)
-        : '—';
-    return (eta: eta, percent: '$percent%');
-  }
-
-  String? get downloadEstimate {
-    final metrics = _downloadMetrics;
-    return metrics == null ? null : '${metrics.eta} · ${metrics.percent}';
+    final downloaded = formatTransferBytes(downloadedBytes);
+    final total = totalDownloadBytes;
+    final totalLabel = total == null ? '—' : formatTransferBytes(total);
+    return '$downloaded/$totalLabel'.replaceAll(' ', '');
   }
 
   String get statusLabel {
     if (pendingAction != null) return pendingAction!;
+    if (outputMissing && originalVideoAvailable) {
+      return appText('MP4 已移除，可播放原视频');
+    }
+    if (outputMissing) return appText('找不到下载文件，可能已移动或删除');
     if (hlsPaused) return appText(_stateLabels['paused']!);
     if (state == 'complete' && processesHls) return appText('等待处理视频分片');
     if (state == 'complete' && needsPublicSave) {
@@ -548,6 +628,7 @@ class DownloadTask {
     }
     if (pausedForWifi && state == 'paused') return appText('等待 Wi-Fi');
     if (checkingLocalFiles && state == 'active') return appText('正在校验本地文件');
+    if (verifyingSource && state == 'active') return appText('正在校验新下载源');
     if (state == 'error') {
       return errorMessage?.isNotEmpty == true
           ? appText('下载失败：{0}', [errorMessage])
@@ -571,6 +652,18 @@ class DownloadTask {
     return appText(_stateLabels[state] ?? state);
   }
 }
+
+typedef _QuarkTaskSnapshot = ({
+  DownloadTask task,
+  String gid,
+  QuarkRecoveryInfo info,
+});
+typedef _QuarkMatchRow = ({
+  String gid,
+  String name,
+  QuarkShareEntry file,
+  bool sameId,
+});
 
 class DownloadHome extends StatefulWidget {
   const DownloadHome({
@@ -605,6 +698,7 @@ class _CompletedDownloadFolder {
   final String name;
   final tasks = <DownloadTask>[];
   final children = <Object>[];
+  int fileCount = 0;
 }
 
 class _DownloadHomeState extends State<DownloadHome> {
@@ -628,6 +722,11 @@ class _DownloadHomeState extends State<DownloadHome> {
   late final DownloadEngine engine = widget.downloadEngine ?? DownloadEngine();
   late final TaskHistoryStore history =
       widget.historyStore ?? TaskHistoryStore.forCurrentUser();
+  late final _videoPositions = VideoPositions(
+    Platform.isAndroid
+        ? File('${AndroidStorage.files}/video-positions.json')
+        : null,
+  );
   late final DownloadSettingsStore settingsStore =
       widget.settingsStore ?? DownloadSettingsStore.forCurrentUser();
   late DownloadSettings settings;
@@ -638,11 +737,15 @@ class _DownloadHomeState extends State<DownloadHome> {
   int _nextVideoPlaylist = 0;
   bool _readingVideoRequests = false;
   Timer? poller;
+  bool _pollerTracksActive = false;
   late final AppLifecycleListener _historyLifecycle;
   bool polling = false;
+  final _quarkSharePasscodes = <String, String>{};
   bool restoring = true;
   bool _pendingRestored = false;
-  int _pendingRetryTicks = 0;
+  bool _retryPendingOnce = true;
+  bool _refreshAfterNetworkChange = false;
+  DateTime? _pendingRetryAt;
   bool historyLoaded = false;
   String? historyError;
   String? appVersion;
@@ -702,7 +805,11 @@ class _DownloadHomeState extends State<DownloadHome> {
       });
     }
     _historyLifecycle = AppLifecycleListener(
-      onResume: () => unawaited(_readDownloadStorage()),
+      onResume: () {
+        unawaited(_readDownloadStorage());
+        unawaited(_refreshCompletedAvailability());
+        if (!_pendingRestored || _needsDownloadPolling) unawaited(refresh());
+      },
       onExitRequested: () async {
         await persistHistory();
         return AppExitResponse.exit;
@@ -717,7 +824,6 @@ class _DownloadHomeState extends State<DownloadHome> {
       settingsError = appText('下载设置读取失败，请重新保存设置');
     }
     browserProfileResets.addListener(_onLocalProfileReset);
-    poller = Timer.periodic(const Duration(seconds: 1), (_) => refresh());
     restoreHistoryAndPending();
   }
 
@@ -743,15 +849,17 @@ class _DownloadHomeState extends State<DownloadHome> {
     }
   }
 
+  bool get _needsDownloadService => tasks.any(
+    (task) =>
+        task.state == 'active' ||
+        task.state == 'waiting' ||
+        ((task.processesHls || task.needsPublicSave) &&
+            task.pendingAction != null),
+  );
+
   Future<void> _syncAndroidBackground() async {
     if (!Platform.isAndroid || _updatingAndroidBackground || !mounted) return;
-    final active = tasks.any(
-      (task) =>
-          task.state == 'active' ||
-          task.state == 'waiting' ||
-          ((task.processesHls || task.needsPublicSave) &&
-              task.pendingAction != null),
-    );
+    final active = _needsDownloadService;
     if (active == _androidBackgroundActive) return;
     _updatingAndroidBackground = true;
     try {
@@ -763,6 +871,9 @@ class _DownloadHomeState extends State<DownloadHome> {
       // The foreground service can start the next time this activity is visible.
     } finally {
       _updatingAndroidBackground = false;
+    }
+    if (_androidBackgroundActive == active && active != _needsDownloadService) {
+      unawaited(_syncAndroidBackground());
     }
   }
 
@@ -792,7 +903,42 @@ class _DownloadHomeState extends State<DownloadHome> {
   }
 
   void _networkChanged() {
-    if (settings.wifiOnly) unawaited(refresh());
+    if (!settings.wifiOnly) return;
+    if (polling) {
+      _refreshAfterNetworkChange = true;
+    } else {
+      unawaited(refresh());
+    }
+  }
+
+  bool get _needsDownloadPolling => tasks.any(
+    (task) =>
+        (task.gid != null &&
+            (task.state == 'waiting' || task.state == 'active')) ||
+        (task.state == 'complete' &&
+            task.pendingAction == null &&
+            ((task.processesHls && !task.hlsPaused) || task.needsPublicSave)),
+  );
+
+  void _scheduleDownloadRefresh() {
+    if (!mounted || restoring || polling) return;
+    final tracking = _needsDownloadPolling;
+    final retry = !_pendingRestored && _retryPendingOnce;
+    if (!tracking && !retry) {
+      poller?.cancel();
+      poller = null;
+      return;
+    }
+    if (poller != null && tracking == _pollerTracksActive) return;
+    poller?.cancel();
+    _pollerTracksActive = tracking;
+    final delay = tracking
+        ? const Duration(seconds: 1)
+        : _pendingRetryAt?.difference(DateTime.now()) ?? Duration.zero;
+    poller = Timer(delay, () {
+      poller = null;
+      unawaited(refresh());
+    });
   }
 
   Future<bool> _applyWifiPolicy(bool allowed) async {
@@ -950,6 +1096,142 @@ class _DownloadHomeState extends State<DownloadHome> {
     return path == null ? null : OfflineHlsVideo.open(_taskFile(task, path));
   }
 
+  Future<List<String>> _torrentFiles(DownloadTask task) async {
+    if (task.relocatedTorrentFiles case final paths?) return paths;
+    if (task._torrentFileEntries case final files?) {
+      return files
+          .map((file) => _taskFile(task, file.path).absolute.path)
+          .toList();
+    }
+    final id = task.gid;
+    if (id == null) return const [];
+    final status = await engine.status(id);
+    return [
+      for (final item in (status['files'] as List? ?? const []))
+        if ((item is Map ? item['path'] : null) case final String path
+            when path.isNotEmpty)
+          _taskFile(task, path).absolute.path,
+    ];
+  }
+
+  Future<void> _refreshCompletedAvailability() async {
+    var changed = false;
+    for (final task in tasks.where(_hasFinalFile).toList()) {
+      final path = _taskFile(task, task.outputPath!).path;
+      final original = task.mp4SourcePath;
+      final missing = !await _completedFileExists(task, path);
+      final fallback =
+          missing &&
+          original != null &&
+          await _completedFileExists(task, _taskFile(task, original).path);
+      if (!mounted) return;
+      if (!tasks.contains(task) ||
+          !_hasFinalFile(task) ||
+          _taskFile(task, task.outputPath!).path != path ||
+          task.mp4SourcePath != original) {
+        continue;
+      }
+      if (task.outputMissing != missing ||
+          task.originalVideoAvailable != fallback) {
+        task.outputMissing = missing;
+        task.originalVideoAvailable = fallback;
+        changed = true;
+      }
+    }
+    if (mounted && changed) setState(() {});
+  }
+
+  Future<void> _storageChanged(List<StorageEntryChange> changes) async {
+    var tasksChanged = false;
+    for (final change in changes) {
+      for (final source in _quickTransferFiles.toList()) {
+        final updated = change.apply(source);
+        if (updated == source) continue;
+        _quickTransferFiles.remove(source);
+        if (updated != null) _quickTransferFiles.add(updated);
+      }
+      try {
+        _videoPositions.relocate(change);
+      } on Exception {
+        _mobileMessage(appText('无法保存播放进度'));
+      }
+      for (final task in tasks.where(_hasFinalFile).toList()) {
+        final output = _taskFile(task, task.outputPath!).absolute.path;
+        final original = task.mp4SourcePath == null
+            ? null
+            : _taskFile(task, task.mp4SourcePath!).absolute.path;
+        final directory = task.downloadDirectory ?? settings.directory;
+        var updated = change.apply(output);
+        final updatedOriginal = original == null
+            ? null
+            : change.apply(original);
+        final updatedDirectory = change.apply(directory);
+        if (task.isTorrent &&
+            (updated != output ||
+                updatedDirectory != directory ||
+                StorageEntryChange(
+                      directory,
+                      null,
+                      folder: true,
+                    ).apply(change.source) ==
+                    null ||
+                task.relocatedTorrentFiles?.any(
+                      (path) => change.apply(path) != path,
+                    ) ==
+                    true)) {
+          try {
+            final files = await _torrentFiles(task);
+            final updatedFiles = [
+              for (final path in files)
+                if (change.apply(path) case final next?) next,
+            ];
+            if (files.length != updatedFiles.length ||
+                files.indexed.any((item) => item.$2 != updatedFiles[item.$1])) {
+              task.relocatedTorrentFiles = updatedFiles;
+              if (task._torrentFileEntries case final entries?) {
+                task._torrentFileEntries = [
+                  for (final file in entries)
+                    if (change.apply(_taskFile(task, file.path).absolute.path)
+                        case final path?)
+                      _TorrentFile(
+                        file.index,
+                        path,
+                        file.length,
+                        file.completed,
+                      ),
+                ];
+              }
+              tasksChanged = true;
+              updated ??= updatedFiles.firstOrNull;
+            }
+          } on Exception {
+            // Keep the known output usable even if the engine no longer lists the other files.
+          }
+        }
+        if (updated != null && updated != output) {
+          task.originalOutputPath ??= output;
+          task.outputPath = updated;
+          if (!task.isTorrent)
+            task.filename = File(updated).uri.pathSegments.last;
+          tasksChanged = true;
+        }
+        if (updatedOriginal != null && updatedOriginal != original) {
+          task.mp4SourcePath = updatedOriginal;
+          tasksChanged = true;
+        }
+        if (change.folder &&
+            updatedDirectory != null &&
+            updatedDirectory != directory) {
+          task.downloadDirectory = updatedDirectory;
+          tasksChanged = true;
+        }
+      }
+    }
+    if (mounted && tasksChanged) setState(() {});
+    if (tasksChanged) await persistHistory();
+    await _refreshCompletedAvailability();
+  }
+
   void _queueHlsDownload(DownloadTask task) {
     if (_hlsJobs.containsKey(task)) return;
     _hlsJobs[task] = _HlsDownloadJob();
@@ -1064,7 +1346,8 @@ class _DownloadHomeState extends State<DownloadHome> {
               formatTransferBytes(progress.bytes),
             ]);
             task.downloadBytesPerSecond = progress.bytesPerSecond;
-            task.remainingDownloadBytes = progress.remainingBytes;
+            task.downloadedBytes = progress.bytes;
+            task.totalDownloadBytes = progress.estimatedTotalBytes;
           });
         },
         onFinalize: () {
@@ -1163,46 +1446,48 @@ class _DownloadHomeState extends State<DownloadHome> {
     }
   }
 
-  Future<void> _castAndroidVideo(DownloadTask task) async {
-    final output = task.outputPath;
-    if (output == null) {
-      _mobileMessage(appText('找不到下载的视频'));
-      return;
-    }
-    await _castLocalVideo(
-      _taskFile(task, output).absolute.path,
-      task.displayName,
-      null,
-      task: task,
-    );
-  }
-
-  Future<void> _castLocalVideo(
+  Future<CastSession?> _castVideo(
     String source,
     String name,
     List<VideoPlaylistItem>? documents, {
     DownloadTask? task,
+    String? positionSource,
   }) async {
     final file = File(source);
     if (file.isAbsolute) {
       final exists = await file.exists().onError<FileSystemException>(
         (_, _) => false,
       );
-      if (!mounted) return;
+      if (!mounted) return null;
       if (!exists) {
         _mobileMessage(appText('找不到下载的视频'));
-        return;
+        return null;
       }
-      task ??= _taskForLocalVideo(source);
     }
-    if (!mounted) return;
-    await showAndroidCast(
+    if (!mounted) return null;
+    CastSession? started;
+    final result = await showAndroidCast(
       context,
       media: source,
       title: name,
-      position: Duration(milliseconds: task?.playbackPositionMs ?? 0),
+      position: Duration(
+        milliseconds:
+            task?.playbackPositionMs ??
+            _resumeVideoPosition(positionSource ?? source),
+      ),
       playlistSession: _newVideoPlaylist(documents: documents),
+      onStarted: () async {
+        started = CastManager.instance.session;
+      },
     );
+    if (result != null) {
+      await _saveLocalVideoPosition(
+        result.media == source ? positionSource ?? source : result.media,
+        result.position.inMilliseconds,
+        result.media == source ? task : null,
+      );
+    }
+    return started;
   }
 
   Future<void> showTaskDiagnostics(DownloadTask task) async {
@@ -1379,6 +1664,7 @@ class _DownloadHomeState extends State<DownloadHome> {
     required bool withFiles,
     bool batch = false,
   }) async {
+    if (batchBusy) return;
     var deleteFiles = withFiles;
     final confirmed = await showDialog<bool>(
       context: context,
@@ -1425,9 +1711,9 @@ class _DownloadHomeState extends State<DownloadHome> {
         ),
       ),
     );
-    if (confirmed != true || !mounted) return;
+    if (confirmed != true || !mounted || batchBusy) return;
     if (batch) {
-      await runTaskBatch(targets, (task) => removeTask(task, deleteFiles));
+      await _removeTaskBatch(targets, deleteFiles);
     } else {
       await removeTask(targets.single, deleteFiles);
     }
@@ -1436,7 +1722,75 @@ class _DownloadHomeState extends State<DownloadHome> {
   bool _canRemoveTask(DownloadTask task) =>
       task.pendingAction == null || _hlsJobs[task]?.transfer.cancelled == false;
 
-  Future<void> removeTask(DownloadTask task, bool deleteFiles) async {
+  Future<void> _removeTaskBatch(
+    List<DownloadTask> targets,
+    bool deleteFiles,
+  ) async {
+    const parallelism = 4;
+    final files = <DownloadTask>[];
+    final videoPackages = <DownloadTask>[];
+    for (final task in targets.toSet()) {
+      final path = task.mp4SourcePath ?? task.outputPath;
+      final usesVideoPackage =
+          _hlsJobs.containsKey(task) ||
+          task.hlsManifestReady ||
+          (deleteFiles && path?.toLowerCase().endsWith('.m3u8') == true);
+      (usesVideoPackage ? videoPackages : files).add(task);
+    }
+
+    Future<void> removeGroups(
+      List<DownloadTask> selected, {
+      required bool concurrent,
+    }) async {
+      for (
+        var start = 0;
+        mounted && start < selected.length;
+        start += parallelism
+      ) {
+        final group = selected.getRange(
+          start,
+          min(start + parallelism, selected.length),
+        );
+        final fileDeletions = <Uri, Future<void>>{};
+        Future<void> remove(DownloadTask task) => removeTask(
+          task,
+          deleteFiles,
+          updateAfter: false,
+          fileDeletions: fileDeletions,
+        );
+        if (concurrent) {
+          await Future.wait(group.map(remove));
+        } else {
+          for (final task in group) {
+            if (!mounted) break;
+            await remove(task);
+          }
+        }
+        await persistHistory();
+      }
+    }
+
+    setState(() => batchBusy = true);
+    try {
+      await removeGroups(files, concurrent: true);
+      // Package records can refer to a shared playlist or companion directory.
+      await removeGroups(videoPackages, concurrent: false);
+    } finally {
+      if (mounted) {
+        setState(() => batchBusy = false);
+        _startQueuedHlsDownloads();
+        unawaited(_syncAndroidBackground());
+        await refresh();
+      }
+    }
+  }
+
+  Future<void> removeTask(
+    DownloadTask task,
+    bool deleteFiles, {
+    bool updateAfter = true,
+    Map<Uri, Future<void>>? fileDeletions,
+  }) async {
     if (!tasks.contains(task) || !_canRemoveTask(task)) return;
     setState(() => task.pendingAction = appText('正在删除...'));
     try {
@@ -1450,7 +1804,9 @@ class _DownloadHomeState extends State<DownloadHome> {
       if (deleteFiles) {
         if (task.outputPath?.isNotEmpty == true) paths.add(task.outputPath!);
         if (task.mp4SourcePath case final original?) paths.add(original);
-        if (task.gid != null && !task.hasDirectVideo) {
+        if (task.relocatedTorrentFiles case final files?) {
+          paths.addAll(files);
+        } else if (task.gid != null && !task.hasDirectVideo) {
           try {
             final status = await engine.status(task.gid!);
             final original = task.originalOutputPath;
@@ -1471,11 +1827,17 @@ class _DownloadHomeState extends State<DownloadHome> {
           }
         }
       }
-      if (task.gid != null &&
+      final gid = task.gid;
+      final deletePartial =
+          deleteFiles &&
+          gid?.startsWith('http-') == true &&
+          task.state != 'complete';
+      if (gid != null &&
           task.hasEngineTask &&
-          !['complete', 'error', 'removed'].contains(task.state)) {
+          (deletePartial ||
+              !['complete', 'error', 'removed'].contains(task.state))) {
         try {
-          await engine.remove(task.gid!);
+          await engine.remove(gid, deletePartial: deletePartial);
         } on DownloadTaskNotFound {
           // Removing an already absent task is successful.
         }
@@ -1484,16 +1846,15 @@ class _DownloadHomeState extends State<DownloadHome> {
       if (deleteFiles) {
         final package = await _offlineVideo(task);
         for (final path in paths) {
-          final file = File(path);
-          final resolved = file.isAbsolute
-              ? file
-              : File(
-                  '${task.downloadDirectory ?? settings.directory}${Platform.pathSeparator}$path',
-                );
+          final resolved = _taskFile(task, path);
           if (resolved.path == package?.manifest.path) continue;
-          if (await resolved.exists()) await resolved.delete();
-          final controlFile = File('${resolved.path}.aria2');
-          if (await controlFile.exists()) await controlFile.delete();
+          for (final file in [resolved, File('${resolved.path}.aria2')]) {
+            final removal = fileDeletions?.putIfAbsent(
+              file.absolute.uri.normalizePath(),
+              () => _deleteTaskFile(file),
+            );
+            await (removal ?? _deleteTaskFile(file));
+          }
         }
         await package?.delete();
       }
@@ -1511,25 +1872,37 @@ class _DownloadHomeState extends State<DownloadHome> {
         }
         await clearHlsTransfer(hlsTransferDirectory(manifest, task.gid!));
       }
-      if (mounted) {
-        setState(() {
-          tasks.remove(task);
-          batchSelection.remove(task);
-          _quickTransferDownloads.remove(task);
-        });
+      void forgetTask() {
+        tasks.remove(task);
+        batchSelection.remove(task);
+        _quickTransferDownloads.remove(task);
       }
-      persistHistory();
+      if (mounted) {
+        setState(forgetTask);
+      } else {
+        forgetTask();
+      }
     } catch (error) {
       if (mounted) {
         setState(() => task.pendingAction = null);
-        persistHistory();
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(appText('删除失败，任务已保留：{0}', [error]))),
         );
       }
     } finally {
-      _startQueuedHlsDownloads();
-      unawaited(_syncAndroidBackground());
+      if (updateAfter) {
+        await persistHistory();
+        _startQueuedHlsDownloads();
+        unawaited(_syncAndroidBackground());
+      }
+    }
+  }
+
+  Future<void> _deleteTaskFile(File file) async {
+    try {
+      await file.delete();
+    } on PathNotFoundException {
+      // The file may not have been created or may already be gone.
     }
   }
 
@@ -1556,14 +1929,57 @@ class _DownloadHomeState extends State<DownloadHome> {
       }
       historyLoaded = true;
       if (mounted) setState(() {});
+      unawaited(_refreshCompletedAvailability());
     } catch (_) {
       historyError = '任务历史读取失败，请检查本地数据文件';
       if (mounted) setState(() {});
     }
     _pendingRestored = await restorePending();
+    if (_pendingRestored) await _restoreCompletedTorrentFiles();
     restoring = false;
     if (historyLoaded) persistHistory();
     await refresh();
+  }
+
+  Future<void> _restoreCompletedTorrentFiles() async {
+    var changed = false;
+    for (final task in tasks.toList()) {
+      final id = task.gid;
+      if (id == null ||
+          !id.startsWith('bt-') ||
+          task.state != 'complete' ||
+          task._torrentFileEntries != null) {
+        continue;
+      }
+      try {
+        final status = await engine.status(id);
+        if (!mounted) return;
+        if (!tasks.contains(task) ||
+            task.gid != id ||
+            task._torrentFileEntries != null)
+          continue;
+        final files = _TorrentFile.readList(status['files']);
+        if (files.isEmpty) continue;
+        final relocated = task.relocatedTorrentFiles;
+        if (relocated != null && relocated.length != files.length) continue;
+        task.downloadDirectory ??= status['dir'] as String?;
+        task._torrentFileEntries = relocated == null
+            ? files
+            : [
+                for (final (index, file) in files.indexed)
+                  _TorrentFile(
+                    file.index,
+                    relocated[index],
+                    file.length,
+                    file.completed,
+                  ),
+              ];
+        changed = true;
+      } on Exception {
+        // An older entry can remain usable through its saved output path.
+      }
+    }
+    if (mounted && changed) setState(() {});
   }
 
   void _restoreCloudFolder(DownloadTask task) {
@@ -1594,6 +2010,7 @@ class _DownloadHomeState extends State<DownloadHome> {
   }
 
   Future<void> persistHistory({bool requireWrite = false}) async {
+    _scheduleDownloadRefresh();
     if (!historyLoaded) {
       if (requireWrite) throw StateError('Download history unavailable');
       return;
@@ -1654,6 +2071,7 @@ class _DownloadHomeState extends State<DownloadHome> {
                 _ => 'HTTP 文件',
               };
         final task = DownloadTask(source, kind)
+          ..recordId = 'engine:$gid'
           ..createdAt = null
           ..gid = gid
           ..state = '${item['status']}'
@@ -1665,19 +2083,23 @@ class _DownloadHomeState extends State<DownloadHome> {
       setState(() {});
       return true;
     } catch (_) {
-      _pendingRetryTicks = 5;
+      _pendingRetryAt = DateTime.now().add(const Duration(seconds: 6));
       return false;
     }
   }
 
   Future<void> refresh() async {
-    if (polling || restoring) return;
+    if (!mounted || polling || restoring) return;
+    poller?.cancel();
+    poller = null;
     polling = true;
     var historyChanged = false;
     var displayChanged = false;
     try {
       historyChanged |= await _applyWifiPolicy(await _wifiAllowsTransfer());
-      if (!_pendingRestored && _pendingRetryTicks-- <= 0) {
+      if (!_pendingRestored &&
+          !(_pendingRetryAt?.isAfter(DateTime.now()) ?? false)) {
+        _retryPendingOnce = false;
         _pendingRestored = await restorePending();
         if (!mounted) return;
         if (_pendingRestored) await persistHistory();
@@ -1710,8 +2132,11 @@ class _DownloadHomeState extends State<DownloadHome> {
           task.progress,
           task.progressDetail,
           task.checkingLocalFiles,
+          task.verifyingSource,
+          task.canSkipSourceVerification,
           task.downloadBytesPerSecond,
-          task.remainingDownloadBytes,
+          task.downloadedBytes,
+          task.totalDownloadBytes,
           task.connections,
         );
         try {
@@ -1742,6 +2167,26 @@ class _DownloadHomeState extends State<DownloadHome> {
           }
           final files = data['files'] as List?;
           final bt = data['bittorrent'] as Map?;
+          if (task.isTorrent) {
+            final entries = _TorrentFile.readList(files);
+            if (entries.isNotEmpty) {
+              final previous =
+                  task._torrentFileEntries ?? const <_TorrentFile>[];
+              final sameFiles = listEquals(
+                previous.map((file) => file.identity).toList(),
+                entries.map((file) => file.identity).toList(),
+              );
+              if (!sameFiles) task._torrentFileRates.clear();
+              historyChanged |= !sameFiles;
+              displayChanged |=
+                  !sameFiles ||
+                  !listEquals(
+                    previous.map((file) => file.completed).toList(),
+                    entries.map((file) => file.completed).toList(),
+                  );
+              task._torrentFileEntries = entries;
+            }
+          }
           final info = bt?['info'] as Map?;
           if (info?['name'] is String) task.filename = info!['name'] as String;
           if (files != null && files.isNotEmpty) {
@@ -1753,8 +2198,17 @@ class _DownloadHomeState extends State<DownloadHome> {
           }
           final total = int.tryParse('${data['totalLength']}') ?? 0;
           final done = int.tryParse('${data['completedLength']}') ?? 0;
+          task.verifyingSource = data['verifyingSource'] == true;
+          task.canSkipSourceVerification = data['canSkipSourceVerification'] == true;
+          if (data['sourceUrl'] case final String source
+              when task.kind == CloudPlatform.quark.label &&
+                  source != task.source) {
+            task.source = source;
+            historyChanged = true;
+          }
           task.checkingLocalFiles = data['checkingLocalFiles'] == true;
-          task.remainingDownloadBytes = total > 0 ? max(0, total - done) : null;
+          task.downloadedBytes = max(0, done);
+          task.totalDownloadBytes = total > 0 ? total : null;
           if (task.checkingLocalFiles) {
             final checked = int.tryParse('${data['checkedLength']}') ?? 0;
             task.progressDetail = total > 0 && data['status'] == 'active'
@@ -1832,7 +2286,14 @@ class _DownloadHomeState extends State<DownloadHome> {
           if (data['configuredConnections'] is int) {
             task.connections = data['configuredConnections'] as int;
           }
-          if (data['activeConnections'] != null) {
+          if (task.verifyingSource) {
+            final checked = int.tryParse('${data['verifiedSourceBytes']}');
+            task.progressDetail = done > 0 && checked != null
+                ? appText('校验进度 {0}%', [
+                    DownloadTask._formatPercent((checked / done).clamp(0.0, 1.0)),
+                  ])
+                : '';
+          } else if (data['activeConnections'] != null) {
             final active = data['activeConnections'];
             final configured = data['configuredConnections'];
             final retries = data['retryCount'];
@@ -1848,14 +2309,34 @@ class _DownloadHomeState extends State<DownloadHome> {
           }
           final integrity = data['integrityStatus'] as String? ?? '';
           if (integrity.isNotEmpty) task.progressDetail += ' · $integrity';
-          if (task.state == 'active' && !task.checkingLocalFiles) {
+          if (task.state == 'active' &&
+              !task.checkingLocalFiles &&
+              !task.verifyingSource) {
             final instantRate = int.tryParse('${data['downloadSpeed']}') ?? 0;
             final received = data['receivedBytes'];
+            final elapsed = _downloadClock.elapsed;
             task.downloadBytesPerSecond = task._downloadRate.sample(
               received is int ? received : done,
-              _downloadClock.elapsed,
+              elapsed,
               initialRate: instantRate,
             );
+            if (task._torrentFileEntries case final entries?
+                when entries.length > 1) {
+              // BT reports received bytes for the torrent and verified bytes per file.
+              for (final file in entries) {
+                if (file.isComplete) {
+                  task._torrentFileRates.remove(file.index);
+                  continue;
+                }
+                final rate = task._torrentFileRates.putIfAbsent(
+                  file.index,
+                  DownloadRate.new,
+                );
+                final previous = rate.bytesPerSecond;
+                displayChanged |=
+                    rate.sample(file.completed, elapsed) != previous;
+              }
+            }
             if (task.gid!.startsWith('http-')) {
               task.speedSamples.add(instantRate);
               if (task.speedSamples.length > 30) task.speedSamples.removeAt(0);
@@ -1896,8 +2377,11 @@ class _DownloadHomeState extends State<DownloadHome> {
               task.progress,
               task.progressDetail,
               task.checkingLocalFiles,
+              task.verifyingSource,
+              task.canSkipSourceVerification,
               task.downloadBytesPerSecond,
-              task.remainingDownloadBytes,
+              task.downloadedBytes,
+              task.totalDownloadBytes,
               task.connections,
             );
         if (before !=
@@ -1950,6 +2434,12 @@ class _DownloadHomeState extends State<DownloadHome> {
     } finally {
       polling = false;
       unawaited(_syncAndroidBackground());
+      if (_refreshAfterNetworkChange) {
+        _refreshAfterNetworkChange = false;
+        unawaited(refresh());
+      } else {
+        _scheduleDownloadRefresh();
+      }
     }
   }
 
@@ -2097,6 +2587,7 @@ class _DownloadHomeState extends State<DownloadHome> {
             connections: task.connections!,
             title: task.filename ?? 'B 站视频',
             audio: task.bilibiliAudio,
+            audioBackups: task.bilibiliAudioBackups,
           );
         } else if (Uri.tryParse(task.source)?.scheme == 'magnet') {
           final selection =
@@ -2144,8 +2635,12 @@ class _DownloadHomeState extends State<DownloadHome> {
     if (mounted) setState(() {});
   }
 
-  bool showsTaskPlayback(DownloadTask task) {
+  bool showsTaskPlayback(DownloadTask task, [_TorrentFile? file]) {
     if (!Platform.isWindows && !Platform.isAndroid) return false;
+    if (file != null) {
+      return isPlaylistVideo(file.name) &&
+          (file.isComplete || !file.name.toLowerCase().endsWith('.m3u8'));
+    }
     if (_hlsJobs[task]?.transfer.canPreview == true) return true;
     final name =
         task.outputPath ??
@@ -2171,16 +2666,175 @@ class _DownloadHomeState extends State<DownloadHome> {
           _hlsJobs[task]?.transfer.canPreview == true) &&
       !_startingPlayback.contains(task);
 
+  bool _canPlayTorrentFile(DownloadTask task, _TorrentFile file) =>
+      _canPlayTask(task) && (file.isComplete || task.state == 'active');
+
+  _TorrentFile? _currentTorrentFile(DownloadTask task, int index) => task
+      ._torrentFileEntries
+      ?.where((file) => file.index == index)
+      .firstOrNull;
+
+  Future<String> _torrentVideoSource(
+    DownloadTask task,
+    _TorrentFile file,
+  ) async {
+    final current = _currentTorrentFile(task, file.index);
+    if (current == null) {
+      throw FormatException(appText('找不到下载的视频'));
+    }
+    if (current.isComplete) {
+      final path = _taskFile(task, current.path).path;
+      if (await _completedFileExists(task, path)) return path;
+      throw FormatException(appText('找不到下载的视频'));
+    }
+    final id = task.gid;
+    if (task.state == 'active' && id != null) {
+      final wait = Stopwatch()..start();
+      // Selected files can be listed before the torrent handle is ready.
+      while (mounted &&
+          tasks.contains(task) &&
+          task.gid == id &&
+          task.state == 'active') {
+        if (task.totalDownloadBytes != null) {
+          return (await engine.btPreviewUri(
+            id,
+            current.index,
+            current.name,
+          )).toString();
+        }
+        if (wait.elapsed >= const Duration(seconds: 15)) break;
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
+      if (_currentTorrentFile(task, file.index)?.isComplete == true) {
+        return _torrentVideoSource(task, file);
+      }
+    }
+    throw FormatException(appText('视频分片尚未就绪'));
+  }
+
+  List<VideoPlaylistItem> _torrentPlaylist(DownloadTask task) => [
+    for (final file in task._torrentFileEntries ?? const <_TorrentFile>[])
+      if (file.isComplete && isPlaylistVideo(file.name))
+        (path: _taskFile(task, file.path).path, name: file.name),
+  ];
+
+  Future<void> _openTorrentVideo(
+    DownloadTask task,
+    _TorrentFile file, {
+    bool cast = false,
+  }) async {
+    if (!_canPlayTorrentFile(task, file) || !_startingPlayback.add(task))
+      return;
+    setState(() {});
+    bool canContinue() =>
+        mounted &&
+        tasks.contains(task) &&
+        _currentTorrentFile(task, file.index) != null;
+    try {
+      final source = await _torrentVideoSource(task, file);
+      if (!canContinue()) return;
+      final path = _taskFile(task, file.path).path;
+      final local = File(source).isAbsolute;
+      final documents = local ? _torrentPlaylist(task) : null;
+      if (cast) {
+        await _castVideo(
+          source,
+          file.name,
+          documents,
+          positionSource: local ? null : path,
+        );
+      } else {
+        await _playVideo(
+          source,
+          file.name,
+          position: _resumeVideoPosition(path),
+          canContinue: canContinue,
+          documents: documents,
+          positionSource: local ? null : path,
+          completedPath: () {
+            final current = _currentTorrentFile(task, file.index);
+            return current?.isComplete == true
+                ? _taskFile(task, current!.path).path
+                : null;
+          },
+        );
+      }
+    } catch (error) {
+      if (canContinue()) _mobileMessage(appText('无法开始播放：{0}', [error]));
+    } finally {
+      _startingPlayback.remove(task);
+      if (mounted) setState(() {});
+    }
+  }
+
   final _startingPlayback = <DownloadTask>{};
 
   DownloadTask? _taskForLocalVideo(String path) {
-    final key = videoPathKey(path);
+    final key = _videoPositionKey(path);
     return tasks
         .where(_hasFinalFile)
         .where(
-          (task) => videoPathKey(_taskFile(task, task.outputPath!).path) == key,
+          (task) => [
+            _taskFile(task, task.outputPath!).path,
+            if (task.mp4SourcePath case final original?)
+              _taskFile(task, original).path,
+          ].any((path) => videoPathKey(path) == key),
         )
         .firstOrNull;
+  }
+
+  String _videoPositionKey(String path) => videoPathKey(
+    primaryDocumentPath(path, AndroidStorage.publicDownloads) ?? path,
+  );
+
+  int _resumeVideoPosition(String path) =>
+      _taskForLocalVideo(path)?.playbackPositionMs ??
+      _videoPositions.read(_videoPositionKey(path));
+
+  Future<void> _saveLocalVideoPosition(
+    String path,
+    int position, [
+    DownloadTask? task,
+  ]) async {
+    final matched = task ?? _taskForLocalVideo(path);
+    if (matched != null) {
+      await _saveVideoPosition(matched, position);
+    } else if (File(path).isAbsolute ||
+        Uri.tryParse(path)?.scheme == 'content') {
+      try {
+        _videoPositions.save(_videoPositionKey(path), position);
+      } on Exception {
+        _mobileMessage(appText('无法保存播放进度'));
+      }
+    }
+  }
+
+  Map<String, String> _convertedVideoPaths() => {
+    for (final task in tasks.where(_hasFinalFile))
+      if (task.mp4SourcePath case final original?)
+        _taskFile(task, original).path: _taskFile(task, task.outputPath!).path,
+  };
+
+  Future<String> _completedVideoPath(DownloadTask task) async {
+    final output = _taskFile(task, task.outputPath!).path;
+    if (await _completedFileExists(task, output)) return output;
+    if (task.mp4SourcePath case final original?) {
+      final file = _taskFile(task, original);
+      if (await _completedFileExists(task, file.path)) return file.path;
+    }
+    throw FormatException(appText('找不到下载文件，可能已移动或删除'));
+  }
+
+  Future<bool> _completedFileExists(DownloadTask task, String path) async {
+    final file = File(path);
+    try {
+      if (task.hlsManifestReady && path.toLowerCase().endsWith('.m3u8')) {
+        return await OfflineHlsVideo.open(file) != null;
+      }
+      return await file.exists();
+    } on FileSystemException {
+      return false;
+    }
   }
 
   Future<void> _saveVideoPosition(DownloadTask? task, int position) async {
@@ -2199,15 +2853,17 @@ class _DownloadHomeState extends State<DownloadHome> {
   }) => VideoPlaylistSession(
     documents: documents,
     playbackUrl: playbackUrl,
-    resumePosition: (path) => _taskForLocalVideo(path)?.playbackPositionMs ?? 0,
+    preferredPaths: _convertedVideoPaths,
+    resumePosition: _resumeVideoPosition,
     savePosition: (path, value) =>
-        unawaited(_saveVideoPosition(_taskForLocalVideo(path), value)),
+        unawaited(_saveLocalVideoPosition(path, value)),
   );
 
   Future<void> playTask(
     DownloadTask task, {
     bool Function()? stillRequested,
     bool startOver = false,
+    bool cast = false,
   }) async {
     final hlsJob = _hlsJobs[task];
     bool canContinue() =>
@@ -2230,8 +2886,7 @@ class _DownloadHomeState extends State<DownloadHome> {
           if (!canContinue()) return;
           if (!_hasFinalFile(task)) throw FormatException(appText('视频分片尚未就绪'));
         }
-        media =
-            hlsPreview?.toString() ?? _taskFile(task, task.outputPath!).path;
+        media = hlsPreview?.toString() ?? await _completedVideoPath(task);
       } else {
         if (task.state == 'paused' || task.state == 'error') {
           await toggleTask(task);
@@ -2254,22 +2909,31 @@ class _DownloadHomeState extends State<DownloadHome> {
         }
         if (!canContinue() || task.pendingAction != null) return;
         media = _hasFinalFile(task)
-            ? _taskFile(task, task.outputPath!).path
+            ? await _completedVideoPath(task)
             : (await engine.previewUri(task.gid!)).toString();
       }
       if (!canContinue() || (hlsJob == null && task.pendingAction != null)) {
         return;
       }
-      castUsingPreview = await _playVideo(
-        media,
-        task.filename ?? appText('视频播放'),
-        position: startOver ? 0 : task.playbackPositionMs,
-        canContinue: canContinue,
-        playingTask: task,
-        hlsPreview: hlsPreview,
-        completedPath: () =>
-            _hasFinalFile(task) ? _taskFile(task, task.outputPath!).path : null,
-      );
+      if (cast) {
+        castUsingPreview = await _castVideo(
+          media,
+          task.displayName,
+          null,
+          task: task,
+        );
+      } else {
+        castUsingPreview = await _playVideo(
+          media,
+          task.filename ?? appText('视频播放'),
+          position: startOver ? 0 : task.playbackPositionMs,
+          canContinue: canContinue,
+          playingTask: task,
+          hlsPreview: hlsPreview,
+          completedPath: () =>
+              _hasFinalFile(task) ? _taskFile(task, task.outputPath!).path : null,
+        );
+      }
     } catch (error) {
       if (canContinue()) _mobileMessage(appText('无法开始播放：{0}', [error]));
     } finally {
@@ -2295,8 +2959,10 @@ class _DownloadHomeState extends State<DownloadHome> {
     Uri? hlsPreview,
     String? Function()? completedPath,
     List<VideoPlaylistItem>? documents,
+    String? positionSource,
   }) async {
     int? playlistId;
+    final initialMedia = media;
     final localServers = <String, CastServer>{};
     Future<String?> playbackUrl(String path) async {
       final file = File(path);
@@ -2349,9 +3015,7 @@ class _DownloadHomeState extends State<DownloadHome> {
           final changed = videoPathKey(source) != videoPathKey(media);
           media = source;
           if (changed) {
-            playingTask = File(source).isAbsolute
-                ? _taskForLocalVideo(source)
-                : null;
+            playingTask = _taskForLocalVideo(source);
             title =
                 documents
                     ?.where((item) => item.path == source)
@@ -2361,7 +3025,11 @@ class _DownloadHomeState extends State<DownloadHome> {
           }
         }
         position = playback['positionMs'] as int;
-        await _saveVideoPosition(playingTask, position);
+        await _saveLocalVideoPosition(
+          media == initialMedia ? positionSource ?? media : media,
+          position,
+          playingTask,
+        );
         if (!mounted || playback['cast'] != true || !canContinue()) break;
 
         final usesHlsPreview = media == hlsPreview?.toString();
@@ -2387,12 +3055,14 @@ class _DownloadHomeState extends State<DownloadHome> {
           if (media != resume.media) {
             media = resume.media;
             title = resume.title;
-            playingTask = File(media).isAbsolute
-                ? _taskForLocalVideo(media)
-                : null;
+            playingTask = _taskForLocalVideo(media);
           }
           position = resume.position.inMilliseconds;
-          await _saveVideoPosition(playingTask, position);
+          await _saveLocalVideoPosition(
+            media == initialMedia ? positionSource ?? media : media,
+            position,
+            playingTask,
+          );
         }
         if (!File(media).isAbsolute) {
           media = completedPath?.call() ?? media;
@@ -2419,8 +3089,8 @@ class _DownloadHomeState extends State<DownloadHome> {
     }
   }
 
-  Future<void> _openTaskFolder(DownloadTask task) async {
-    final path = task.outputPath;
+  Future<void> _openTaskFolder(DownloadTask task, [_TorrentFile? entry]) async {
+    final path = entry?.path ?? task.outputPath;
     if (path == null || path.isEmpty) return;
     final folder = _taskFile(task, path).absolute.parent;
     if (!await folder.exists().onError<FileSystemException>((_, _) => false)) {
@@ -2456,20 +3126,24 @@ class _DownloadHomeState extends State<DownloadHome> {
           selectFolder: false,
           onOpenFile: _openDownloadFile,
           onPlayVideo: _playLocalVideo,
-          onCastVideo: _castLocalVideo,
+          onCastVideo: _castVideo,
           onAddToQuickTransfer: _addStorageFilesToQuickTransfer,
+          onStorageChanged: _storageChanged,
           isInUse: _storageEntryInUse,
         ),
       ),
     );
   }
 
-  Future<void> _showTaskFileDetails(DownloadTask task) async {
-    final path = task.outputPath;
+  Future<void> _showTaskFileDetails(
+    DownloadTask task, [
+    _TorrentFile? entry,
+  ]) async {
+    final path = entry?.path ?? task.outputPath;
     if (path == null || path.isEmpty) return;
     final file = _taskFile(task, path).absolute;
     final stat = await file.stat();
-    final package = task.mp4SourcePath == null
+    final package = entry == null && task.mp4SourcePath == null
         ? await _offlineVideo(task)
         : null;
     final size = package == null ? stat.size : await package.size();
@@ -2499,8 +3173,9 @@ class _DownloadHomeState extends State<DownloadHome> {
           publicStorage: lastLocation?.publicStorage ?? _usePublicDownloads,
           publicDirectory: publicPath == null ? null : Directory(publicPath),
           onPlayVideo: _playLocalVideo,
-          onCastVideo: _castLocalVideo,
+          onCastVideo: _castVideo,
           onAddToQuickTransfer: _addStorageFilesToQuickTransfer,
+          onStorageChanged: _storageChanged,
           isInUse: _storageEntryInUse,
           videoOnly: true,
           onBrowseOtherVideos: _browseOtherVideos,
@@ -2519,7 +3194,7 @@ class _DownloadHomeState extends State<DownloadHome> {
     String name,
     List<VideoPlaylistItem>? documents,
   ) async {
-    final task = File(source).isAbsolute ? _taskForLocalVideo(source) : null;
+    final task = _taskForLocalVideo(source);
     if (task != null) {
       await playTask(task);
       return;
@@ -2528,7 +3203,7 @@ class _DownloadHomeState extends State<DownloadHome> {
       await _playVideo(
         source,
         name,
-        position: 0,
+        position: _resumeVideoPosition(source),
         canContinue: () => mounted,
         documents:
             documents ??
@@ -2668,8 +3343,9 @@ class _DownloadHomeState extends State<DownloadHome> {
                   : Directory(publicPath),
               onOpenFile: _openDownloadFile,
               onPlayVideo: _playLocalVideo,
-              onCastVideo: _castLocalVideo,
+              onCastVideo: _castVideo,
               onAddToQuickTransfer: _addStorageFilesToQuickTransfer,
+              onStorageChanged: _storageChanged,
               isInUse: _storageEntryInUse,
             ),
           ),
@@ -2683,7 +3359,7 @@ class _DownloadHomeState extends State<DownloadHome> {
     );
   }
 
-  Future<int?> _chooseDownloadCount(String title, int value, int maximum) =>
+  Future<int?> _chooseDownloadCount(String title, int value, List<int> choices) =>
       showModalBottomSheet<int>(
         context: context,
         showDragHandle: true,
@@ -2702,9 +3378,9 @@ class _DownloadHomeState extends State<DownloadHome> {
               ),
               Expanded(
                 child: ListView.builder(
-                  itemCount: maximum,
+                  itemCount: choices.length,
                   itemBuilder: (context, index) {
-                    final count = index + 1;
+                    final count = choices[index];
                     return ListTile(
                       title: Text(count.toString()),
                       selected: count == value,
@@ -2859,7 +3535,7 @@ class _DownloadHomeState extends State<DownloadHome> {
           final count = await _chooseDownloadCount(
             appText('下载线程数'),
             settings.connections,
-            32,
+            DownloadSettings.connectionChoices(settings.connections),
           );
           if (mounted && count != null) {
             await _saveDownloadSettings(settings.copyWith(connections: count));
@@ -2893,7 +3569,7 @@ class _DownloadHomeState extends State<DownloadHome> {
                 final count = await _chooseDownloadCount(
                   appText('最大同时下载任务数'),
                   settings.taskLimit,
-                  16,
+                  List.generate(DownloadSettings.maxTaskLimit, (index) => index + 1),
                 );
                 if (mounted && count != null) {
                   await _saveDownloadSettings(
@@ -2988,6 +3664,9 @@ class _DownloadHomeState extends State<DownloadHome> {
     final download = DownloadTask(selection.url.toString(), kind)
       ..filename = selection.title
       ..bilibiliAudio = selection.audioUrl?.toString()
+      ..bilibiliAudioBackups = selection.audioBackups
+          .map((url) => url.toString())
+          .toList()
       ..downloadDirectory = directory
       ..connections = connections;
     setState(() {
@@ -3310,7 +3989,7 @@ class _DownloadHomeState extends State<DownloadHome> {
                           menuMaxHeight: 320,
                           isDense: true,
                           items: [
-                            for (var count = 1; count <= 32; count++)
+                            for (final count in DownloadSettings.connectionChoices(connections))
                               DropdownMenuItem(
                                 value: count,
                                 child: Text(appText('{0} 条', [count])),
@@ -3614,6 +4293,7 @@ class _DownloadHomeState extends State<DownloadHome> {
           shareSource: Uri.https('pan.quark.cn', '/s/${share.id}').toString(),
           directory: task.downloadDirectory,
           connections: task.connections,
+          matchUnfinished: true,
         );
         continue;
       }
@@ -3650,10 +4330,20 @@ class _DownloadHomeState extends State<DownloadHome> {
     required String shareSource,
     String? directory,
     int? connections,
+    bool matchUnfinished = false,
   }) async {
     if (!await _requireDownloadNetwork() || !mounted) return;
+    if (platform == CloudPlatform.quark && selection.passcode.isNotEmpty) {
+      if (selection.session case final session?) {
+        _quarkSharePasscodes[session.id] = selection.passcode;
+      }
+    }
+    final files = matchUnfinished && selection.session != null
+        ? await _resumeMatchingQuarkFiles(selection, shareSource)
+        : selection.files;
+    if (files == null || !mounted) return;
     final baseDirectory = directory ?? _workingDownloadDirectory;
-    for (final item in selection.files) {
+    for (final item in files) {
       if (!mounted) return;
       final file = item.entry;
       final download = DownloadTask(shareSource, platform.label)
@@ -3768,12 +4458,427 @@ class _DownloadHomeState extends State<DownloadHome> {
     _ => appText('暂停'),
   };
 
-  Future<void> toggleTask(DownloadTask task, {bool refreshAfter = true}) async {
+  bool _canRecoverQuarkTask(DownloadTask task) =>
+      task.kind == CloudPlatform.quark.label &&
+      task.gid?.startsWith('http-') == true &&
+      (task.state == 'error' || task.state == 'paused') &&
+      CloudShare.parse(task.source)?.platform == CloudPlatform.quark;
+
+  Future<String?> _askQuarkPasscode() {
+    var input = '';
+    return showDialog<String>(
+      context: context,
+      useRootNavigator: false,
+      builder: (context) => AlertDialog(
+        title: Text(appText('输入夸克提取码')),
+        content: TextField(
+          autofocus: true,
+          obscureText: true,
+          decoration: InputDecoration(labelText: appText('提取码')),
+          onChanged: (value) => input = value.trim(),
+          onSubmitted: (_) => Navigator.pop(context, input),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: Text(appText('取消')),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, input),
+            child: Text(appText('继续')),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<QuarkRecoveryIndex?> _openQuarkRecoveryShare(CloudShare share) async {
+    final cookie = await QuarkLoginPlatform(engine).previewCookie();
+    if (!mounted) return null;
+    final client = QuarkShareClient(cookie: cookie);
+    var passcode = _quarkSharePasscodes[share.id] ?? share.passcode ?? '';
+    var opened = false;
+    try {
+      QuarkShareSession session;
+      try {
+        session = await client.open(share, passcode: passcode);
+      } on QuarkShareException catch (error) {
+        if (!requiresQuarkSharePasscode(error)) rethrow;
+        if (!mounted) return null;
+        final entered = await _askQuarkPasscode();
+        if (entered == null || entered.isEmpty || !mounted) return null;
+        passcode = entered;
+        session = await client.open(share, passcode: passcode);
+      }
+      if (passcode.isNotEmpty) _quarkSharePasscodes[share.id] = passcode;
+      opened = true;
+      return QuarkRecoveryIndex(client, session);
+    } finally {
+      if (!opened) client.close();
+    }
+  }
+
+  Future<void> _recoverQuarkTask(
+    DownloadTask task, {
+    QuarkRecoveryBatch? batch,
+  }) async {
+    if (!_canRecoverQuarkTask(task) ||
+        task.pendingAction != null ||
+        !await _resumeDownloadAllowed(task) ||
+        !mounted ||
+        !tasks.contains(task) ||
+        task.pendingAction != null) {
+      return;
+    }
+    final recovery = batch ?? QuarkRecoveryBatch(_openQuarkRecoveryShare);
+    final previousState = task.state;
+    final previousError = task.errorMessage;
+    setState(() => task.pendingAction = appText('正在刷新凭证…'));
+    try {
+      final gid = task.gid!;
+      final info = await engine.quarkRecoveryInfo(gid);
+      if (!mounted || !tasks.contains(task)) return;
+      final share = CloudShare.parse(info.source)!;
+      final index = await recovery.open(share);
+      if (index == null || !mounted || !tasks.contains(task)) return;
+      final file = await index.find(info.id, directory: info.directory);
+      if (!mounted || !tasks.contains(task)) return;
+      if (file == null) {
+        await engine.markQuarkShareFileMissing(gid, info.revision);
+        recovery.missing++;
+        if (mounted) setState(() => task.errorMessage = quarkMissingSource);
+      } else {
+        if (file.token.isEmpty) {
+          throw QuarkShareException(appText('该文件暂无下载凭证'));
+        }
+        await _submitQuarkRecovery(
+          task,
+          gid,
+          info.revision,
+          info.source,
+          index.session,
+          file,
+        );
+        recovery.resumed++;
+      }
+    } catch (error) {
+      recovery.failed++;
+      recovery.lastError = error.toString();
+      if (batch == null && mounted) {
+        _mobileMessage(appText('操作失败：{0}', [error]));
+      }
+    } finally {
+      if (batch == null) await recovery.close();
+      if (mounted) {
+        setState(() => task.pendingAction = null);
+        if (previousState != task.state || previousError != task.errorMessage) {
+          unawaited(persistHistory());
+        }
+        if (batch == null) await refresh();
+      }
+    }
+  }
+
+  Future<void> _submitQuarkRecovery(
+    DownloadTask task,
+    String gid,
+    int revision,
+    String source,
+    QuarkShareSession session,
+    QuarkShareEntry file, {
+    bool skipContentVerification = false,
+  }) async {
+    await engine.recoverQuarkShareFile(
+      gid,
+      revision,
+      source,
+      session,
+      file,
+      skipContentVerification: skipContentVerification,
+    );
+    _showQuarkQueued(task, gid);
+  }
+
+  void _showQuarkQueued(DownloadTask task, String gid) {
+    if (!mounted || !tasks.contains(task) || task.gid != gid) return;
+    setState(() {
+      task.state = 'waiting';
+      task.errorMessage = null;
+      task.pausedForWifi = false;
+      task.verifyingSource = false;
+      task.canSkipSourceVerification = false;
+      task.progressDetail = '';
+      task._resetDownloadRate();
+    });
+  }
+
+  Future<bool> _confirmQuarkDirectResume(int count) async =>
+      await showDialog<bool>(
+        context: context,
+        useRootNavigator: false,
+        builder: (context) => AlertDialog(
+          title: Text(appText('直接续传 {0} 项', [count])),
+          content: Text(appText('直接续传会保留已下载的数据。新旧文件需为同一版本，否则下载完成后可能无法播放。')),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: Text(appText('取消')),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(appText('直接续传')),
+            ),
+          ],
+        ),
+      ) ==
+      true;
+
+  Future<List<_QuarkTaskSnapshot>> _quarkRecoverySnapshots(
+    Iterable<DownloadTask> candidates,
+  ) async {
+    final snapshots = <_QuarkTaskSnapshot>[];
+    for (final task in candidates.toList(growable: false)) {
+      if (!mounted) break;
+      if (!tasks.contains(task) ||
+          !_canRecoverQuarkTask(task) ||
+          task.pendingAction != null)
+        continue;
+      final gid = task.gid!;
+      try {
+        snapshots.add((
+          task: task,
+          gid: gid,
+          info: await engine.quarkRecoveryInfo(gid),
+        ));
+      } catch (_) {
+        // The task can disappear or change state while the match is being prepared.
+        continue;
+      }
+    }
+    return snapshots;
+  }
+
+  Map<String, QuarkReplacementMatch> _matchQuarkSnapshots(
+    List<_QuarkTaskSnapshot> snapshots,
+    List<QuarkShareEntry> files,
+  ) => matchQuarkReplacementFiles([
+    for (final snapshot in snapshots)
+      (
+        gid: snapshot.gid,
+        id: snapshot.info.id,
+        name: snapshot.info.name ?? snapshot.task.displayName,
+        size: snapshot.info.size,
+      ),
+  ], files);
+
+  Future<int> _queueQuarkReplacements(
+    List<_QuarkTaskSnapshot> snapshots,
+    Map<String, QuarkReplacementMatch> matches,
+    Set<String> checked,
+    String source,
+    QuarkShareSession session, {
+    bool skipContentVerification = false,
+  }) async {
+    var queued = 0;
+    for (final (:task, :gid, :info) in snapshots) {
+      if (!mounted) break;
+      final file = matches[gid]?.file;
+      if (!checked.contains(gid) ||
+          file == null ||
+          !tasks.contains(task) ||
+          task.gid != gid ||
+          task.pendingAction != null)
+        continue;
+      task.pendingAction = appText('正在继续…');
+      try {
+        await _submitQuarkRecovery(
+          task,
+          gid,
+          info.revision,
+          source,
+          session,
+          file,
+          skipContentVerification: skipContentVerification,
+        );
+        queued++;
+      } catch (_) {
+        continue;
+      } finally {
+        task.pendingAction = null;
+      }
+    }
+    if (mounted && queued > 0) unawaited(persistHistory());
+    return queued;
+  }
+
+  void _reportQuarkBatch(int queued, int matched, int selected, {required bool direct}) {
+    _mobileMessage(appText(
+      direct
+          ? '已排队直接续传 {0} 项，待处理 {1} 项，提交失败 {2} 项'
+          : '已排队校验续传 {0} 项，待处理 {1} 项，提交失败 {2} 项',
+      [queued, matched - selected, selected - queued],
+    ));
+  }
+
+  Future<List<QuarkDownloadFile>?> _resumeMatchingQuarkFiles(
+    QuarkSelection selection,
+    String source,
+  ) async {
+    final snapshots = await _quarkRecoverySnapshots(tasks);
+    if (!mounted) return null;
+    if (snapshots.isEmpty) return selection.files;
+    final matches = _matchQuarkSnapshots(
+      snapshots,
+      selection.files.map((item) => item.entry).toList(),
+    );
+    final claims = <String, int>{};
+    for (final match in matches.values) {
+      if (match.file case final file?) {
+        claims.update(file.id, (count) => count + 1, ifAbsent: () => 1);
+      }
+    }
+    final rows = <_QuarkMatchRow>[];
+    final matchedFiles = <String>{};
+    for (final (:task, :gid, info: _) in snapshots) {
+      final match = matches[gid];
+      if (match == null) continue;
+      if (match.file case final file? when claims[file.id] == 1) {
+        rows.add((
+          gid: gid,
+          name: task.displayName,
+          file: file,
+          sameId: match.kind == QuarkReplacementKind.fileId,
+        ));
+        matchedFiles.add(file.id);
+      }
+    }
+    if (rows.isEmpty) return selection.files;
+
+    final newFiles = selection.files
+        .where((item) => !matchedFiles.contains(item.entry.id))
+        .toList();
+    final choice = await _confirmQuarkSourceBatch(
+      rows,
+      newCount: newFiles.length,
+    );
+    if (choice == null || !mounted) return null;
+    final (:ids, :direct) = choice;
+    if (direct && !await _confirmQuarkDirectResume(ids.length)) return null;
+    final queued = await _queueQuarkReplacements(
+      snapshots,
+      matches,
+      ids,
+      source,
+      selection.session!,
+      skipContentVerification: direct,
+    );
+    if (!mounted) return null;
+    if (ids.isNotEmpty) {
+      _reportQuarkBatch(queued, rows.length, ids.length, direct: direct);
+      await refresh();
+    }
+    return newFiles;
+  }
+
+  Future<({Set<String> ids, bool direct})?> _confirmQuarkSourceBatch(
+    List<_QuarkMatchRow> rows, {
+    required int newCount,
+  }) {
+    final checked = rows.map((row) => row.gid).toSet();
+    return showDialog<({Set<String> ids, bool direct})>(
+      context: context,
+      useRootNavigator: false,
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) => AlertDialog(
+          title: Text(appText('匹配到未完成任务')),
+          content: SizedBox(
+            width: 480,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  appText('替换 {0} 项，新增 {1} 项', [checked.length, newCount]),
+                ),
+                Text(appText('取消勾选会跳过该匹配文件。')),
+                const SizedBox(height: 8),
+                Flexible(
+                  child: SizedBox(
+                    height: min(360.0, rows.length * 64.0),
+                    child: ListView.builder(
+                      itemCount: rows.length,
+                      itemBuilder: (_, index) {
+                        final row = rows[index];
+                        final message = appText(
+                          row.sameId ? '文件 ID 一致' : '文件名和大小一致',
+                        );
+                        final replacement = row.file.name;
+                        final title = Text(
+                          row.name,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        );
+                        final subtitle = Text(
+                          replacement == row.name ? message : '$message\n$replacement',
+                        );
+                        return CheckboxListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          controlAffinity: ListTileControlAffinity.leading,
+                          title: title,
+                          subtitle: subtitle,
+                          value: checked.contains(row.gid),
+                          onChanged: (value) => update(() {
+                            if (value == true) {
+                              checked.add(row.gid);
+                            } else {
+                              checked.remove(row.gid);
+                            }
+                          }),
+                        );
+                      },
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: Text(appText('取消')),
+            ),
+            TextButton(
+              onPressed: checked.isEmpty
+                  ? null
+                  : () => Navigator.pop(context, (ids: checked, direct: true)),
+              child: Text(appText('直接续传')),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, (ids: checked, direct: false)),
+              child: Text(appText('继续下载')),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> toggleTask(
+    DownloadTask task, {
+    bool refreshAfter = true,
+    QuarkRecoveryBatch? quarkRecovery,
+  }) async {
     if (_canToggleHls(task)) {
       await _toggleHlsTask(task);
       return;
     }
     if (!canToggleTask(task) || task.pendingAction != null) return;
+    if (_canRecoverQuarkTask(task) &&
+        shouldRefreshQuarkShare(task.errorMessage)) {
+      await _recoverQuarkTask(task, batch: quarkRecovery);
+      return;
+    }
     final resuming = task.state == 'paused' || task.state == 'error';
     if (resuming &&
         (!await _resumeDownloadAllowed(task) ||
@@ -3863,6 +4968,64 @@ class _DownloadHomeState extends State<DownloadHome> {
     }
   }
 
+  Future<void> _runDownloadBatch(
+    List<DownloadTask> targets,
+    bool running,
+  ) async {
+    final recovery = QuarkRecoveryBatch(_openQuarkRecoveryShare);
+    try {
+      await runTaskBatch(targets, (task) async {
+        if (canSetTaskRunning(task, running)) {
+          await toggleTask(task, refreshAfter: false, quarkRecovery: recovery);
+        }
+      });
+    } finally {
+      await recovery.close();
+    }
+    if (mounted && recovery.resumed + recovery.missing + recovery.failed > 0) {
+      _mobileMessage(
+        appText('已加入续传 {0} 项，原文件失效 {1} 项，刷新失败 {2} 项', [
+              recovery.resumed,
+              recovery.missing,
+              recovery.failed,
+            ]) +
+            (recovery.lastError == null ? '' : '\n${recovery.lastError}'),
+      );
+    }
+  }
+
+  bool _canSkipQuarkVerification(DownloadTask task) =>
+      task.canSkipSourceVerification &&
+      task.pendingAction == null &&
+      (task.state == 'waiting' || task.state == 'active');
+
+  Future<void> _skipQuarkVerification(List<DownloadTask> targets) async {
+    if (batchBusy || !await _requireDownloadNetwork() || !mounted) return;
+    final selected = targets.where(_canSkipQuarkVerification).toList();
+    if (selected.isEmpty || !await _confirmQuarkDirectResume(selected.length)) return;
+    if (!mounted || batchBusy) return;
+    var queued = 0;
+    await runTaskBatch(selected, (task) async {
+      final gid = task.gid;
+      if (gid == null || !_canSkipQuarkVerification(task)) return;
+      task.pendingAction = appText('正在继续…');
+      try {
+        if (await engine.skipQuarkSourceVerification(gid)) {
+          _showQuarkQueued(task, gid);
+          queued++;
+        }
+      } catch (error) {
+        if (selected.length == 1) _mobileMessage(appText('操作失败：{0}', [error]));
+      } finally {
+        task.pendingAction = null;
+      }
+    });
+    if (mounted) {
+      if (queued > 0) unawaited(persistHistory());
+      _reportQuarkBatch(queued, selected.length, selected.length, direct: true);
+    }
+  }
+
   bool canSetTaskRunning(DownloadTask task, bool running) =>
       canToggleTask(task) &&
       (task.pendingAction == null || _canToggleHls(task)) &&
@@ -3870,69 +5033,145 @@ class _DownloadHomeState extends State<DownloadHome> {
           ? task.queueState == 'paused' || task.queueState == 'error'
           : task.queueState == 'active' || task.queueState == 'waiting');
 
+  void _selectTasks(Iterable<DownloadTask> tasks, {required bool selected}) {
+    if (batchBusy) return;
+    final selectable = tasks.where(_canRemoveTask).toList();
+    if (selectable.isEmpty) return;
+    setState(() {
+      batchMode = true;
+      if (selected) {
+        batchSelection.addAll(selectable);
+      } else {
+        batchSelection.removeAll(selectable);
+      }
+    });
+  }
+
   Widget buildBatchToolbar(List<DownloadTask> visibleTasks) {
-    final selectable = visibleTasks.where(_canRemoveTask);
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final selectable = visibleTasks.where(_canRemoveTask).toList();
     final targets = selectable.where(batchSelection.contains).toList();
+    final verifyingTargets = targets.where(_canSkipQuarkVerification).toList();
     final allSelected =
         targets.isNotEmpty && targets.length == selectable.length;
+    final resumable = targets
+        .where((task) => canSetTaskRunning(task, true))
+        .toList();
+    final pausable = targets
+        .where((task) => canSetTaskRunning(task, false))
+        .toList();
+    final actions = <({String label, IconData icon, VoidCallback run})>[
+      if (resumable.isNotEmpty)
+        (
+          label: appText('开始下载'),
+          icon: Icons.play_arrow_outlined,
+          run: () => _runDownloadBatch(resumable, true),
+        ),
+      if (pausable.isNotEmpty)
+        (
+          label: appText('暂停'),
+          icon: Icons.pause_rounded,
+          run: () => _runDownloadBatch(pausable, false),
+        ),
+      if (verifyingTargets.isNotEmpty)
+        (
+          label: appText('直接续传'),
+          icon: Icons.fast_forward_outlined,
+          run: () => _skipQuarkVerification(verifyingTargets),
+        ),
+    ];
+    final inlineActions = actions.length <= 2 ? actions.length : 1;
 
-    Widget action(String label, IconData icon, bool running) {
-      final matching = targets
-          .where((task) => canSetTaskRunning(task, running))
-          .toList();
-      return TextButton.icon(
-        onPressed: batchBusy || matching.isEmpty
-            ? null
-            : () => runTaskBatch(matching, (task) async {
-                if (canSetTaskRunning(task, running)) {
-                  await toggleTask(task, refreshAfter: false);
-                }
-              }),
-        icon: Icon(icon, size: 18),
-        label: Text(label),
-      );
-    }
-
-    return Wrap(
-      spacing: 8,
-      crossAxisAlignment: WrapCrossAlignment.center,
-      children: [
-        TextButton.icon(
-          onPressed: batchBusy || selectable.isEmpty
-              ? null
-              : () => setState(() {
-                  if (allSelected) {
-                    batchSelection.removeAll(selectable);
-                  } else {
-                    batchSelection.addAll(selectable);
-                  }
-                }),
-          icon: Icon(allSelected ? Icons.deselect : Icons.select_all, size: 18),
-          label: Text(allSelected ? appText('取消全选') : appText('全选')),
-        ),
-        Text(
-          appText('已选 {0} 项', [
-            visibleTasks.where(batchSelection.contains).length,
-          ]),
-        ),
-        if (targets.any((task) => canSetTaskRunning(task, true)))
-          action(appText('开始下载'), Icons.play_arrow_outlined, true),
-        if (targets.any((task) => canSetTaskRunning(task, false)))
-          action(appText('暂停'), Icons.pause, false),
-        TextButton.icon(
-          onPressed: batchBusy || targets.isEmpty
-              ? null
-              : () =>
-                    confirmRemoveTasks(targets, withFiles: false, batch: true),
-          icon: const Icon(Icons.delete_outline, size: 18),
-          label: Text(appText('删除')),
-        ),
-      ],
+    return Material(
+      color: colors.surfaceContainerLow,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: colors.outlineVariant),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            child: Row(
+              children: [
+                IconButton(
+                  tooltip: allSelected ? appText('取消全选') : appText('全选'),
+                  onPressed: batchBusy || selectable.isEmpty
+                      ? null
+                      : () => _selectTasks(selectable, selected: !allSelected),
+                  icon: Icon(
+                    allSelected
+                        ? Icons.deselect_rounded
+                        : Icons.select_all_rounded,
+                    size: 21,
+                  ),
+                  color: colors.primary,
+                ),
+                Expanded(
+                  child: Text(
+                    appText('已选 {0} 项', [
+                      visibleTasks.where(batchSelection.contains).length,
+                    ]),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.labelLarge?.copyWith(
+                      color: colors.onSurface,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                for (final action in actions.take(inlineActions))
+                  IconButton(
+                    tooltip: action.label,
+                    onPressed: batchBusy ? null : action.run,
+                    icon: Icon(action.icon, size: 22),
+                  ),
+                if (actions.length > inlineActions)
+                  PopupMenuButton<VoidCallback>(
+                    tooltip: appText('更多操作'),
+                    enabled: !batchBusy,
+                    icon: const Icon(Icons.more_horiz_rounded, size: 22),
+                    position: PopupMenuPosition.under,
+                    shape: fileActionMenuShape,
+                    color: colors.surface,
+                    surfaceTintColor: Colors.transparent,
+                    onSelected: (run) => run(),
+                    itemBuilder: (_) => [
+                      for (final action in actions.skip(inlineActions))
+                        fileActionMenuItem(action.run, action.label, action.icon),
+                    ],
+                  ),
+                if (actions.isNotEmpty)
+                  SizedBox(
+                    height: 20,
+                    child: VerticalDivider(width: 1, color: colors.outlineVariant),
+                  ),
+                IconButton(
+                  tooltip: appText('删除'),
+                  onPressed: batchBusy || targets.isEmpty
+                      ? null
+                      : () => confirmRemoveTasks(
+                          targets,
+                          withFiles: false,
+                          batch: true,
+                        ),
+                  icon: const Icon(Icons.delete_outline_rounded, size: 21),
+                  color: colors.error,
+                ),
+              ],
+            ),
+          ),
+          if (batchBusy) const LinearProgressIndicator(minHeight: 2),
+        ],
+      ),
     );
   }
 
   bool _canMergeVideo(DownloadTask task) {
-    if (!_hasFinalFile(task)) return false;
+    if (!_hasFinalFile(task) || task.outputMissing) return false;
     final path = task.outputPath!.toLowerCase();
     return path.endsWith('.ts') ||
         (path.endsWith('.m3u8') &&
@@ -3995,6 +5234,7 @@ class _DownloadHomeState extends State<DownloadHome> {
 
   bool _canManageCompletedTask(DownloadTask task) =>
       _hasFinalFile(task) &&
+      !task.outputMissing &&
       task.queueState == 'complete' &&
       task.pendingAction == null &&
       !_startingPlayback.contains(task);
@@ -4156,21 +5396,17 @@ class _DownloadHomeState extends State<DownloadHome> {
       }
       try {
         if (task.isTorrent && task.gid != null) {
-          final status = await engine.status(task.gid!);
-          final files = (status['files'] as List? ?? [])
-              .whereType<Map>()
-              .map((item) => item['path'])
-              .whereType<String>()
-              .where((path) => path.isNotEmpty)
-              .map((path) => _taskFile(task, path).absolute.path)
-              .toSet();
+          final files = (await _torrentFiles(task)).toSet();
           if (files.length > 1) {
-            entries.add({
-              'path': Directory(
-                task.downloadDirectory ?? settings.directory,
-              ).absolute.path,
-              'files': files.toList(),
-            });
+            final directory = Directory(
+              task.downloadDirectory ?? settings.directory,
+            ).absolute.path;
+            final includes = StorageEntryChange(directory, null, folder: true);
+            if (files.every((path) => includes.apply(path) == null)) {
+              entries.add({'path': directory, 'files': files.toList()});
+            } else {
+              entries.addAll(files.map((path) => {'path': path}));
+            }
             continue;
           }
         }
@@ -4194,14 +5430,22 @@ class _DownloadHomeState extends State<DownloadHome> {
     return entries;
   }
 
-  Future<void> showTaskMenu(DownloadTask task, Offset anchor) async {
+  Future<void> showTaskMenu(
+    DownloadTask task,
+    Offset anchor, {
+    _TorrentFile? file,
+  }) async {
     final overlay =
         Overlay.of(context).context.findRenderObject()! as RenderBox;
     final point = overlay.globalToLocal(anchor);
     final position = RelativeRect.fromSize(point & Size.zero, overlay.size);
     final available = task.pendingAction == null;
-    final canRemove = _canRemoveTask(task);
-    final completed = _hasFinalFile(task);
+    final canRemove = !batchBusy && _canRemoveTask(task);
+    final completed = file?.isComplete ?? _hasFinalFile(task);
+    final playable = showsTaskPlayback(task, file);
+    final canPlay = file == null
+        ? _canPlayTask(task)
+        : _canPlayTorrentFile(task, file);
     final http = task.gid?.startsWith('http-') == true;
     PopupMenuItem<String> item(
       String action,
@@ -4216,7 +5460,7 @@ class _DownloadHomeState extends State<DownloadHome> {
       surfaceTintColor: Colors.transparent,
       shape: fileActionMenuShape,
       items: [
-        if (showsTaskPlayback(task))
+        if (playable)
           item(
             'play',
             _startingPlayback.contains(task)
@@ -4225,11 +5469,11 @@ class _DownloadHomeState extends State<DownloadHome> {
                 ? appText('播放视频')
                 : appText('边下边看'),
             Icons.play_circle_outline,
-            enabled: _canPlayTask(task),
+            enabled: canPlay,
           ),
-        if (Platform.isAndroid && completed && showsTaskPlayback(task))
-          item('cast', appText('投屏到电视'), Icons.cast),
-        if (Platform.isAndroid && _canMergeVideo(task))
+        if (playable)
+          item('cast', appText('投屏到电视'), Icons.cast, enabled: canPlay),
+        if (file == null && Platform.isAndroid && _canMergeVideo(task))
           item(
             'mergeMp4',
             appText('合并成 MP4'),
@@ -4245,6 +5489,20 @@ class _DownloadHomeState extends State<DownloadHome> {
                 : Icons.pause,
             enabled: !batchBusy && (available || _canToggleHls(task)),
           ),
+        if (file == null && _canRecoverQuarkTask(task))
+          item(
+            'refreshQuark',
+            appText('刷新凭证并继续'),
+            Icons.refresh,
+            enabled: !batchBusy && available,
+          ),
+        if (file == null && _canSkipQuarkVerification(task))
+          item(
+            'skipQuarkVerification',
+            appText('直接续传'),
+            Icons.fast_forward_outlined,
+            enabled: !batchBusy,
+          ),
         item(
           'folder',
           appText('打开下载文件夹'),
@@ -4253,17 +5511,18 @@ class _DownloadHomeState extends State<DownloadHome> {
         ),
         if (completed) item('details', appText('查看文件详情'), Icons.info_outline),
         if (completed && task.queueState == 'complete') ...[
-          item(
-            'rename',
-            appText('重命名'),
-            Icons.edit_outlined,
-            enabled: _canManageCompletedTask(task),
-          ),
+          if (file == null)
+            item(
+              'rename',
+              appText('重命名'),
+              Icons.edit_outlined,
+              enabled: _canManageCompletedTask(task),
+            ),
           item(
             'quickTransfer',
             appText('添加到快传'),
             Icons.bolt_rounded,
-            enabled: _canManageCompletedTask(task),
+            enabled: file == null ? _canManageCompletedTask(task) : available,
           ),
         ],
         if (task.publicSaveFailed)
@@ -4303,21 +5562,46 @@ class _DownloadHomeState extends State<DownloadHome> {
     if (!mounted || !tasks.contains(task)) return;
     switch (action) {
       case 'play':
-        await playTask(task);
+        if (file == null) {
+          await playTask(task);
+        } else {
+          await _openTorrentVideo(task, file);
+        }
       case 'cast':
-        await _castAndroidVideo(task);
+        if (file == null) {
+          await playTask(task, cast: true);
+        } else {
+          await _openTorrentVideo(task, file, cast: true);
+        }
       case 'mergeMp4':
         await _mergeVideo(task);
       case 'toggle':
         if (!batchBusy) await toggleTask(task);
+      case 'refreshQuark':
+        if (!batchBusy) await _recoverQuarkTask(task);
+      case 'skipQuarkVerification':
+        await _skipQuarkVerification([task]);
       case 'folder':
-        await _openTaskFolder(task);
+        await _openTaskFolder(task, file);
       case 'details':
-        await _showTaskFileDetails(task);
+        await _showTaskFileDetails(task, file);
       case 'rename':
         await _renameCompletedTask(task);
       case 'quickTransfer':
-        await _addCompletedTaskToQuickTransfer(task);
+        if (file == null) {
+          await _addCompletedTaskToQuickTransfer(task);
+        } else {
+          final path = _taskFile(task, file.path).absolute;
+          final exists = await path.exists().onError<FileSystemException>(
+            (_, _) => false,
+          );
+          if (!mounted || !tasks.contains(task)) return;
+          if (exists) {
+            _addStorageFilesToQuickTransfer(context, [path.path]);
+          } else {
+            _mobileMessage(appText('找不到下载文件，可能已移动或删除'));
+          }
+        }
       case 'savePublic':
         await _savePublicDownload(task);
       case 'copy':
@@ -4328,12 +5612,16 @@ class _DownloadHomeState extends State<DownloadHome> {
         final count = await showMenu<int>(
           context: context,
           position: position,
+          color: Theme.of(context).colorScheme.surface,
+          surfaceTintColor: Colors.transparent,
+          shape: fileActionMenuShape,
           items: [
-            for (final count in [1, 4, 8, 16, 32])
-              CheckedPopupMenuItem(
-                value: count,
-                checked: task.connections == count,
-                child: Text(appText('{0} 个连接', [count])),
+            for (final count in DownloadSettings.connectionPresets)
+              fileActionMenuItem(
+                count,
+                appText('{0} 个连接', [count]),
+                Icons.lan_outlined,
+                selected: task.connections == count,
               ),
           ],
         );
@@ -4351,35 +5639,72 @@ class _DownloadHomeState extends State<DownloadHome> {
     }
   }
 
-  Widget buildTaskRow(DownloadTask task) {
+  static const _downloadRowIconSize = 38.0;
+  static const _downloadRowIconGap = 8.0;
+  static const _downloadRowPadding = EdgeInsets.symmetric(
+    horizontal: 8,
+    vertical: 6,
+  );
+  static const _downloadRowTitleStyle = TextStyle(
+    fontSize: 14,
+    fontWeight: FontWeight.w600,
+    height: 1.2,
+  );
+
+  Widget buildTaskRow(DownloadTask task, {_TorrentFile? file}) {
     final colors = Theme.of(context).colorScheme;
     final muted = colors.onSurfaceVariant;
-    final bt = task.isTorrent;
-    final complete = task.queueState == 'complete';
-    final playable = showsTaskPlayback(task);
-    final canPlay = playable && _canPlayTask(task);
-    final transfer = task.progressDetail.split(' · ').first;
-    final metrics = task._downloadMetrics;
-    final conversion = task.mp4Conversion;
+    final selected = batchMode && batchSelection.contains(task);
+    final canSelect = !batchBusy && _canRemoveTask(task);
+    final bt = task.isTorrent && file == null;
+    final complete = file?.isComplete ?? (task.queueState == 'complete');
+    final playable = showsTaskPlayback(task, file);
+    final canPlay =
+        playable &&
+        (file == null ? _canPlayTask(task) : _canPlayTorrentFile(task, file));
+    final title = file?.name ?? task.displayName;
+    final status = file != null && complete ? appText('已完成') : task.statusLabel;
+    final speed = file == null ? task.speed : task._speedForTorrentFile(file);
+    final transfer = file == null
+        ? task.progressDetail.split(' · ').first
+        : complete
+        ? formatTransferBytes(file.length)
+        : '';
+    final amounts = file == null
+        ? task.downloadAmounts
+        : complete
+        ? null
+        : '${formatTransferBytes(file.completed)}/${formatTransferBytes(file.length)}'
+              .replaceAll(' ', '');
+    final conversion = file == null ? task.mp4Conversion : null;
     final conversionPercent = switch (conversion?.fraction) {
       final double fraction => '${DownloadTask._formatPercent(fraction)}%',
       null => null,
     };
     final detailStyle = TextStyle(
       fontSize: 12,
+      height: 1.2,
       color: task.state == 'error' ? colors.error : muted,
     );
     return Material(
-      color: colors.surface,
+      color: selected ? colors.primaryContainer : colors.surfaceContainerLow,
       borderRadius: BorderRadius.circular(12),
       child: InkWell(
         borderRadius: BorderRadius.circular(12),
         onTap: batchMode
-            ? null
+            ? (canSelect
+                  ? () => _selectTasks([task], selected: !selected)
+                  : null)
             : canPlay
-            ? () => playTask(task)
+            ? () =>
+                  file == null ? playTask(task) : _openTorrentVideo(task, file)
             : !playable && complete && task.pendingAction == null
-            ? () => openTaskFile(task)
+            ? () => file == null
+                  ? openTaskFile(task)
+                  : _openDownloadFile(_taskFile(task, file.path).path)
+            : null,
+        onLongPress: canSelect
+            ? () => _selectTasks([task], selected: true)
             : null,
         onDoubleTap:
             !batchMode &&
@@ -4388,34 +5713,29 @@ class _DownloadHomeState extends State<DownloadHome> {
                 task.state != 'error'
             ? () => toggleTask(task)
             : null,
-        onSecondaryTapDown: (details) =>
-            showTaskMenu(task, details.globalPosition),
+        onSecondaryTapDown: batchMode
+            ? null
+            : (details) => showTaskMenu(task, details.globalPosition, file: file),
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(2, 12, 0, 12),
+          padding: _downloadRowPadding,
           child: Row(
             children: [
               if (batchMode)
                 Checkbox(
-                  semanticLabel: appText('选择 {0}', [task.displayName]),
-                  value: batchSelection.contains(task),
-                  onChanged: batchBusy || !_canRemoveTask(task)
-                      ? null
-                      : (checked) => setState(() {
-                          if (checked == true) {
-                            batchSelection.add(task);
-                          } else {
-                            batchSelection.remove(task);
-                          }
-                        }),
+                  semanticLabel: appText('选择 {0}', [title]),
+                  value: selected,
+                  onChanged: canSelect
+                      ? (checked) => _selectTasks([task], selected: checked == true)
+                      : null,
                 ),
               Container(
-                width: 44,
-                height: 44,
+                width: _downloadRowIconSize,
+                height: _downloadRowIconSize,
                 decoration: BoxDecoration(
                   color: bt
                       ? colors.secondaryContainer
                       : colors.surfaceContainerHigh,
-                  borderRadius: BorderRadius.circular(12),
+                  borderRadius: BorderRadius.circular(10),
                 ),
                 alignment: Alignment.center,
                 child: bt
@@ -4427,62 +5747,78 @@ class _DownloadHomeState extends State<DownloadHome> {
                           color: colors.onSecondaryContainer,
                         ),
                       )
-                    : Icon(task.fileIcon, color: colors.primary, size: 22),
+                    : Icon(
+                        file == null
+                            ? task.fileIcon
+                            : DownloadTask._iconForFormat(
+                                DownloadTask._formatForName(file.name),
+                              ),
+                        color: colors.primary,
+                        size: 20,
+                      ),
               ),
-              const SizedBox(width: 12),
+              const SizedBox(width: _downloadRowIconGap),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Tooltip(
-                      message: task.displayName,
+                      message: file?.path ?? title,
+                      triggerMode: TooltipTriggerMode.manual,
                       child: Text(
-                        task.displayName,
+                        title,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w600,
-                        ),
+                        style: _downloadRowTitleStyle,
                       ),
                     ),
-                    const SizedBox(height: 4),
+                    const SizedBox(height: 2),
                     Tooltip(
+                      triggerMode: TooltipTriggerMode.manual,
                       message: [
-                        task.statusLabel,
+                        status,
                         task.engineLabel,
                         if (conversionPercent != null) conversionPercent,
-                        if (metrics != null) metrics.eta,
-                        if (metrics != null) metrics.percent,
-                        if (task.speed.isNotEmpty) task.speed,
+                        if (amounts != null) amounts,
+                        if (speed.isNotEmpty) speed,
                         if (task.progressDetail.isNotEmpty) task.progressDetail,
                       ].join(' · '),
                       child: conversion != null
                           ? _downloadMetricsRow([
-                              (task.statusLabel, 8),
+                              (status, 8),
                               (conversionPercent ?? '', 3),
                             ], detailStyle)
-                          : metrics == null
+                          : amounts == null
                           ? Text(
                               [
-                                task.statusLabel,
+                                status,
                                 if (transfer.isNotEmpty) transfer,
                               ].join(' · '),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: detailStyle,
                             )
-                          : _downloadMetricsRow([
-                              (metrics.eta, 6),
-                              (metrics.percent, 3),
-                              (task.speed, 4),
-                            ], detailStyle),
+                          : _downloadMetricsRow(
+                              [
+                                (amounts, 11),
+                                (
+                                  file != null && speed.isEmpty
+                                      ? status
+                                      : speed,
+                                  5,
+                                ),
+                              ],
+                              detailStyle,
+                              alignLastEnd: true,
+                            ),
                     ),
                     if (conversion != null || !complete) ...[
-                      const SizedBox(height: 8),
+                      const SizedBox(height: 4),
                       LinearProgressIndicator(
                         value: conversion != null
                             ? conversion.fraction
+                            : file != null
+                            ? file.progress
                             : task.state == 'complete' &&
                                   task.queueState == 'active' &&
                                   !task.hlsDownloading &&
@@ -4501,23 +5837,34 @@ class _DownloadHomeState extends State<DownloadHome> {
                   ],
                 ),
               ),
-              const SizedBox(width: 6),
-              if (!batchMode)
-                Builder(
-                  builder: (buttonContext) => IconButton(
-                    visualDensity: VisualDensity.compact,
-                    tooltip: appText('更多操作'),
-                    icon: Icon(Icons.more_vert_rounded, color: muted, size: 18),
-                    onPressed: () {
-                      final button =
-                          buttonContext.findRenderObject()! as RenderBox;
-                      showTaskMenu(
-                        task,
-                        button.localToGlobal(Offset(0, button.size.height)),
-                      );
-                    },
+              if (!batchMode) ...[
+                const SizedBox(width: 2),
+                SizedBox(
+                  width: 36,
+                  height: 44,
+                  child: Builder(
+                    builder: (buttonContext) => IconButton(
+                      padding: EdgeInsets.zero,
+                      visualDensity: VisualDensity.compact,
+                      tooltip: appText('更多操作'),
+                      icon: Icon(
+                        Icons.more_vert_rounded,
+                        color: muted,
+                        size: 18,
+                      ),
+                      onPressed: () {
+                        final button =
+                            buttonContext.findRenderObject()! as RenderBox;
+                        showTaskMenu(
+                          task,
+                          button.localToGlobal(Offset(0, button.size.height)),
+                          file: file,
+                        );
+                      },
+                    ),
                   ),
                 ),
+              ],
             ],
           ),
         ),
@@ -4528,6 +5875,8 @@ class _DownloadHomeState extends State<DownloadHome> {
   void openTaskList() {
     _closeSubpage();
     unawaited(_readDownloadStorage());
+    unawaited(_refreshCompletedAvailability());
+    if (!_pendingRestored || _needsDownloadPolling) unawaited(refresh());
   }
 
   void _openSubpage(_DownloadPage page) {
@@ -4784,12 +6133,7 @@ class _DownloadHomeState extends State<DownloadHome> {
     return TextButton(
       onPressed: targets.isEmpty || batchBusy
           ? null
-          : () => runTaskBatch(targets, (task) async {
-              if ((!resume || task.queueState == 'paused') &&
-                  canSetTaskRunning(task, resume)) {
-                await toggleTask(task, refreshAfter: false);
-              }
-            }),
+          : () => _runDownloadBatch(targets, resume),
       child: Text(resume ? appText('全部继续') : appText('全部暂停')),
     );
   }
@@ -4882,14 +6226,78 @@ class _DownloadHomeState extends State<DownloadHome> {
     return appText('{0}年{1}月{2}日', [day.year, day.month, day.day]);
   }
 
+  List<String> _torrentFolders(DownloadTask task, _TorrentFile file) {
+    final directory = task.downloadDirectory;
+    if (directory == null) return const [];
+    final base = Directory(directory).absolute.uri.normalizePath();
+    final parent = _taskFile(
+      task,
+      file.path,
+    ).absolute.parent.uri.normalizePath();
+    if (!parent.toString().startsWith(base.toString())) return const [];
+    return parent.pathSegments
+        .skip(base.pathSegments.length - 1)
+        .where((part) => part.isNotEmpty)
+        .toList();
+  }
+
+  List<_TorrentFile> _visibleTorrentFiles(DownloadTask task) {
+    final search = taskSearchController.text.trim().toLowerCase();
+    final matchesTask =
+        task.displayName.toLowerCase().contains(search) ||
+        (task.downloadLink?.toLowerCase().contains(search) ?? false);
+    return [
+      for (final file in task._torrentFileEntries ?? const <_TorrentFile>[])
+        if ((_taskFormat == null ||
+                DownloadTask._formatForName(file.name) == _taskFormat) &&
+            (matchesTask ||
+                file.name.toLowerCase().contains(search) ||
+                _torrentFolders(
+                  task,
+                  file,
+                ).any((name) => name.toLowerCase().contains(search))))
+          file,
+    ];
+  }
+
   List<Object> _groupCompletedTasks(Iterable<DownloadTask> completed) {
     final rows = <Object>[];
     final folders = <String, _CompletedDownloadFolder>{};
-    for (final task in completed) {
+
+    void addInFolders(
+      DownloadTask task,
+      Object row,
+      List<String?> path,
+      List<String> names,
+    ) {
       var children = rows;
-      if (task._cloudLocation case final location?
-          when location.folders.isNotEmpty) {
-        final path = <String?>[
+      for (final name in names) {
+        path.add(name);
+        final id = jsonEncode(path);
+        final folder = folders.putIfAbsent(id, () {
+          final folder = _CompletedDownloadFolder(id, name);
+          children.add(folder);
+          return folder;
+        });
+        if (!folder.tasks.contains(task)) folder.tasks.add(task);
+        folder.fileCount++;
+        children = folder.children;
+      }
+      children.add(row);
+    }
+
+    for (final task in completed) {
+      if (task._torrentFileEntries?.isNotEmpty == true) {
+        for (final file in _visibleTorrentFiles(task)) {
+          addInFolders(
+            task,
+            (task: task, file: file),
+            ['bt', task.recordId],
+            _torrentFolders(task, file),
+          );
+        }
+      } else if (task._cloudLocation case final location?) {
+        addInFolders(task, task, [
           task.kind,
           task.source,
           Directory(
@@ -4897,20 +6305,10 @@ class _DownloadHomeState extends State<DownloadHome> {
           ).absolute.uri.normalizePath().toString(),
           task.externalFolder.relative,
           task.externalFolder.treeUri,
-        ];
-        for (final name in location.folders) {
-          path.add(name);
-          final id = jsonEncode(path);
-          final folder = folders.putIfAbsent(id, () {
-            final folder = _CompletedDownloadFolder(id, name);
-            children.add(folder);
-            return folder;
-          });
-          folder.tasks.add(task);
-          children = folder.children;
-        }
+        ], location.folders);
+      } else {
+        rows.add(task);
       }
-      children.add(task);
     }
     return rows;
   }
@@ -4921,19 +6319,21 @@ class _DownloadHomeState extends State<DownloadHome> {
     required VoidCallback onTap,
   }) {
     final colors = Theme.of(context).colorScheme;
-    final selectable = batchMode
-        ? folder.tasks.where(_canRemoveTask).toList()
-        : const <DownloadTask>[];
+    final selectable = folder.tasks.where(_canRemoveTask).toList();
     final selected = selectable.where(batchSelection.contains).length;
     final allSelected = selected > 0 && selected == selectable.length;
+    final canSelect = !batchBusy && selectable.isNotEmpty;
     return Material(
-      color: colors.surface,
+      color: selected > 0 ? colors.primaryContainer : colors.surfaceContainerLow,
       borderRadius: BorderRadius.circular(12),
       child: InkWell(
         borderRadius: BorderRadius.circular(12),
         onTap: onTap,
+        onLongPress: canSelect
+            ? () => _selectTasks(selectable, selected: true)
+            : null,
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(2, 12, 8, 12),
+          padding: _downloadRowPadding,
           child: Row(
             children: [
               if (batchMode)
@@ -4945,52 +6345,45 @@ class _DownloadHomeState extends State<DownloadHome> {
                       : selected == 0
                       ? false
                       : null,
-                  onChanged: batchBusy || selectable.isEmpty
-                      ? null
-                      : (_) => setState(() {
-                          if (allSelected) {
-                            batchSelection.removeAll(selectable);
-                          } else {
-                            batchSelection.addAll(selectable);
-                          }
-                        }),
+                  onChanged: canSelect
+                      ? (_) => _selectTasks(selectable, selected: !allSelected)
+                      : null,
                 ),
               Container(
-                width: 44,
-                height: 44,
+                width: _downloadRowIconSize,
+                height: _downloadRowIconSize,
                 alignment: Alignment.center,
                 decoration: BoxDecoration(
                   color: colors.secondaryContainer,
-                  borderRadius: BorderRadius.circular(12),
+                  borderRadius: BorderRadius.circular(10),
                 ),
                 child: Icon(
                   expanded ? Icons.folder_open_rounded : Icons.folder_rounded,
                   color: colors.onSecondaryContainer,
-                  size: 22,
+                  size: 20,
                 ),
               ),
-              const SizedBox(width: 12),
+              const SizedBox(width: _downloadRowIconGap),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Tooltip(
                       message: folder.name,
+                      triggerMode: TooltipTriggerMode.manual,
                       child: Text(
                         folder.name,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w600,
-                        ),
+                        style: _downloadRowTitleStyle,
                       ),
                     ),
-                    const SizedBox(height: 4),
+                    const SizedBox(height: 2),
                     Text(
-                      appText('{0} 个文件', [folder.tasks.length]),
+                      appText('{0} 个文件', [folder.fileCount]),
                       style: TextStyle(
                         fontSize: 12,
+                        height: 1.2,
                         color: colors.onSurfaceVariant,
                       ),
                     ),
@@ -5072,9 +6465,11 @@ class _DownloadHomeState extends State<DownloadHome> {
     ) {
       String? previous;
       for (final row in group) {
-        final task = row is _CompletedDownloadFolder
-            ? row.tasks.first
-            : row as DownloadTask;
+        final task = switch (row) {
+          final _CompletedDownloadFolder folder => folder.tasks.first,
+          final _TorrentFileRow file => file.task,
+          _ => row as DownloadTask,
+        };
         final label = _taskDateLabel(today, timestamp(task));
         if (label != previous) {
           addRow((title: label, section: false));
@@ -5087,7 +6482,14 @@ class _DownloadHomeState extends State<DownloadHome> {
     final mixed = unfinished.isNotEmpty && finished.isNotEmpty;
     if (unfinished.isNotEmpty) {
       if (mixed) addRow((title: appText('未完成'), section: true));
-      addDatedRows(unfinished, (task) => task.createdAt);
+      addDatedRows([
+        for (final task in unfinished)
+          if (task._torrentFileEntries?.isNotEmpty == true)
+            for (final file in _visibleTorrentFiles(task))
+              (task: task, file: file)
+          else
+            task,
+      ], (task) => task.createdAt);
     }
     if (finished.isNotEmpty) {
       if (mixed) addRow((title: appText('已下载'), section: true));
@@ -5112,6 +6514,8 @@ class _DownloadHomeState extends State<DownloadHome> {
         switch (row.value) {
           case final DownloadTask task:
             child = buildTaskRow(task);
+          case final _TorrentFileRow entry:
+            child = buildTaskRow(entry.task, file: entry.file);
           case final _CompletedDownloadFolder folder:
             child = _buildCompletedFolderRow(
               folder,
@@ -5138,7 +6542,10 @@ class _DownloadHomeState extends State<DownloadHome> {
             throw StateError('Unknown download task row');
         }
         return Padding(
-          padding: EdgeInsetsDirectional.only(start: min(row.depth, 3) * 12.0),
+          padding: EdgeInsetsDirectional.only(
+            start: min(row.depth, 3) * 12.0,
+            bottom: 4,
+          ),
           child: child,
         );
       },
@@ -5221,7 +6628,10 @@ class _DownloadHomeState extends State<DownloadHome> {
         ],
         const SizedBox(height: 8),
         _taskFilters(),
-        if (batchMode) buildBatchToolbar(visibleTasks),
+        if (batchMode) ...[
+          const SizedBox(height: 6),
+          buildBatchToolbar(visibleTasks),
+        ],
         if (historyError case final message?)
           Text(appText(message), style: TextStyle(color: colors.error)),
         Expanded(child: _taskList(visibleTasks)),
@@ -5229,7 +6639,11 @@ class _DownloadHomeState extends State<DownloadHome> {
     );
   }
 
-  Widget _downloadMetricsRow(List<(String, int)> fields, TextStyle? style) {
+  Widget _downloadMetricsRow(
+    List<(String, int)> fields,
+    TextStyle? style, {
+    bool alignLastEnd = false,
+  }) {
     final metricStyle = (style ?? const TextStyle()).copyWith(
       fontFeatures: const [FontFeature.tabularFigures()],
     );
@@ -5241,6 +6655,9 @@ class _DownloadHomeState extends State<DownloadHome> {
             flex: flex,
             child: Text(
               label,
+              textAlign: alignLastEnd && index == fields.length - 1
+                  ? TextAlign.end
+                  : null,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: metricStyle,
@@ -5276,17 +6693,23 @@ class _DownloadHomeState extends State<DownloadHome> {
     final visibleTasks = tasks
         .where(
           (task) =>
-              (_taskFormat == null || task.fileFormat == _taskFormat) &&
               (_taskSource == null || task.sourceLabel == _taskSource) &&
               (_taskStatus == null || task.queueState == _taskStatus) &&
-              (search.isEmpty ||
-                  task.displayName.toLowerCase().contains(search) ||
-                  (task.queueState == 'complete' &&
-                      task._cloudLocation?.folders.any(
-                            (name) => name.toLowerCase().contains(search),
-                          ) ==
-                          true) ||
-                  (task.downloadLink?.toLowerCase().contains(search) ?? false)),
+              (task._torrentFileEntries?.isNotEmpty == true
+                  ? _visibleTorrentFiles(task).isNotEmpty
+                  : (_taskFormat == null || task.fileFormat == _taskFormat) &&
+                        (search.isEmpty ||
+                            task.displayName.toLowerCase().contains(search) ||
+                            (task.queueState == 'complete' &&
+                                task._cloudLocation?.folders.any(
+                                      (name) =>
+                                          name.toLowerCase().contains(search),
+                                    ) ==
+                                    true) ||
+                            (task.downloadLink?.toLowerCase().contains(
+                                  search,
+                                ) ??
+                                false))),
         )
         .toList();
     return Scaffold(

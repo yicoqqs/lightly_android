@@ -8,6 +8,7 @@ import 'android_storage.dart';
 import 'download_settings.dart';
 import 'file_action_menu.dart';
 import 'file_icon.dart';
+import 'hls_download.dart' show OfflineHlsVideo;
 import 'storage_file_operations.dart';
 import 'task_folder.dart';
 import 'transfer_format.dart';
@@ -15,23 +16,25 @@ import 'app_language.dart';
 import 'video_playlist.dart' show VideoPlaylistItem, isPlaylistVideo;
 
 enum _FolderOrder {
-  name('名称升序'),
-  reverseName('名称降序'),
-  recent('最近修改'),
-  size('大小降序');
+  name('名称升序', Icons.arrow_upward_rounded),
+  reverseName('名称降序', Icons.arrow_downward_rounded),
+  recent('最近修改', Icons.history_rounded),
+  size('大小降序', Icons.data_usage_rounded);
 
-  const _FolderOrder(this._label);
+  const _FolderOrder(this._label, this.icon);
   final String _label;
+  final IconData icon;
   String get label => appText(_label);
 }
 
 enum _StorageLocation {
-  app('应用下载'),
-  phone('手机 Download'),
-  authorized('已授权文件夹');
+  app('应用下载', Icons.download_outlined),
+  phone('手机 Download', Icons.phone_android_rounded),
+  authorized('已授权文件夹', Icons.folder_shared_outlined);
 
-  const _StorageLocation(this._label);
+  const _StorageLocation(this._label, this.icon);
   final String _label;
+  final IconData icon;
   String get label => appText(_label);
 }
 
@@ -63,6 +66,7 @@ class DownloadDirectoryPage extends StatefulWidget {
     this.onAddToQuickTransfer,
     this.onBrowseOtherVideos,
     this.onVideoFolderChanged,
+    this.onStorageChanged,
     this.isInUse,
     this.folder = const DownloadFolder(),
     this.publicStorage = false,
@@ -80,6 +84,7 @@ class DownloadDirectoryPage extends StatefulWidget {
   onAddToQuickTransfer;
   final Future<void> Function()? onBrowseOtherVideos;
   final ValueChanged<DownloadDirectorySelection>? onVideoFolderChanged;
+  final Future<void> Function(List<StorageEntryChange>)? onStorageChanged;
   final bool Function(FileSystemEntity entry)? isInUse;
   final DownloadFolder folder;
   final bool publicStorage;
@@ -264,7 +269,7 @@ class _DownloadDirectoryPageState extends State<DownloadDirectoryPage> {
     if (resolved != rootPath && !resolved.startsWith(prefix)) {
       throw FileSystemException(appText('目录超出下载位置'), directory.path);
     }
-    return Directory(resolved);
+    return directory;
   }
 
   Future<List<_DirectoryEntry>> _read(
@@ -681,6 +686,8 @@ class _DownloadDirectoryPageState extends State<DownloadDirectoryPage> {
   }) async {
     if (_busy) return;
     final failed = <_DirectoryEntry>[];
+    final changes = <StorageEntryChange>[];
+    var needsVideoFolder = false;
     final isTransfer = operation == 'move' || operation == 'copy';
     setState(() => _managing = true);
     try {
@@ -689,34 +696,89 @@ class _DownloadDirectoryPageState extends State<DownloadDirectoryPage> {
           : null;
       for (final entry in entries) {
         try {
+          String? updatedSource;
+          StorageEntryChange? resolvedChange;
+          final source = entry.source!;
+          final localPath =
+              entry.entity?.path ??
+              primaryDocumentPath(source, widget.publicDirectory?.path);
+          final localEntry = localPath == null
+              ? null
+              : (entry.folder ? Directory(localPath) : File(localPath));
+          if (localEntry != null && widget.isInUse?.call(localEntry) == true) {
+            throw FileSystemException(appText('文件正在下载'), localPath);
+          }
+          if (operation == 'move' &&
+              localEntry is File &&
+              await OfflineHlsVideo.open(localEntry) != null) {
+            needsVideoFolder = true;
+            failed.add(entry);
+            continue;
+          }
           if (entry.entity case final entity?) {
-            if (widget.isInUse?.call(entity) == true) {
-              throw FileSystemException(appText('文件正在下载'), entity.path);
-            }
+            final resolvedSource = await entity.resolveSymbolicLinks();
             final files = StorageFileOperations(sourceRoot ?? _root);
+            FileSystemEntity? updated;
             switch (operation) {
               case 'rename':
-                await files.rename(entity, name!);
+                updated = await files.rename(entity, name!);
+                updatedSource = File.fromUri(
+                  entity.parent.uri.resolve(Uri.encodeComponent(name)),
+                ).path;
               case 'delete':
                 await files.delete(entity);
               case 'copy':
               case 'move':
-                await files.transfer(
+                updated = await files.transfer(
                   entity,
                   destination!,
                   entry.name,
                   move: operation == 'move',
                 );
+                updatedSource = File.fromUri(
+                  destination.uri.resolve(Uri.encodeComponent(entry.name)),
+                ).path;
+            }
+            if (resolvedSource != source) {
+              resolvedChange = StorageEntryChange(
+                resolvedSource,
+                updated?.path,
+                folder: entry.folder,
+              );
             }
           } else {
-            await androidDownloads.invokeMethod<void>('manageStorageDocument', {
-              'uri': entry.treeUri,
-              'operation': operation,
-              'name': name ?? entry.name,
-              'sourceParent': sourceParent,
-              'destination': isTransfer ? _tree : null,
-              'relative': isTransfer && _isPublic ? _parts.join('/') : null,
-            });
+            updatedSource = await androidDownloads
+                .invokeMethod<String>('manageStorageDocument', {
+                  'uri': entry.treeUri,
+                  'operation': operation,
+                  'name': name ?? entry.name,
+                  'sourceParent': sourceParent,
+                  'destination': isTransfer ? _tree : null,
+                  'relative': isTransfer && _isPublic ? _parts.join('/') : null,
+                });
+          }
+          if (operation != 'copy') {
+            changes.add(
+              StorageEntryChange(source, updatedSource, folder: entry.folder),
+            );
+            if (resolvedChange != null) changes.add(resolvedChange);
+            if (localPath != null && localPath != source) {
+              final updatedPath = updatedSource == null
+                  ? null
+                  : primaryDocumentPath(
+                      updatedSource,
+                      widget.publicDirectory?.path,
+                    );
+              if (operation == 'delete' || updatedPath != null) {
+                changes.add(
+                  StorageEntryChange(
+                    localPath,
+                    updatedPath,
+                    folder: entry.folder,
+                  ),
+                );
+              }
+            }
           }
         } on FileSystemException {
           failed.add(entry);
@@ -727,6 +789,7 @@ class _DownloadDirectoryPageState extends State<DownloadDirectoryPage> {
     } on FileSystemException {
       failed.addAll(entries);
     } finally {
+      if (changes.isNotEmpty) await widget.onStorageChanged?.call(changes);
       if (mounted) {
         final transfer = _transfer;
         setState(() {
@@ -747,7 +810,9 @@ class _DownloadDirectoryPageState extends State<DownloadDirectoryPage> {
         });
         final completed = entries.length - failed.length;
         _message(
-          failed.isEmpty
+          needsVideoFolder
+              ? appText('已完成 {0} 项。请移动整个视频文件夹，以保留播放所需的分片。', [completed])
+              : failed.isEmpty
               ? appText('已完成 {0} 项', [entries.length])
               : appText('已完成 {0} 项，{1} 项失败。请检查文件是否正在使用或目标是否有同名项目。', [
                   completed,
@@ -1090,13 +1155,18 @@ class _DownloadDirectoryPageState extends State<DownloadDirectoryPage> {
                 PopupMenuButton<_StorageLocation>(
                   tooltip: appText('存储位置'),
                   enabled: !_busy,
-                  initialValue: _location,
+                  position: PopupMenuPosition.under,
                   icon: const Icon(Icons.storage_outlined),
+                  color: colors.surface,
+                  surfaceTintColor: Colors.transparent,
+                  shape: fileActionMenuShape,
                   itemBuilder: (_) => [
                     for (final location in locations)
-                      PopupMenuItem(
-                        value: location,
-                        child: Text(location.label),
+                      fileActionMenuItem(
+                        location,
+                        location.label,
+                        location.icon,
+                        selected: location == _location,
                       ),
                   ],
                   onSelected: _switchLocation,
@@ -1176,13 +1246,17 @@ class _DownloadDirectoryPageState extends State<DownloadDirectoryPage> {
                     tooltip: appText('排序'),
                     enabled: !_busy,
                     icon: const Icon(Icons.sort_rounded),
+                    color: colors.surface,
+                    surfaceTintColor: Colors.transparent,
+                    shape: fileActionMenuShape,
                     onSelected: (order) => setState(() => _order = order),
                     itemBuilder: (_) => [
                       for (final order in _FolderOrder.values)
-                        CheckedPopupMenuItem(
-                          value: order,
-                          checked: order == _order,
-                          child: Text(order.label),
+                        fileActionMenuItem(
+                          order,
+                          order.label,
+                          order.icon,
+                          selected: order == _order,
                         ),
                     ],
                   ),

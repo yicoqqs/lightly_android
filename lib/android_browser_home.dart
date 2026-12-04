@@ -27,6 +27,7 @@ import 'douyin_video.dart';
 import 'douyin_video_dialog.dart';
 import 'download_settings.dart';
 import 'app_language.dart';
+import 'live_tv_page.dart';
 import 'quick_transfer_page.dart';
 import 'video_download_dialog.dart' show VideoSelection;
 
@@ -1842,6 +1843,12 @@ class _AndroidBrowserHomeState extends State<AndroidBrowserHome>
     );
   }
 
+  void _openLiveTv() {
+    Navigator.of(
+      context,
+    ).push<void>(MaterialPageRoute(builder: (_) => LiveTvPage(sync: _sync)));
+  }
+
   Future<void> _openPageMenu() async {
     final tab = _current;
     final url = tab.url;
@@ -1935,21 +1942,7 @@ class _AndroidBrowserHomeState extends State<AndroidBrowserHome>
         }
 
         final shortcuts = [
-          if (url != null)
-            shortcut('刷新', Icons.refresh_rounded, () {
-              if (identical(tab, _current) && tab.url == url) {
-                unawaited(_command('reload', tab));
-              }
-            }),
-          if (url != null && isWebPage) ...[
-            shortcut(
-              '桌面版网站',
-              Icons.desktop_windows_outlined,
-              () => unawaited(_setDesktopSite(tab, url, !tab.desktopSite)),
-              toggled: tab.desktopSite,
-            ),
-            shortcut('广告过滤', Icons.shield_outlined, () => _openAdFilter(tab)),
-          ],
+          shortcut('书签管理', Icons.bookmarks_outlined, _openLibrary),
           if (url != null)
             shortcut(
               saved ? '已加入书签' : '加入书签',
@@ -1969,9 +1962,25 @@ class _AndroidBrowserHomeState extends State<AndroidBrowserHome>
                     }
                   : null,
             ),
-          shortcut('书签管理', Icons.bookmarks_outlined, _openLibrary),
+          if (isWebPage)
+            shortcut('广告过滤', Icons.shield_outlined, () => _openAdFilter(tab)),
           if (url != null)
+            shortcut('刷新', Icons.refresh_rounded, () {
+              if (identical(tab, _current) && tab.url == url) {
+                unawaited(_command('reload', tab));
+              }
+            }),
+          if (url != null && isWebPage)
+            shortcut(
+              '桌面版网站',
+              Icons.desktop_windows_outlined,
+              () => unawaited(_setDesktopSite(tab, url, !tab.desktopSite)),
+              toggled: tab.desktopSite,
+            ),
+          if (url != null) ...[
             shortcut('文件快传', Icons.bolt_rounded, _openQuickTransfer),
+            shortcut('电视直播', Icons.live_tv_outlined, _openLiveTv),
+          ],
           shortcut(
             '设置',
             Icons.settings_outlined,
@@ -2111,6 +2120,13 @@ class _AndroidBrowserHomeState extends State<AndroidBrowserHome>
             children: [
               Expanded(child: _tabsButton()),
               Expanded(child: _downloadsButton()),
+              Expanded(
+                child: _button(
+                  Icons.live_tv_outlined,
+                  appText('电视直播'),
+                  _openLiveTv,
+                ),
+              ),
               Expanded(
                 child: _button(
                   Icons.bolt_rounded,

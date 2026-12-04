@@ -11,16 +11,22 @@ class QuickTransferFileViewItem {
     required this.path,
     required this.folder,
     required this.bytes,
-    required String? mime,
-    required Map<String, Object?>? source,
+    required this.mime,
+    required this.source,
   }) : media = _media(path, folder, mime, source);
 
   final List<String> path;
   final bool folder;
   final int? bytes;
+  final String? mime;
+  final Map<String, Object?>? source;
   final QuickTransferMediaItem? media;
 
   String get name => path.last;
+  String get extension {
+    final dot = name.lastIndexOf('.');
+    return dot < 0 ? '' : name.substring(dot + 1).toLowerCase();
+  }
 
   static QuickTransferMediaItem? _media(
     List<String> path,

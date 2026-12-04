@@ -6,6 +6,8 @@ class DownloadRate {
   final _samples = Queue<({Duration time, int bytes})>();
   int _rate = 0;
 
+  int get bytesPerSecond => _rate;
+
   int sample(int bytes, Duration time, {int initialRate = 0}) {
     if (_samples.isNotEmpty &&
         (time < _samples.last.time || bytes < _samples.last.bytes)) {

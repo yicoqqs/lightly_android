@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build the local HLS-to-MP4 helper for the ARM64 Android package.
+# Build the download muxer and live TV casting helper for ARM64 Android.
 # Usage: ANDROID_NDK_HOME=/path/to/ndk bash scripts/build-android-video.sh /path/to/ffmpeg-7.1.5
 : "${ANDROID_NDK_HOME:?Set ANDROID_NDK_HOME to the Android NDK directory}"
 source_dir=$(cd "${1:?Pass the unpacked FFmpeg source directory}" && pwd)
@@ -33,13 +33,15 @@ sh "$source_dir/configure" \
   --ar="$ndk/llvm-ar$suffix" --ranlib="$ndk/llvm-ranlib$suffix" \
   --nm="$ndk/llvm-nm$suffix" --strip="$ndk/llvm-strip$suffix" \
   --extra-ldflags=-Wl,-z,max-page-size=16384 \
-  --disable-everything --disable-autodetect --disable-network \
+  --disable-everything --disable-autodetect \
   --disable-doc --disable-debug --disable-ffprobe --disable-ffplay \
-  --disable-avdevice --disable-symver --enable-pic \
-  --enable-protocol=file --enable-demuxer=hls,mpegts,mov \
-  --enable-parser=h264,hevc,aac --enable-decoder=h264,hevc,aac \
-  --enable-muxer=mp4 --enable-bsf=aac_adtstoasc,extract_extradata \
-  --enable-filter=null,anull
+  --disable-avdevice --disable-symver --enable-pic --enable-jni --enable-mediacodec \
+  --enable-protocol=file,pipe,http,tcp,crypto --enable-demuxer=hls,mpegts,mov,flv,matroska \
+  --enable-parser=h264,hevc,aac \
+  --enable-decoder=h264,hevc,aac,mpeg2video,mp2,mp3,ac3,opus,h264_mediacodec,hevc_mediacodec \
+  --enable-encoder=h264_mediacodec,mpeg2video,aac \
+  --enable-muxer=mp4,mpegts --enable-bsf=aac_adtstoasc,extract_extradata \
+  --enable-filter=null,anull,scale,fps,setsar,format,aresample
 
 "${MAKE:-make}" -j "${JOBS:-8}" ffmpeg
 cp ffmpeg "$destination/liblightly_ffmpeg.so"

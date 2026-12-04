@@ -52,26 +52,49 @@ internal class QuickTransferHistory(private val context: Context) {
                     put("bytes", bytes)
                     put("tree_uri", tree?.toString())
                 })
-                db.compileStatement("INSERT INTO item (receipt, parent, name, folder, bytes, media_uri, mime) VALUES (?, ?, ?, ?, ?, ?, ?)")
-                    .use { insert ->
-                        for (entry in entries) {
-                            insert.bindLong(1, id)
-                            insert.bindString(2, entry.path.dropLast(1).joinToString("/"))
-                            insert.bindString(3, entry.path.last())
-                            insert.bindLong(4, if (entry.directory) 1L else 0L)
-                            if (entry.directory || entry.size == null) insert.bindNull(5) else insert.bindLong(5, entry.size)
-                            val media = mediaUris[entry.path]
-                            if (media == null) insert.bindNull(6) else insert.bindString(6, media.toString())
-                            if (entry.mime == null) insert.bindNull(7) else insert.bindString(7, entry.mime)
-                            insert.executeInsert()
-                        }
-                    }
+                insertItems(db, id, entries, mediaUris)
                 db.setTransactionSuccessful()
                 id
             } finally {
                 db.endTransaction()
             }
         }
+
+    @Synchronized
+    fun addExtracted(id: Long, entries: List<QuickTransferProtocol.Entry>) {
+        Database(context).use { store ->
+            val db = store.writableDatabase
+            db.beginTransaction()
+            try {
+                db.rawQuery("SELECT 1 FROM receipt WHERE id = ?", arrayOf(id.toString())).use { cursor ->
+                    check(cursor.moveToFirst())
+                }
+                insertItems(db, id, entries, emptyMap())
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        }
+    }
+
+    private fun insertItems(
+        db: SQLiteDatabase, id: Long, entries: List<QuickTransferProtocol.Entry>, mediaUris: Map<List<String>, Uri>,
+    ) {
+        db.compileStatement("INSERT INTO item (receipt, parent, name, folder, bytes, media_uri, mime) VALUES (?, ?, ?, ?, ?, ?, ?)")
+            .use { insert ->
+                for (entry in entries) {
+                    insert.bindLong(1, id)
+                    insert.bindString(2, entry.path.dropLast(1).joinToString("/"))
+                    insert.bindString(3, entry.path.last())
+                    insert.bindLong(4, if (entry.directory) 1L else 0L)
+                    if (entry.directory || entry.size == null) insert.bindNull(5) else insert.bindLong(5, entry.size)
+                    val media = mediaUris[entry.path]
+                    if (media == null) insert.bindNull(6) else insert.bindString(6, media.toString())
+                    if (entry.mime == null) insert.bindNull(7) else insert.bindString(7, entry.mime)
+                    insert.executeInsert()
+                }
+            }
+    }
 
     @Synchronized
     fun mediaLocation(id: Long, path: List<String>): MediaLocation = Database(context).use { store ->

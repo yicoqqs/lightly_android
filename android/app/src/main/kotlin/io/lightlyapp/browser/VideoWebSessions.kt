@@ -1,72 +1,86 @@
 package io.lightlyapp.browser
 
 import android.app.Activity
-import android.app.Dialog
-import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.Button
-import android.widget.LinearLayout
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import org.json.JSONObject
 import org.json.JSONTokener
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executors
+
+private const val douyinProfileUrl = "https://www.douyin.com/aweme/v1/web/user/profile/self/?aid=6383"
+private const val douyinUserAgent = "Mozilla/5.0 (Linux; x86_64) AppleWebKit/537.36 " +
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 internal class VideoWebSessions(private val activity: Activity) {
     private val handler = Handler(Looper.getMainLooper())
-    private var dialog: Dialog? = null
-    private var resolverId: String? = null
+    private val sessionWorker = Executors.newSingleThreadExecutor()
+    private var resolver: DouyinResolver? = null
     private val cookies get() = CookieManager.getInstance()
 
     fun handleLogin(call: MethodCall, result: MethodChannel.Result): Boolean {
         when (call.method) {
-            "hasDouyinSession" -> result.success(douyinSession() != null)
+            "hasDouyinSession" -> readDouyinSession(result)
             "bilibiliWebSession" -> result.success(bilibiliCookie())
-            "clearBilibiliWebSession" -> cookies.setCookie(
-                "https://api.bilibili.com/",
-                "SESSDATA=; Domain=bilibili.com; Path=/; Max-Age=0; Secure",
-            ) {
-                cookies.flush()
-                result.success(null)
-            }
-            "openDouyin" -> {
-                val previous = douyinSession()
-                open(
-                    url = "https://www.douyin.com/",
-                    title = activity.getString(R.string.sign_in_to_douyin),
-                    allowed = { it.host?.let { host -> host == "douyin.com" || host.endsWith(".douyin.com") } == true },
-                    result = result,
-                    inspect = { _, done ->
-                        val current = douyinSession()
-                        if (current != null && current != previous) done(true)
-                    },
-                )
-            }
-            "openBilibili" -> {
-                val previous = sessionCookie(bilibiliCookie(), "SESSDATA")
-                open(
-                    url = "https://passport.bilibili.com/login",
-                    title = activity.getString(R.string.sign_in_to_bilibili),
-                    allowed = { it.host?.let { host -> host == "bilibili.com" || host.endsWith(".bilibili.com") } == true },
-                    result = result,
-                    inspect = { _, done ->
-                        bilibiliCookie()?.takeIf { sessionCookie(it, "SESSDATA") != previous }?.let(done)
-                    },
-                )
-            }
             else -> return false
         }
         return true
     }
 
-    private fun douyinSession(): String? {
-        val header = cookies.getCookie("https://www.douyin.com/")
-        return sessionCookie(header, "sessionid") ?: sessionCookie(header, "sessionid_ss")
+    private fun readDouyinSession(result: MethodChannel.Result) {
+        val header = cookies.getCookie(douyinProfileUrl)
+        if (header.isNullOrBlank()) {
+            result.success(false)
+            return
+        }
+        sessionWorker.execute {
+            val signedIn = runCatching { verifyDouyinSession(header) }.getOrNull()
+            handler.post {
+                if (!sessionWorker.isShutdown) result.success(signedIn)
+            }
+        }
+    }
+
+    private fun verifyDouyinSession(cookieHeader: String): Boolean? {
+        val connection = URL(douyinProfileUrl).openConnection() as HttpURLConnection
+        try {
+            connection.instanceFollowRedirects = false
+            connection.useCaches = false
+            connection.connectTimeout = 3_000
+            connection.readTimeout = 3_000
+            connection.setRequestProperty("Accept", "application/json")
+            connection.setRequestProperty("User-Agent", douyinUserAgent)
+            connection.setRequestProperty("Referer", "https://www.douyin.com/")
+            connection.setRequestProperty("Cookie", cookieHeader)
+            when (connection.responseCode) {
+                HttpURLConnection.HTTP_UNAUTHORIZED -> return false
+                HttpURLConnection.HTTP_OK -> Unit
+                else -> return null
+            }
+            val profile = connection.inputStream.bufferedReader().use { JSONObject(it.readText()) }
+            return when (profile.optInt("status_code", -1)) {
+                8 -> false // The profile endpoint reports an unauthenticated session.
+                0 -> profile.optJSONObject("user")?.optString("uid")
+                    ?.toLongOrNull()?.takeIf { it > 0 }?.let { true }
+                else -> null
+            }
+        } finally {
+            connection.disconnect()
+        }
     }
 
     private fun bilibiliCookie() = cookies.getCookie("https://api.bilibili.com/")
@@ -82,7 +96,7 @@ internal class VideoWebSessions(private val activity: Activity) {
         val requestId = call.argument<String>("requestId")
         when (call.method) {
             "cancel" -> {
-                if (requestId != null && resolverId == requestId) dialog?.dismiss()
+                resolver?.takeIf { it.requestId == requestId }?.cancel()
                 result.success(null)
             }
             "resolve" -> {
@@ -93,126 +107,128 @@ internal class VideoWebSessions(private val activity: Activity) {
                     result.error("invalid_work", activity.getString(R.string.invalid_douyin_video_link), null)
                     return
                 }
-                if (dialog != null) {
-                    result.error("busy", activity.getString(R.string.the_sign_in_window_is_open), null)
+                if (resolver != null) {
+                    result.error("busy", activity.getString(R.string.douyin_resolver_busy), null)
                     return
                 }
-                resolverId = requestId
-                open(
-                    url = url,
-                    title = activity.getString(R.string.loading_douyin_video),
-                    allowed = { it.toString().substringBefore('?').substringBefore('#').trimEnd('/') == url },
-                    result = result,
-                    documentScript = "if (window === window.top) {\n" +
-                        "window.clearDownloadPublishWork=(data)=>{window.__lightlyWork=data;};\n$script\n}",
-                    inspect = { web, done ->
-                        web.evaluateJavascript("window.__lightlyWork || null") { value ->
-                            val work = runCatching { JSONTokener(value).nextValue() as? String }.getOrNull()
-                            if (!work.isNullOrEmpty() && work.length < 65536) done(work)
-                        }
-                    },
-                )
+                resolve(requestId, url, script, result)
             }
             else -> result.notImplemented()
         }
     }
 
-    private fun open(
+    private fun resolve(
+        requestId: String,
         url: String,
-        title: String,
-        allowed: (Uri) -> Boolean,
+        script: String,
         result: MethodChannel.Result,
-        documentScript: String? = null,
-        inspect: (WebView, (Any) -> Unit) -> Unit,
     ) {
-        if (dialog != null) {
-            result.error("busy", activity.getString(R.string.the_sign_in_window_is_open), null)
-            return
-        }
         val web = try {
-            WebView(activity)
+            object : WebView(activity) {
+                override fun dispatchTouchEvent(event: MotionEvent): Boolean = false
+            }
         } catch (_: RuntimeException) {
-            resolverId = null
             result.error("runtime_unavailable", activity.getString(R.string.could_not_start_the_system_webview), null)
             return
         }
-        val timeoutAt = android.os.SystemClock.uptimeMillis() + 45_000
-        val resolving = resolverId != null
-        val window = Dialog(activity, android.R.style.Theme_Material_Light_NoActionBar)
-        dialog = window
-        var returned = false
-        fun done(value: Any) {
-            if (returned || dialog != window) return
-            returned = true
-            cookies.flush()
-            result.success(value)
-            window.dismiss()
+        val request = DouyinResolver(requestId, url, web, result)
+        resolver = request
+        try {
+            request.start(script)
+        } catch (_: RuntimeException) {
+            request.fail("runtime_unavailable", R.string.could_not_start_the_system_webview)
         }
-        val poll = object : Runnable {
-            override fun run() {
-                if (dialog != window) return
-                if (resolving && android.os.SystemClock.uptimeMillis() >= timeoutAt) {
-                    returned = true
-                    result.error("timed_out", activity.getString(R.string.timed_out_loading_the_douyin_video), null)
-                    window.dismiss()
-                    return
-                }
-                if (webAddress(web.url)?.let(allowed) == true) inspect(web, ::done)
-                if (dialog == window) handler.postDelayed(this, 600)
-            }
-        }
-        web.settings.apply {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            allowFileAccess = false
-            allowContentAccess = false
-            if (resolving || url.contains("douyin.com")) {
-                userAgentString = "Mozilla/5.0 (Linux; x86_64) AppleWebKit/537.36 " +
-                    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            }
-        }
-        val injectEarly = documentScript != null &&
-            WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
-        if (injectEarly) {
-            WebViewCompat.addDocumentStartJavaScript(web, documentScript, setOf("https://www.douyin.com"))
-        }
-        web.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                if (!request.isForMainFrame) return false
-                return request.url.scheme != "https" || !allowed(request.url)
-            }
-            override fun onPageFinished(view: WebView, page: String?) {
-                if (!injectEarly && documentScript != null && webAddress(page)?.let(allowed) == true) {
-                    web.evaluateJavascript(documentScript, null)
-                }
-            }
-        }
-        val root = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(Button(context).apply {
-                text = activity.getString(R.string.close_web_session, title)
-                setOnClickListener { window.dismiss() }
-            })
-            addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
-        }
-        window.setContentView(root)
-        window.setOnDismissListener {
-            val cancelled = resolverId != null
-            resolverId = null
-            dialog = null
-            handler.removeCallbacks(poll)
-            root.removeView(web)
-            web.destroy()
-            if (!returned) {
-                if (cancelled) result.error("cancelled", activity.getString(R.string.canceled), null)
-                else result.success(null)
-            }
-        }
-        window.show()
-        window.window?.setLayout(-1, -1)
-        web.loadUrl(url)
-        handler.post(poll)
     }
 
-    fun close() { dialog?.dismiss() }
+    private inner class DouyinResolver(
+        val requestId: String,
+        private val url: String,
+        private val web: WebView,
+        private val result: MethodChannel.Result,
+    ) : Runnable {
+        private val timeoutAt = SystemClock.uptimeMillis() + 45_000
+
+        fun start(script: String) {
+            web.settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                allowFileAccess = false
+                allowContentAccess = false
+                mediaPlaybackRequiresUserGesture = true
+                userAgentString = douyinUserAgent
+            }
+            val documentScript = "if (window === window.top) {\n" +
+                "window.clearDownloadPublishWork=(data)=>{window.__lightlyWork=data;};\n$script\n}"
+            val injectEarly = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+            if (injectEarly) {
+                WebViewCompat.addDocumentStartJavaScript(web, documentScript, setOf("https://www.douyin.com"))
+            }
+            web.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+                    request.isForMainFrame && !isWorkPage(request.url.toString())
+
+                override fun onPageFinished(view: WebView, page: String?) {
+                    if (!injectEarly && resolver === this@DouyinResolver && isWorkPage(page)) {
+                        view.evaluateJavascript(documentScript, null)
+                    }
+                }
+
+                override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                    fail("runtime_unavailable", R.string.could_not_start_the_system_webview)
+                    return true
+                }
+            }
+
+            // Keep a full viewport for the page scripts while Flutter owns all visible UI.
+            web.alpha = 0f
+            web.isFocusableInTouchMode = false
+            web.isFocusable = false
+            web.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            val content = activity.findViewById<ViewGroup>(android.R.id.content)
+            content.addView(web, 0, ViewGroup.LayoutParams(-1, -1))
+            web.loadUrl(url)
+            handler.post(this)
+        }
+
+        override fun run() {
+            if (resolver !== this) return
+            if (SystemClock.uptimeMillis() >= timeoutAt) {
+                fail("timed_out", R.string.timed_out_loading_the_douyin_video)
+                return
+            }
+            if (isWorkPage(web.url)) {
+                web.evaluateJavascript("window.__lightlyWork || null") { value ->
+                    val work = runCatching { JSONTokener(value).nextValue() as? String }.getOrNull()
+                    if (!work.isNullOrEmpty() && work.length < 65536 && finish()) {
+                        cookies.flush()
+                        result.success(work)
+                    }
+                }
+            }
+            if (resolver === this) handler.postDelayed(this, 600)
+        }
+
+        private fun isWorkPage(page: String?) =
+            page?.substringBefore('?')?.substringBefore('#')?.trimEnd('/') == url
+
+        private fun finish(): Boolean {
+            if (resolver !== this) return false
+            resolver = null
+            handler.removeCallbacks(this)
+            (web.parent as? ViewGroup)?.removeView(web)
+            web.destroy()
+            return true
+        }
+
+        fun fail(code: String, message: Int) {
+            if (finish()) result.error(code, activity.getString(message), null)
+        }
+
+        fun cancel() = fail("cancelled", R.string.canceled)
+    }
+
+    fun close() {
+        sessionWorker.shutdownNow()
+        resolver?.cancel()
+    }
 }

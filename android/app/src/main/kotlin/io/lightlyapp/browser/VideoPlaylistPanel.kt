@@ -17,13 +17,15 @@ import kotlin.math.roundToInt
 internal class VideoPlaylistPanel(
     private val activity: Activity,
     private val accent: Int,
+    private val live: Boolean = false,
     select: (Int) -> Unit,
     changeMode: (Int) -> Unit,
     close: () -> Unit,
 ) : FrameLayout(activity) {
     private var names = emptyList<String>()
     private var current = -1
-    private val modeNames = listOf(activity.getString(R.string.play_in_order), activity.getString(R.string.repeat), activity.getString(R.string.shuffle))
+    private val modeNames = if (live) emptyList() else
+        listOf(activity.getString(R.string.play_in_order), activity.getString(R.string.repeat), activity.getString(R.string.shuffle))
     private val modeControls = modeNames.mapIndexed { index, name ->
         label(name, 13f).apply {
             gravity = Gravity.CENTER
@@ -51,7 +53,9 @@ internal class VideoPlaylistPanel(
                 }
                 val selected = position == current
                 row.text = names[position]
-                row.contentDescription = if (selected) activity.getString(R.string.current_playlist_video, names[position]) else null
+                    row.contentDescription = if (selected) activity.getString(
+                        if (live) R.string.current_tv_channel else R.string.current_playlist_video, names[position],
+                    ) else null
                 row.isSelected = selected
                 row.setTextColor(if (selected) accent else Color.WHITE)
                 row.setBackgroundColor(if (selected) Color.argb(38, 105, 224, 199) else Color.TRANSPARENT)
@@ -66,7 +70,7 @@ internal class VideoPlaylistPanel(
         addView(LinearLayout(activity).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(16), 0, dp(4), 0)
-            addView(label(activity.getString(R.string.playlist), 18f).apply {
+            addView(label(activity.getString(if (live) R.string.tv_channels else R.string.playlist), 18f).apply {
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             }, LinearLayout.LayoutParams(0, -2, 1f))
             addView(label(activity.getString(R.string.close), 14f).apply {
@@ -76,10 +80,12 @@ internal class VideoPlaylistPanel(
                 setOnClickListener { close() }
             }, LinearLayout.LayoutParams(dp(56), dp(48)))
         }, LinearLayout.LayoutParams(-1, dp(52)))
-        addView(LinearLayout(activity).apply {
-            setPadding(dp(8), 0, dp(8), dp(4))
-            modeControls.forEach { addView(it, LinearLayout.LayoutParams(0, dp(44), 1f)) }
-        }, LinearLayout.LayoutParams(-1, -2))
+        if (!live) {
+            addView(LinearLayout(activity).apply {
+                setPadding(dp(8), 0, dp(8), dp(4))
+                modeControls.forEach { addView(it, LinearLayout.LayoutParams(0, dp(44), 1f)) }
+            }, LinearLayout.LayoutParams(-1, -2))
+        }
         addView(FrameLayout(activity).apply {
             addView(list, FrameLayout.LayoutParams(-1, -1))
             addView(status, FrameLayout.LayoutParams(-1, -1))

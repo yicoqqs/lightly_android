@@ -1,6 +1,93 @@
 import 'dart:io';
 import 'app_language.dart';
 
+/// Resolves the primary-storage document URIs also exposed as local files.
+String? primaryDocumentPath(String source, String? publicDownloads) {
+  final uri = Uri.tryParse(source);
+  if (publicDownloads == null ||
+      uri?.scheme != 'content' ||
+      uri?.authority != 'com.android.externalstorage.documents') {
+    return null;
+  }
+  final segments = uri!.pathSegments;
+  if (segments.length < 2 || segments[segments.length - 2] != 'document') {
+    return null;
+  }
+  final id = segments.last;
+  if (!id.startsWith('primary:')) return null;
+  final parts = id.substring('primary:'.length).split('/');
+  if (parts.any(
+    (part) =>
+        part.isEmpty ||
+        part == '.' ||
+        part == '..' ||
+        part.contains('\\') ||
+        part.contains('\x00'),
+  )) {
+    return null;
+  }
+  return File.fromUri(
+    Directory(
+      publicDownloads,
+    ).parent.uri.resolve(parts.map(Uri.encodeComponent).join('/')),
+  ).path;
+}
+
+class StorageEntryChange {
+  const StorageEntryChange(
+    this.source,
+    this.destination, {
+    required this.folder,
+  });
+
+  final String source;
+  final String? destination;
+  final bool folder;
+
+  /// Returns the original value for unaffected paths and null for deletions.
+  String? apply(String path) {
+    if (path == source) return destination;
+    if (folder &&
+        Uri.tryParse(source)?.authority ==
+            'com.android.externalstorage.documents') {
+      final from = Uri.parse(source);
+      final candidate = Uri.tryParse(path);
+      if (candidate?.authority == from.authority &&
+          candidate!.pathSegments.isNotEmpty &&
+          from.pathSegments.isNotEmpty) {
+        final prefix = '${from.pathSegments.last}/';
+        final id = candidate.pathSegments.last;
+        if (id.startsWith(prefix)) {
+          if (destination == null) return null;
+          final target = Uri.parse(destination!);
+          return target
+              .replace(
+                pathSegments: [
+                  ...target.pathSegments.take(target.pathSegments.length - 1),
+                  '${target.pathSegments.last}/${id.substring(prefix.length)}',
+                ],
+              )
+              .toString();
+        }
+      }
+    }
+    if (!File(path).isAbsolute || !File(source).isAbsolute) return path;
+    final from = File(source).absolute.uri.normalizePath();
+    final candidate = File(path).absolute.uri.normalizePath();
+    String key(String value) =>
+        Platform.isWindows ? value.toLowerCase() : value;
+    if (key(from.path) == key(candidate.path)) return destination;
+    final prefix = '${from.path}/';
+    if (!folder || !key(candidate.path).startsWith(key(prefix))) return path;
+    if (destination == null) return null;
+    return File.fromUri(
+      Directory(
+        destination!,
+      ).absolute.uri.resolve(candidate.path.substring(prefix.length)),
+    ).path;
+  }
+}
+
 class StorageFileOperations {
   const StorageFileOperations(this.root);
 
@@ -53,7 +140,7 @@ class StorageFileOperations {
     await source.delete(recursive: source is Directory);
   }
 
-  Future<void> transfer(
+  Future<FileSystemEntity> transfer(
     FileSystemEntity entry,
     Directory destination,
     String name, {
@@ -70,15 +157,14 @@ class StorageFileOperations {
       throw FileSystemException(appText('不能放入文件夹自身的子目录'), target);
     }
     if (move) {
-      await source.rename(target);
-      return;
+      return source.rename(target);
     }
 
     final staging = await parent.createTemp('.lightly-copy-');
     try {
       final stagedPath = '${staging.path}${Platform.pathSeparator}item';
       final staged = await _copy(source, stagedPath);
-      await staged.rename(_unusedPath(parent, name));
+      return await staged.rename(_unusedPath(parent, name));
     } finally {
       await staging.delete(recursive: true);
     }

@@ -142,6 +142,23 @@ pub(super) fn serve(request: Request, task: Shared) {
         }
         (task.total, task.generation)
     };
+    serve_media(request, total, "application/octet-stream", |start, end| {
+        MediaReader {
+            task,
+            offset: start,
+            end,
+            total,
+            generation,
+        }
+    });
+}
+
+pub(super) fn serve_media<R: Read>(
+    request: Request,
+    total: u64,
+    content_type: &str,
+    reader: impl FnOnce(u64, u64) -> R,
+) {
     if !matches!(request.method().as_str(), "GET" | "HEAD") {
         let _ = request.respond(Response::empty(405));
         return;
@@ -168,7 +185,7 @@ pub(super) fn serve(request: Request, task: Shared) {
     };
     let mut headers = vec![
         Header::from_bytes("Accept-Ranges", "bytes").unwrap(),
-        Header::from_bytes("Content-Type", "application/octet-stream").unwrap(),
+        Header::from_bytes("Content-Type", content_type).unwrap(),
         Header::from_bytes("Cache-Control", "no-store").unwrap(),
     ];
     if range.is_some() {
@@ -181,13 +198,7 @@ pub(super) fn serve(request: Request, task: Shared) {
         );
     }
     let status = if range.is_some() { 206 } else { 200 };
-    let reader = MediaReader {
-        task,
-        offset: start,
-        end,
-        total,
-        generation,
-    };
+    let reader = reader(start, end).take(end - start);
     let response = Response::new(status.into(), headers, reader, Some(length), None)
         .with_chunked_threshold(usize::MAX);
     let _ = request.respond(response);

@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 
 import 'android_storage.dart';
 import 'cast_server.dart';
+import 'live_cast_transcoder.dart';
 import 'video_playlist.dart';
 import 'app_language.dart';
 
@@ -486,6 +487,40 @@ class _DlnaActionError extends StateError {
       (code == 701 && description?.toLowerCase() == 'invalid name');
 }
 
+class CastChannelSwitchFailure implements Exception {
+  CastChannelSwitchFailure._(
+    this._action,
+    this._cause, {
+    String? mode,
+    String? relayStatus,
+  }) : detail = [
+         if (mode != null) mode,
+         _describeDlnaError(_action, _cause),
+         if (relayStatus != null) relayStatus,
+       ].join(' · ');
+
+  final String _action;
+  final Object _cause;
+  final String detail;
+
+  bool get _uriTimedOut =>
+      _action == 'SetAVTransportURI' && _cause is TimeoutException;
+
+  bool get _needsTransportReset => switch (_cause) {
+    _DlnaActionError(code: 501 || 701 || 705) => true,
+    _DlnaActionError(code: null, :final statusCode) => statusCode >= 500,
+    _ => false,
+  };
+
+  bool get _canRelay =>
+      _uriTimedOut ||
+      _needsTransportReset ||
+      switch (_cause) {
+        _DlnaActionError(code: 714 || 715 || 716) => true,
+        _ => false,
+      };
+}
+
 String _describeDlnaError(String action, Object error) => switch (error) {
   _DlnaActionError(:final statusCode, :final code, :final description) => [
     action,
@@ -565,7 +600,8 @@ class DlnaController {
     required String title,
     required String mime,
     String? dlnaContentFeatures,
-  }) => _action('SetAVTransportURI', {
+    Duration? timeout,
+  }) => _actionAt(device.controlUrl, device.serviceType, 'SetAVTransportURI', {
     'InstanceID': '0',
     'CurrentURI': url,
     'CurrentURIMetaData': _metadata(
@@ -574,7 +610,7 @@ class DlnaController {
       mime: mime,
       dlnaContentFeatures: dlnaContentFeatures,
     ),
-  });
+  }, timeout: timeout);
 
   Future<void> play({Duration? from, double speed = 1}) async {
     final transportSpeed = castPlaybackSpeeds[speed];
@@ -737,8 +773,36 @@ class DlnaController {
     Uri url,
     String service,
     String action,
-    Map<String, String> arguments,
-  ) async {
+    Map<String, String> arguments, {
+    Duration? timeout,
+  }) async {
+    if (timeout == null) {
+      return _sendAction(_client, url, service, action, arguments);
+    }
+    // A timed-out receiver request must not occupy the connection used for recovery.
+    final client = HttpClient()..connectionTimeout = timeout;
+    try {
+      return await _sendAction(
+        client,
+        url,
+        service,
+        action,
+        arguments,
+        closeConnection: true,
+      ).timeout(timeout);
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<String> _sendAction(
+    HttpClient client,
+    Uri url,
+    String service,
+    String action,
+    Map<String, String> arguments, {
+    bool closeConnection = false,
+  }) async {
     final body =
         '<?xml version="1.0" encoding="utf-8"?>'
         '<s:Envelope s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" '
@@ -746,7 +810,8 @@ class DlnaController {
         '<s:Body><u:$action xmlns:u="${escapeXml(service)}">'
         '${arguments.entries.map((entry) => '<${entry.key}>${escapeXml(entry.value)}</${entry.key}>').join()}'
         '</u:$action></s:Body></s:Envelope>';
-    final request = await _client.postUrl(url);
+    final request = await client.postUrl(url);
+    if (closeConnection) request.persistentConnection = false;
     request.headers.set(
       HttpHeaders.contentTypeHeader,
       'text/xml; charset="utf-8"',
@@ -865,22 +930,33 @@ Future<void> _releaseCastDevice(
   }
 }
 
-/// One active cast: the local media server plus the renderer session.
+enum LiveCastMode { direct, original, compatibility }
+
+/// One active cast: its playback address and renderer session.
+typedef LiveCastChannel = ({String media, String title, String group});
+typedef LiveCastSelection = ({List<LiveCastChannel> channels, int index});
+
 class CastSession extends ChangeNotifier {
   CastSession._(
     this._controller,
     this._server,
-    this.backgroundEnabled,
+    this._backgroundEnabled,
+    this.live,
     this._media,
     this._title,
     this._playlistSession,
     this._playlist,
+    this.liveChannels,
+    this._liveChannelIndex,
   );
 
   DlnaController _controller;
   CastServer _server;
   String? _mime;
-  final bool backgroundEnabled;
+  bool _backgroundEnabled;
+  final bool live;
+  final List<LiveCastChannel> liveChannels;
+  int? _liveChannelIndex;
   String _media;
   String _title;
   final VideoPlaylistSession? _playlistSession;
@@ -894,6 +970,9 @@ class CastSession extends ChangeNotifier {
   final _stopped = Completer<void>();
   Timer? _playbackWatch;
   bool _rendererReportedPlayback = false;
+  bool _directStartFailed = false;
+  bool _stopBeforeLiveSwitch = false;
+  bool _preferLiveRelay = false;
   bool _paused = false;
   double _playbackSpeed = 1;
   final _rejectedPlaybackSpeeds = <double>{};
@@ -904,7 +983,21 @@ class CastSession extends ChangeNotifier {
   String get mediaUrl => _server.playUrl;
   String get media => _media;
   String get title => _title;
+  bool get backgroundEnabled => _backgroundEnabled;
+  bool get directStartFailed => _directStartFailed;
+  LiveCastMode? get liveMode => !live
+      ? null
+      : _server.direct
+      ? LiveCastMode.direct
+      : _server.liveTranscoder?.original == true
+      ? LiveCastMode.original
+      : LiveCastMode.compatibility;
+  ValueListenable<CastVideoFormat?>? get liveFormat =>
+      _server.liveTranscoder?.format;
+  Future<CastVideoFormat?> readVideoFormat() => _server.readVideoFormat();
+  bool get isDownloadPreview => _server.isDownloadPreview;
   VideoPlaylist? get playlist => _playlist;
+  int? get liveChannelIndex => _liveChannelIndex;
   String? get playlistError => _playlistError;
   bool get switching => _switching;
   double get playbackSpeed => _playbackSpeed;
@@ -937,8 +1030,34 @@ class CastSession extends ChangeNotifier {
   }
 
   Future<void> resume() async {
+    if (_directStartFailed) {
+      await _controller.setMedia(
+        url: mediaUrl,
+        title: title,
+        mime: _mime ?? _server.mime,
+      );
+    }
     final speed = await _playAtSavedSpeed(_controller, _playbackSpeed);
+    _directStartFailed = false;
     _didPlay(speed);
+  }
+
+  Future<void> setLiveMode(LiveCastMode mode) async {
+    if (!live || liveMode == mode) return;
+    await CastManager.instance._replaceCastServer(
+      this,
+      (previous) async => mode == LiveCastMode.direct
+          ? previous.asDirect()
+          : previous.forDevice(
+              device.host,
+              transcoder: LiveCastTranscoder(
+                '${AndroidStorage.nativeLibraries}/liblightly_ffmpeg.so',
+                original: mode == LiveCastMode.original,
+              ),
+            ),
+    );
+    if (mode == LiveCastMode.direct && liveMode == mode)
+      _preferLiveRelay = false;
   }
 
   void _didPlay(double speed) {
@@ -1082,6 +1201,7 @@ class CastSession extends ChangeNotifier {
   Future<int?> getVolume() => _controller.getVolume();
 
   Future<({Duration? position, Duration? duration})> positionInfo() async {
+    if (live) return (position: null, duration: null);
     final server = _server;
     final raw = await _controller.positionInfo();
     final info = (
@@ -1120,6 +1240,18 @@ class CastSession extends ChangeNotifier {
   Future<void> playPlaylistItem(int index) =>
       CastManager.instance._playEpisode(this, index);
 
+  Future<void> playLiveChannel(int index) async {
+    RangeError.checkValidIndex(index, liveChannels);
+    if (index == _liveChannelIndex) return;
+    final channel = liveChannels[index];
+    final applied = await CastManager.instance._replaceCastServer(
+      this,
+      (previous) => previous.forLiveChannel(channel.media, device.host),
+      liveChannelIndex: index,
+    );
+    if (applied == null) throw StateError(appText('无法切换频道，请重试'));
+  }
+
   void _setSwitching(bool value) {
     _switching = value;
     notifyListeners();
@@ -1147,6 +1279,7 @@ class CastSession extends ChangeNotifier {
       if (!identical(server, _server) || switching) return state;
       if (state == 'PLAYING') {
         _rendererReportedPlayback = true;
+        _directStartFailed = false;
         if (info.speed case final speed?
             when active &&
                 !_changingPlaybackSpeed &&
@@ -1230,7 +1363,8 @@ class CastSession extends ChangeNotifier {
           return;
         unreachable = 0;
         final ended =
-            state == 'NO_MEDIA_PRESENT' ||
+            (state == 'NO_MEDIA_PRESENT' &&
+                (!_server.direct || _rendererReportedPlayback)) ||
             (_rendererReportedPlayback && state == 'STOPPED');
         final watchingPlaylist = _playlist != null && _rendererReportedPlayback;
         final playing = state == 'PLAYING';
@@ -1329,6 +1463,8 @@ class CastManager {
   CastManager._();
 
   static final CastManager instance = CastManager._();
+  static const _directLiveUriTimeout = Duration(seconds: 3);
+  static const _relayLiveUriTimeout = Duration(seconds: 6);
 
   final _current = ValueNotifier<CastSession?>(null);
   bool _changingSession = false;
@@ -1356,49 +1492,97 @@ class CastManager {
     Duration? position,
     String? mime,
     String? userAgent,
+    bool live = false,
     VideoPlaylistSession? playlistSession,
+    LiveCastSelection? liveSelection,
   }) async {
     if (_changingSession) throw StateError(appText('正在切换投屏，请稍候'));
     _changingSession = true;
     try {
-      final playlist = await playlistSession?.playlistFor(media);
-      final server = await CastServer.start(
-        media: media,
-        page: page,
-        title: title,
-        host: device.host,
-        userAgent: userAgent,
-      );
+      final channels = live && liveSelection != null
+          ? List<LiveCastChannel>.unmodifiable(liveSelection.channels)
+          : const <LiveCastChannel>[];
+      final channelIndex = channels.isEmpty ? null : liveSelection!.index;
+      if (channelIndex != null) {
+        RangeError.checkValidIndex(channelIndex, channels);
+        if (channels[channelIndex].media != media) {
+          throw ArgumentError.value(channelIndex, 'liveSelection.index');
+        }
+      }
+      final playlist = live ? null : await playlistSession?.playlistFor(media);
+      final startPosition = live ? null : position;
+      var server = live
+          ? CastServer.direct(media, page: page, userAgent: userAgent)
+          : await CastServer.start(
+              media: media,
+              page: page,
+              title: title,
+              host: device.host,
+              userAgent: userAgent,
+            );
       final controller = DlnaController(device);
       try {
         final previous = session;
-        final backgroundEnabled = await _setBackgroundCast(
-          playlist == null ? title : appText('视频正在电视上播放'),
-        );
+        final backgroundEnabled = server.direct
+            ? false
+            : await _setBackgroundCast(
+                    playlist == null ? title : appText('视频正在电视上播放'),
+                  ) ||
+                  (previous?.backgroundEnabled ?? false);
         _current.value = null;
         if (previous != null) previous._savePosition(previous._lastPosition);
         await previous?._close(stopRenderer: true);
-        await controller.setMedia(
-          url: server.playUrl,
-          title: title,
-          mime: mime ?? CastServer.contentTypeFor(_nameOf(server.playUrl)),
-          dlnaContentFeatures: server.dlnaContentFeatures,
-        );
-        await controller.play(from: position);
+        if (server.direct && previous?.backgroundEnabled == true) {
+          await _setBackgroundCast(null);
+        }
         final started =
             CastSession._(
                 controller,
                 server,
-                backgroundEnabled || (previous?.backgroundEnabled ?? false),
+                backgroundEnabled,
+                live,
                 media,
                 title,
                 playlistSession,
                 playlist,
+                channels,
+                channelIndex,
               )
               .._mime = mime
-              .._lastPosition = position;
+              .._lastPosition = startPosition;
+        if (live) {
+          try {
+            server = await _loadLiveChannel(
+              started,
+              (media: media, title: title, group: ''),
+              server,
+              () {},
+              directMime: mime,
+            );
+            started._server = server;
+            if (!server.direct) {
+              started._mime = null;
+              started._backgroundEnabled = await _setBackgroundCast(title);
+            }
+          } on CastChannelSwitchFailure catch (failure) {
+            started._directStartFailed = true;
+            started._recordPlayback(failure.detail);
+            debugPrint('Live cast setup: ${failure.detail}');
+          } catch (failure) {
+            started._directStartFailed = true;
+            debugPrint('Live cast setup: ${failure.runtimeType}');
+          }
+        } else {
+          await controller.setMedia(
+            url: server.playUrl,
+            title: title,
+            mime: mime ?? server.mime,
+            dlnaContentFeatures: server.dlnaContentFeatures,
+          );
+          await controller.play(from: startPosition);
+        }
         _current.value = started;
-        unawaited(started._checkPlaybackSpeedCapabilities());
+        if (!live) unawaited(started._checkPlaybackSpeedCapabilities());
         _watch(started);
         unawaited(_saveDevice(device));
         return started;
@@ -1442,9 +1626,7 @@ class CastManager {
           url: server.playUrl,
           title: expected.title,
           dlnaContentFeatures: server.dlnaContentFeatures,
-          mime:
-              expected._mime ??
-              CastServer.contentTypeFor(_nameOf(server.playUrl)),
+          mime: expected._mime ?? server.mime,
         );
         accepted = true;
         await controller.play(
@@ -1462,10 +1644,13 @@ class CastManager {
         .._lastPosition = position
         .._lastTransport = null
         .._rendererReportedPlayback = false
+        .._stopBeforeLiveSwitch = false
+        .._preferLiveRelay = false
+        .._directStartFailed = false
         .._paused = paused
         .._playbackSpeed = 1;
       expected._rejectedPlaybackSpeeds.clear();
-      unawaited(expected._checkPlaybackSpeedCapabilities());
+      if (!expected.live) unawaited(expected._checkPlaybackSpeedCapabilities());
       expected._recordPlayback(appText('已切换投屏设备'));
       _watch(expected);
       unawaited(_saveDevice(device));
@@ -1478,40 +1663,86 @@ class CastManager {
     }
   }
 
-  Future<Duration?> _seekHls(CastSession session, Duration position) async {
+  Future<Duration?> _seekHls(CastSession session, Duration position) =>
+      _replaceCastServer(
+        session,
+        (previous) => previous.fromHlsPosition(position, session.device.host),
+      );
+
+  Future<Duration?> _replaceCastServer(
+    CastSession session,
+    Future<CastServer?> Function(CastServer) replacement, {
+    int? liveChannelIndex,
+  }) async {
     if (_changingSession || !session.active) return null;
     _changingSession = true;
     final change = _pendingChange = Completer<void>();
     session._setSwitching(true);
     final previous = session._server;
     final controller = session._controller;
-    final mime =
-        session._mime ?? CastServer.contentTypeFor(_nameOf(previous.playUrl));
+    final mime = session._mime ?? previous.mime;
     final previousPosition = session._lastPosition ?? previous.playbackOffset;
     final previousSpeed = session._playbackSpeed;
+    final channel = liveChannelIndex == null
+        ? null
+        : session.liveChannels[liveChannelIndex];
+    final title = channel?.title ?? session.title;
     CastServer? next;
     var changedMedia = false;
     var paused = session._paused;
     try {
-      next = await previous.fromHlsPosition(position, session.device.host);
+      next = await replacement(previous);
       if (next == null) return null;
-      paused = await _readPaused(controller, paused);
-      await controller.setMedia(
-        url: next.playUrl,
-        title: session.title,
-        mime: mime,
-      );
-      changedMedia = true;
-      final speed = await _playAtSavedSpeed(controller, previousSpeed);
-      if (paused) await controller.pause();
+      var speed = 1.0;
+      if (channel != null) {
+        next = await _loadLiveChannel(
+          session,
+          channel,
+          next,
+          () => changedMedia = true,
+        );
+      } else {
+        paused = await _readPaused(controller, paused);
+        await controller.setMedia(
+          url: next.playUrl,
+          title: title,
+          mime: session._mime ?? next.mime,
+          dlnaContentFeatures: next.dlnaContentFeatures,
+        );
+        changedMedia = true;
+        speed = await _playAtSavedSpeed(controller, previousSpeed);
+        if (next.liveTranscoder case final liveTranscoder?) {
+          await liveTranscoder.started.timeout(const Duration(seconds: 12));
+        }
+        if (paused) await controller.pause();
+      }
+      var backgroundEnabled = session.backgroundEnabled;
+      if (previous.direct != next.direct) {
+        if (next.direct) {
+          if (backgroundEnabled) await _setBackgroundCast(null);
+          backgroundEnabled = false;
+        } else {
+          backgroundEnabled = await _setBackgroundCast(title);
+        }
+      }
       final newPosition = next.playbackOffset;
       session
         .._server = next
+        .._backgroundEnabled = backgroundEnabled
+        .._directStartFailed = false
         .._lastPosition = newPosition
         .._lastDuration = next.originalDuration
         .._rendererReportedPlayback = false
-        .._paused = paused
+        .._lastTransport = null
+        .._paused = channel == null && paused
         .._playbackSpeed = speed;
+      if (channel != null) {
+        session
+          .._media = channel.media
+          .._title = channel.title
+          .._mime = null
+          .._liveChannelIndex = liveChannelIndex;
+      }
       next = null;
       _watch(session);
       try {
@@ -1521,12 +1752,18 @@ class CastManager {
       }
       return newPosition;
     } catch (_) {
-      if (changedMedia) {
+      if (changedMedia && !session.directStartFailed) {
         try {
           await controller.setMedia(
             url: previous.playUrl,
             title: session.title,
             mime: mime,
+            dlnaContentFeatures: previous.dlnaContentFeatures,
+            timeout: channel == null
+                ? null
+                : previous.direct
+                ? _directLiveUriTimeout
+                : _relayLiveUriTimeout,
           );
           await _playAtSavedSpeed(
             controller,
@@ -1549,6 +1786,112 @@ class CastManager {
         session._setSwitching(false);
       }
     }
+  }
+
+  Future<CastServer> _loadLiveChannel(
+    CastSession session,
+    LiveCastChannel channel,
+    CastServer initial,
+    void Function() rendererChanged, {
+    String? directMime,
+  }) async {
+    final controller = session._controller;
+
+    Future<void> stop() async {
+      try {
+        await controller.stop();
+        rendererChanged();
+      } on _DlnaActionError catch (error) {
+        if (error.code != 501 && error.code != 701) {
+          throw CastChannelSwitchFailure._('Stop', error);
+        }
+        // An idle receiver may reject Stop and still accept a new URI.
+      } catch (error) {
+        throw CastChannelSwitchFailure._('Stop', error);
+      }
+    }
+
+    Future<void> start(CastServer server) async {
+      var action = 'SetAVTransportURI';
+      try {
+        await controller.setMedia(
+          url: server.playUrl,
+          title: channel.title,
+          mime: server.direct ? directMime ?? server.mime : server.mime,
+          dlnaContentFeatures: server.dlnaContentFeatures,
+          timeout: server.direct ? _directLiveUriTimeout : _relayLiveUriTimeout,
+        );
+        rendererChanged();
+        action = 'Play';
+        await controller.play();
+      } catch (error) {
+        final relay = server.liveTranscoder;
+        final String? relayStatus;
+        if (relay == null ||
+            action != 'SetAVTransportURI' ||
+            error is! TimeoutException) {
+          relayStatus = null;
+        } else if (relay.sentMedia) {
+          relayStatus = appText('中继已发送视频数据');
+        } else if (relay.receivedRequest) {
+          relayStatus = appText('电视已访问中继，视频还未发出');
+        } else {
+          relayStatus = appText('电视未访问中继地址');
+        }
+        final failure = CastChannelSwitchFailure._(
+          action,
+          error,
+          mode: relay == null ? null : appText(relay.original ? '原画' : '兼容转码'),
+          relayStatus: relayStatus,
+        );
+        if (failure._uriTimedOut) rendererChanged();
+        throw failure;
+      }
+    }
+
+    Future<void> load(CastServer server) async {
+      final stopFirst = session._stopBeforeLiveSwitch;
+      if (stopFirst) await stop();
+      try {
+        await start(server);
+      } on CastChannelSwitchFailure catch (failure) {
+        if (stopFirst || !failure._needsTransportReset) rethrow;
+        session._recordPlayback(failure.detail);
+        await stop();
+        await start(server);
+        if (failure._cause case _DlnaActionError(code: 701 || 705)) {
+          session._stopBeforeLiveSwitch = true;
+        }
+      }
+    }
+
+    if (!initial.direct || !session._preferLiveRelay) {
+      try {
+        await load(initial);
+        return initial;
+      } on CastChannelSwitchFailure catch (failure) {
+        if (!initial.direct || !failure._canRelay) rethrow;
+        session._recordPlayback(failure.detail);
+        debugPrint('Live cast direct: ${failure.detail}; using relay');
+        if (failure._uriTimedOut) session._preferLiveRelay = true;
+      }
+    }
+    final relay = await initial.forLiveChannel(
+      channel.media,
+      session.device.host,
+      transcoder: LiveCastTranscoder(
+        '${AndroidStorage.nativeLibraries}/liblightly_ffmpeg.so',
+        original: true,
+      ),
+    );
+    try {
+      await load(relay);
+    } catch (_) {
+      await relay.close();
+      rethrow;
+    }
+    await initial.close();
+    return relay;
   }
 
   void _watch(CastSession session) {
@@ -1631,7 +1974,7 @@ class CastManager {
         await session._controller.setMedia(
           url: source.playUrl,
           title: item.name,
-          mime: CastServer.contentTypeFor(_nameOf(source.playUrl)),
+          mime: source.mime,
           dlnaContentFeatures: source.dlnaContentFeatures,
         );
         return _playAtSavedSpeed(
@@ -1679,9 +2022,7 @@ class CastManager {
             url: previous.playUrl,
             title: session.title,
             dlnaContentFeatures: previous.dlnaContentFeatures,
-            mime:
-                session._mime ??
-                CastServer.contentTypeFor(_nameOf(previous.playUrl)),
+            mime: session._mime ?? previous.mime,
           );
           session._playbackSpeed = await _playAtSavedSpeed(
             session._controller,
@@ -1779,6 +2120,4 @@ class CastManager {
         : Directory('$local${Platform.pathSeparator}ClearDownload');
     return File('${base.path}${Platform.pathSeparator}cast-device.json');
   }
-
-  static String _nameOf(String url) => Uri.parse(url).pathSegments.last;
 }

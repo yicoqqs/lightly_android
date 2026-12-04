@@ -17,12 +17,21 @@ void main() {
     store.save(
       DownloadSettings(
         directory: directory.path,
-        connections: 32,
+        connections: 256,
+        taskLimit: 50,
       ),
     );
     final reopened = DownloadSettingsStore(file).load();
     expect(reopened.directory, directory.path);
-    expect(reopened.connections, 32);
+    expect(reopened.connections, 256);
+    expect(reopened.taskLimit, 50);
+    final invalid = DownloadSettings.fromJson({
+      ...reopened.toJson(),
+      'connections': 257,
+      'taskLimit': 51,
+    });
+    expect(invalid.connections, DownloadSettings.defaults().connections);
+    expect(invalid.taskLimit, DownloadSettings.defaults().taskLimit);
   });
 
   test('download directory must be absolute', () {

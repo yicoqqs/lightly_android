@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'bookmark_html.dart' show bookmarkFolderSeparator;
+import 'live_tv_playlist.dart' show LiveTvProfile;
 
 String syncCanonical(Object? value) {
   if (value is Map) {
@@ -55,7 +56,10 @@ Map<String, dynamic> mergeSyncRecords(
           '$path / $key',
           // A bookmark's title and location form one record. Deleting it
           // while another device moves/renames it must be a conflict.
-          recursive: !path.endsWith(' / entries'),
+          recursive:
+              !path.endsWith(' / entries') &&
+              !(path == 'file:browser-settings.json' &&
+                  (key as String).startsWith(LiveTvProfile.sourcePrefix)),
         );
         if (!identical(value, _missing)) result[key as String] = value;
       }

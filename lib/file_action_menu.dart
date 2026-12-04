@@ -12,15 +12,37 @@ PopupMenuItem<T> fileActionMenuItem<T>(
   String label,
   IconData icon, {
   bool enabled = true,
+  bool? selected,
 }) => PopupMenuItem(
   value: value,
   enabled: enabled,
   height: fileActionMenuItemHeight,
-  child: Row(
-    children: [
-      Icon(icon, size: fileActionMenuIconSize),
-      const SizedBox(width: 10),
-      Flexible(child: Text(label, style: fileActionMenuTextStyle)),
-    ],
+  child: Semantics(
+    selected: selected,
+    child: Row(
+      children: [
+        Icon(icon, size: fileActionMenuIconSize),
+        const SizedBox(width: 10),
+        Flexible(
+          fit: selected == null ? FlexFit.loose : FlexFit.tight,
+          child: Text(label, style: fileActionMenuTextStyle),
+        ),
+        if (selected != null) ...[
+          const SizedBox(width: 10),
+          SizedBox.square(
+            dimension: fileActionMenuIconSize,
+            child: selected
+                ? Builder(
+                    builder: (context) => Icon(
+                      Icons.check_rounded,
+                      size: fileActionMenuIconSize,
+                      color: Theme.of(context).colorScheme.primary,
+                    ),
+                  )
+                : null,
+          ),
+        ],
+      ],
+    ),
   ),
 );

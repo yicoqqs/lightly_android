@@ -58,6 +58,22 @@ typedef DownloadDirectorySelection = ({
 });
 
 class DownloadSettings {
+  static const maxConnections = 2048;
+  static const maxDefaultConnections = 256;
+  static const connectionPresets = [
+    1,
+    4,
+    8,
+    16,
+    32,
+    64,
+    128,
+    maxDefaultConnections,
+    512,
+    1024,
+    maxConnections,
+  ];
+  static const maxTaskLimit = 50;
   static const androidOptionsFile = 'android-download-options.json';
   static const androidOptionKeys = {
     'wifiOnly',
@@ -67,6 +83,13 @@ class DownloadSettings {
     'androidDownloadFolder',
     'localVideoFolder',
   };
+
+  static List<int> connectionChoices(int current) => <int>{
+    for (var count = 1; count <= 32; count++) count,
+    ...connectionPresets.where((count) => count <= maxDefaultConnections),
+    current,
+  }.toList()..sort();
+
   const DownloadSettings({
     required this.directory,
     required this.connections,
@@ -137,11 +160,15 @@ class DownloadSettings {
           !Platform.isAndroid && directory is String && directory.isNotEmpty
           ? directory
           : defaults.directory,
-      connections: connections is int && connections >= 1 && connections <= 32
+      connections: connections is int &&
+              connections >= 1 &&
+              connections <= maxDefaultConnections
           ? connections
           : defaults.connections,
       httpLimitKiB: limit is int && limit >= 0 && limit <= 1048576 ? limit : 0,
-      taskLimit: taskLimit is int && taskLimit >= 1 && taskLimit <= 16
+      taskLimit: taskLimit is int &&
+              taskLimit >= 1 &&
+              taskLimit <= maxTaskLimit
           ? taskLimit
           : defaults.taskLimit,
       wifiOnly: data['wifiOnly'] == true,

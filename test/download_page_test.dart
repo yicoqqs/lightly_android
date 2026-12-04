@@ -8,6 +8,7 @@ import 'package:lightly_android/android_browser_home.dart';
 import 'package:lightly_android/android_storage.dart';
 import 'package:lightly_android/download_engine.dart';
 import 'package:lightly_android/download_settings.dart';
+import 'package:lightly_android/file_action_menu.dart';
 import 'package:lightly_android/main.dart';
 import 'package:lightly_android/quick_transfer_page.dart';
 import 'package:lightly_android/task_history.dart';
@@ -15,13 +16,20 @@ import 'package:lightly_android/video_playlist.dart';
 
 class _PageEngine extends DownloadEngine {
   final states = {'http-video': 'active', 'http-archive': 'waiting'};
+  final removals = <(String, bool)>[];
+  final videoPreviewRequests = <String>[];
+  final taskConnections = <String, int>{};
   int totalLength = 4096;
+  int completedLength = 1024;
+  int? configuredTaskLimit;
 
   @override
   Future<void> ensureReady() async {}
 
   @override
-  Future<void> setDownloadTaskLimit(int value) async {}
+  Future<void> setDownloadTaskLimit(int value) async {
+    configuredTaskLimit = value;
+  }
 
   @override
   Future<void> setHttpDownloadLimit(int value) async {}
@@ -36,9 +44,21 @@ class _PageEngine extends DownloadEngine {
   Future<Map<String, dynamic>> status(String gid) async => {
     'status': states[gid],
     'totalLength': totalLength,
-    'completedLength': 1024,
+    'completedLength': completedLength,
     'downloadSpeed': states[gid] == 'active' ? 1000 : 0,
+    if (taskConnections[gid] case final int count) 'configuredConnections': count,
   };
+
+  @override
+  Future<Uri> previewUri(String gid) async {
+    videoPreviewRequests.add(gid);
+    return Uri.parse('http://127.0.0.1:12345/preview/$gid/token');
+  }
+
+  @override
+  Future<void> changeConnections(String gid, int count) async {
+    taskConnections[gid] = count;
+  }
 
   @override
   Future<void> pause(String gid) async {
@@ -51,10 +71,82 @@ class _PageEngine extends DownloadEngine {
   }
 
   @override
+  Future<void> remove(String gid, {bool deletePartial = false}) async {
+    removals.add((gid, deletePartial));
+    states[gid] = 'removed';
+  }
+
+  @override
   void dispose() {}
 }
 
 class _PageHttpOverrides extends HttpOverrides {}
+
+class _BatchRemoveEngine extends _PageEngine {
+  final waitingRemovals = <String, Completer<void>>{};
+
+  @override
+  Future<void> remove(String gid, {bool deletePartial = false}) async {
+    final gate = waitingRemovals.putIfAbsent(gid, Completer<void>.new);
+    await gate.future;
+    if (gid == 'http-batch-0') throw StateError('试验删除失败');
+    await super.remove(gid, deletePartial: deletePartial);
+  }
+}
+
+class _CountingTaskHistory extends TaskHistoryStore {
+  _CountingTaskHistory() : super.memory();
+
+  int saves = 0;
+
+  @override
+  Future<void> save(List<Map<String, dynamic>> tasks) {
+    saves++;
+    return super.save(tasks);
+  }
+}
+
+class _TorrentPageEngine extends _PageEngine {
+  _TorrentPageEngine(this.directory);
+
+  final Directory directory;
+  bool finished = false;
+  int firstCompleted = 1024;
+  (String, int, String)? previewed;
+
+  @override
+  Future<Map<String, dynamic>> status(String gid) async => {
+    'status': finished ? 'complete' : 'active',
+    'dir': directory.path,
+    'bittorrent': {
+      'info': {'name': '测试种子'},
+    },
+    'totalLength': 6144,
+    'completedLength': finished ? 6144 : firstCompleted + 1024,
+    'files': [
+      {
+        'index': 1,
+        'path': directory.uri.resolve('视频集/第1集.mp4').toFilePath(),
+        'length': '4096',
+        'completedLength': finished ? 4096 : firstCompleted,
+      },
+      {
+        'index': 4,
+        'path': directory.uri.resolve('视频集/第2集.mkv').toFilePath(),
+        'length': '2048',
+        'completedLength': finished ? '2048' : '1024',
+      },
+    ],
+  };
+
+  @override
+  Future<Uri> btPreviewUri(String gid, int index, String name) async {
+    previewed = (gid, index, name);
+    return Uri.parse(
+      'http://127.0.0.1:12345/bt-preview/$gid/$index/token/$name',
+    );
+  }
+}
 
 class _DirectDownloadEngine extends _PageEngine {
   late File output;
@@ -94,6 +186,297 @@ Future<void> _openTaskMenu(WidgetTester tester, Finder menu) async {
 }
 
 void main() {
+  testWidgets('the delete menu clears the partial file of a failed HTTP task', (
+    tester,
+  ) async {
+    final engine = _PageEngine()..states['http-video'] = 'error';
+    final history = TaskHistoryStore.memory();
+    await history.save([
+      (DownloadTask('https://example.com/video.mp4', 'HTTP 文件')
+            ..gid = 'http-video'
+            ..state = 'error'
+            ..filename = 'video.mp4')
+          .toRecord(),
+      (DownloadTask('https://example.com/archive.zip', 'HTTP 文件')
+            ..gid = 'http-archive'
+            ..state = 'waiting'
+            ..filename = 'archive.zip')
+          .toRecord(),
+    ]);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: DownloadHome(
+          downloadEngine: engine,
+          historyStore: history,
+          settingsStore: DownloadSettingsStore.memory(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await _openTaskMenu(tester, find.byTooltip('更多操作').first);
+    await tester.tap(find.text('删除任务和文件'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, '删除'));
+    await tester.pumpAndSettle();
+    expect(find.text('video.mp4'), findsNothing);
+    expect(engine.removals, [('http-video', true)]);
+
+    await _openTaskMenu(tester, find.byTooltip('更多操作'));
+    await tester.tap(find.text('移除任务'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, '删除'));
+    await tester.pumpAndSettle();
+    expect(find.text('archive.zip'), findsNothing);
+    expect(engine.removals, [('http-video', true), ('http-archive', false)]);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('batch deletion limits parallel work and saves each group once', (
+    tester,
+  ) async {
+    final directory = Directory.systemTemp.createTempSync('batch-delete-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final failedFile = File.fromUri(directory.uri.resolve('kept.bin'))
+      ..writeAsStringSync('keep this');
+    final sharedFile = File.fromUri(directory.uri.resolve('shared.bin'))
+      ..writeAsStringSync('delete this');
+    final controlFile = File('${sharedFile.path}.aria2')..createSync();
+    final engine = _BatchRemoveEngine()..states.clear();
+    final history = _CountingTaskHistory();
+    final records = <Map<String, dynamic>>[];
+    for (var index = 0; index < 5; index++) {
+      final gid = 'http-batch-$index';
+      engine.states[gid] = 'paused';
+      records.add(
+        (DownloadTask('https://example.com/file-$index.bin', 'HTTP 文件')
+              ..gid = gid
+              ..state = 'paused'
+              ..filename = 'file-$index.bin'
+              ..outputPath = index == 0 ? failedFile.path : sharedFile.path)
+            .toRecord(),
+      );
+    }
+    await history.save(records);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: DownloadHome(
+          downloadEngine: engine,
+          historyStore: history,
+          settingsStore: DownloadSettingsStore.memory(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('编辑下载任务'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('全选'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('删除'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('同时删除本地文件'));
+    await tester.pumpAndSettle();
+    final previousSaves = history.saves;
+
+    await tester.runAsync(() async {
+      Future<void> until(bool Function() check) async {
+        for (var attempt = 0; attempt < 80 && !check(); attempt++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          await tester.pump(const Duration(milliseconds: 20));
+        }
+        expect(check(), isTrue);
+      }
+
+      await tester.tap(find.widgetWithText(FilledButton, '删除'));
+      await until(() => engine.waitingRemovals.length == 4);
+      expect(history.saves, previousSaves);
+      for (final gate in engine.waitingRemovals.values.toList()) {
+        gate.complete();
+      }
+      await until(() => engine.waitingRemovals.length == 5);
+      expect(history.saves, previousSaves + 1);
+      engine.waitingRemovals.values.last.complete();
+      await until(() => history.saves == previousSaves + 2);
+    });
+    expect(history.saves, previousSaves + 2);
+    expect(history.load().single['gid'], 'http-batch-0');
+    expect(engine.removals, hasLength(4));
+    expect(engine.removals.map((entry) => entry.$2), everyElement(true));
+    expect(sharedFile.existsSync(), isFalse);
+    expect(controlFile.existsSync(), isFalse);
+    expect(failedFile.readAsStringSync(), 'keep this');
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('torrent files play by index and regroup after completion', (
+    tester,
+  ) async {
+    final directory = Directory.fromUri(
+      Directory.systemTemp.absolute.uri.resolve('bt-downloads/'),
+    );
+    final engine = _TorrentPageEngine(directory);
+    final history = TaskHistoryStore.memory();
+    await history.save([
+      (DownloadTask('magnet:?xt=urn:btih:example', '种子文件')
+            ..gid = 'bt-episodes'
+            ..state = 'active')
+          .toRecord(),
+    ]);
+    MethodCall? playback;
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(androidDownloads, (call) async {
+      if (call.method == 'playMedia') playback = call;
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(androidDownloads, null),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: DownloadHome(
+          downloadEngine: engine,
+          historyStore: history,
+          settingsStore: DownloadSettingsStore.memory(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final first = find.text('第1集.mp4');
+    final second = find.text('第2集.mkv');
+    final folder = find.text('视频集');
+    expect(first, findsOneWidget);
+    expect(second, findsOneWidget);
+    expect(folder, findsNothing);
+    expect(find.text('25.00%'), findsNothing);
+    expect(find.text('50.00%'), findsNothing);
+    final speeds = find.byWidgetPredicate(
+      (widget) =>
+          widget is Text &&
+          widget.textAlign == TextAlign.end &&
+          (widget.data?.endsWith('/s') ?? false),
+    );
+    expect(speeds, findsNWidgets(2));
+    final bars = find.byType(LinearProgressIndicator);
+    final speedColumn = tester.getRect(speeds.first);
+    expect(speedColumn.right, tester.getRect(bars.first).right);
+    expect(tester.widget<Text>(speeds.first).data, '0 B/s');
+
+    engine.firstCompleted = 2048;
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(speeds.first).data, isNot('0 B/s'));
+    expect(tester.widget<Text>(speeds.last).data, '0 B/s');
+    expect(tester.getRect(speeds.first), speedColumn);
+    expect(
+      tester.getRect(speeds.first).right,
+      tester.getRect(bars.first).right,
+    );
+
+    await _openTaskMenu(tester, find.byTooltip('更多操作').last);
+    await tester.tap(find.text('边下边看'));
+    await tester.pumpAndSettle();
+    expect(engine.previewed, ('bt-episodes', 4, '第2集.mkv'));
+    expect(playback?.arguments['title'], '第2集.mkv');
+    expect(
+      Uri.parse(playback!.arguments['source'] as String).pathSegments[2],
+      '4',
+    );
+
+    engine.finished = true;
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    expect(folder, findsOneWidget);
+    expect(find.text('2 个文件'), findsOneWidget);
+    expect(first, findsNothing);
+    expect(second, findsNothing);
+    await tester.tap(folder);
+    await tester.pumpAndSettle();
+    expect(first, findsOneWidget);
+    expect(second, findsOneWidget);
+    expect(history.load().single['torrentFiles'], hasLength(2));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('renaming and deleting a file in storage updates its download', (
+    tester,
+  ) async {
+    await tester.runAsync(() async {
+      final folder = await Directory.systemTemp.createTemp(
+        'lightly-storage-task-',
+      );
+      addTearDown(() => folder.delete(recursive: true));
+      final file = await File.fromUri(
+        folder.uri.resolve('before.pdf'),
+      ).writeAsString('download');
+      final renamed = File.fromUri(folder.uri.resolve('after.pdf'));
+      final history = TaskHistoryStore.memory();
+      await history.save([
+        (DownloadTask('https://example.com/before.pdf', 'HTTP 文件')
+              ..gid = 'http-direct'
+              ..state = 'complete'
+              ..filename = 'before.pdf'
+              ..outputPath = file.path
+              ..downloadDirectory = folder.path)
+            .toRecord(),
+      ]);
+      final settings = DownloadSettingsStore.memory()
+        ..save(DownloadSettings(directory: folder.path, connections: 1));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DownloadHome(
+            downloadEngine: _PageEngine(),
+            historyStore: history,
+            settingsStore: settings,
+          ),
+        ),
+      );
+      Future<void> waitFor(Finder finder) async {
+        final timer = Stopwatch()..start();
+        while (timer.elapsed < const Duration(seconds: 5)) {
+          await tester.pump(const Duration(milliseconds: 25));
+          if (finder.evaluate().isNotEmpty) return;
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(finder, findsOneWidget);
+      }
+
+      await waitFor(find.text('before.pdf'));
+      final dynamic state = tester.state(find.byType(DownloadHome));
+      expect(state.poller, isNull);
+      await _openTaskMenu(tester, find.byTooltip('更多操作'));
+      await tester.tap(find.text('打开下载文件夹'));
+      await waitFor(find.byTooltip('操作 before.pdf'));
+      await tester.pumpAndSettle();
+      await _openTaskMenu(tester, find.byTooltip('操作 before.pdf'));
+      await tester.tap(find.text('重命名'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextFormField), 'after.pdf');
+      await tester.tap(find.text('保存'));
+      await waitFor(find.byTooltip('操作 after.pdf'));
+      expect(await renamed.readAsString(), 'download');
+      expect(history.load().single['filename'], 'after.pdf');
+      expect(
+        FileSystemEntity.identicalSync(
+          history.load().single['outputPath'] as String,
+          renamed.path,
+        ),
+        isTrue,
+      );
+
+      await _openTaskMenu(tester, find.byTooltip('操作 after.pdf'));
+      await tester.tap(find.text('删除'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, '删除'));
+      await waitFor(find.text('此目录为空'));
+      expect(await renamed.exists(), isFalse);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.textContaining('找不到下载文件，可能已移动或删除'), findsOneWidget);
+    });
+  });
+
   testWidgets(
     'downloads slide in and back gestures can cancel or return one page at a time',
     (tester) async {
@@ -452,6 +835,30 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('说明.txt'), findsOneWidget);
     expect(find.text('使用此文件夹'), findsOneWidget);
+
+    await _openTaskMenu(tester, find.byTooltip('排序'));
+    final ascending = find.ancestor(
+      of: find.text('名称升序'),
+      matching: find.byWidgetPredicate((widget) => widget is PopupMenuItem),
+    );
+    expect(
+      tester.widget<PopupMenuItem>(ascending).height,
+      fileActionMenuItemHeight,
+    );
+    expect(
+      find.descendant(
+        of: ascending,
+        matching: find.byIcon(Icons.check_rounded),
+      ),
+      findsOneWidget,
+    );
+    expect(find.byIcon(Icons.arrow_downward_rounded), findsOneWidget);
+    await tester.tap(find.text('名称降序'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.getTopLeft(find.text('第2集.mp4')).dy,
+      lessThan(tester.getTopLeft(find.text('第10集.mp4')).dy),
+    );
 
     final castItem = find.text('投屏到电视');
     await _openTaskMenu(tester, find.byTooltip('操作 第2集.mp4'));
@@ -884,6 +1291,30 @@ void main() {
     expect(find.text(folderLabel), findsOneWidget);
     expect(find.text('原有.mp4'), findsOneWidget);
     expect(find.text('系列.mp4'), findsNothing);
+    await _openTaskMenu(tester, find.byTooltip('存储位置'));
+    final authorized = find.ancestor(
+      of: find.text('已授权文件夹'),
+      matching: find.byWidgetPredicate((widget) => widget is PopupMenuItem),
+    );
+    final panel = find.ancestor(
+      of: authorized,
+      matching: find.byType(Material),
+    );
+    expect(tester.widget<Material>(panel.first).shape, fileActionMenuShape);
+    expect(
+      find.descendant(
+        of: authorized,
+        matching: find.byIcon(Icons.check_rounded),
+      ),
+      findsOneWidget,
+    );
+    expect(find.byIcon(Icons.folder_shared_outlined), findsOneWidget);
+    expect(find.text('应用下载'), findsOneWidget);
+    await tap('手机 Download');
+    expect(find.text('Series'), findsOneWidget);
+    await _openTaskMenu(tester, find.byTooltip('存储位置'));
+    await tap('已授权文件夹');
+    expect(find.text('原有.mp4'), findsOneWidget);
 
     await messenger.handlePlatformMessage(
       SystemChannels.lifecycle.name,
@@ -920,6 +1351,7 @@ void main() {
     tester,
   ) async {
     final store = DownloadSettingsStore.memory();
+    final engine = _PageEngine();
     store.save(
       const DownloadSettings(
         directory: '/downloads',
@@ -931,7 +1363,7 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: DownloadHome(
-          downloadEngine: _PageEngine(),
+          downloadEngine: engine,
           historyStore: TaskHistoryStore.memory(),
           settingsStore: store,
         ),
@@ -958,6 +1390,97 @@ void main() {
     expect(saved.connections, 5);
     expect(saved.httpLimitKiB, 512);
     expect(saved.taskLimit, 4);
+
+    await tester.tap(find.text('下载线程数'));
+    await tester.pumpAndSettle();
+    final threadSheet = find.byType(BottomSheet);
+    final maxThreads = find.descendant(of: threadSheet, matching: find.text('256'));
+    await tester.scrollUntilVisible(
+      maxThreads,
+      280,
+      scrollable: find.descendant(of: threadSheet, matching: find.byType(Scrollable)),
+    );
+    for (final count in ['64', '128']) {
+      expect(find.descendant(of: threadSheet, matching: find.text(count)), findsOneWidget);
+    }
+    await tester.tap(maxThreads);
+    await tester.pumpAndSettle();
+    expect(store.load().connections, 256);
+
+    final advanced = find.text('高级下载设置');
+    await tester.scrollUntilVisible(advanced, 180);
+    await tester.tap(advanced);
+    await tester.pumpAndSettle();
+    final limit = find.text('最大同时下载任务数');
+    await tester.scrollUntilVisible(limit, 180);
+    await tester.tap(limit);
+    await tester.pumpAndSettle();
+    final sheet = find.byType(BottomSheet);
+    final option = find.descendant(of: sheet, matching: find.text('50'));
+    await tester.scrollUntilVisible(
+      option,
+      280,
+      scrollable: find.descendant(of: sheet, matching: find.byType(Scrollable)),
+    );
+    expect(find.descendant(of: sheet, matching: find.text('51')), findsNothing);
+    await tester.tap(option);
+    await tester.pumpAndSettle();
+    expect(store.load().taskLimit, 50);
+    expect(engine.configuredTaskLimit, 50);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('新建下载'));
+    await tester.pumpAndSettle();
+    expect(find.text('256 条').hitTestable(), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('an existing HTTP task can select 2048 connections independently', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(393, 852));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final engine = _PageEngine();
+    final history = TaskHistoryStore.memory();
+    final settings = DownloadSettingsStore.memory()
+      ..save(const DownloadSettings(directory: '/downloads', connections: 8));
+    await history.save([
+      (DownloadTask('https://example.com/video.mp4', 'HTTP 文件')
+            ..gid = 'http-video'
+            ..filename = 'video.mp4'
+            ..state = 'active'
+            ..connections = 8)
+          .toRecord(),
+    ]);
+    await tester.pumpWidget(MaterialApp(
+      home: DownloadHome(downloadEngine: engine, historyStore: history, settingsStore: settings),
+    ));
+    await tester.pumpAndSettle();
+    await _openTaskMenu(tester, find.byTooltip('更多操作'));
+    final adjust = find.text('调整连接数');
+    final taskMenu = tester.widget<Material>(
+      find.ancestor(of: adjust, matching: find.byType(Material)).first,
+    );
+    await tester.tap(adjust);
+    await tester.pumpAndSettle();
+    for (final count in [256, 512, 1024, 2048]) {
+      expect(find.text('$count 个连接'), findsOneWidget);
+    }
+    final maximum = find.widgetWithText(PopupMenuItem<int>, '2048 个连接');
+    final selected = find.widgetWithText(PopupMenuItem<int>, '8 个连接');
+    final connectionMenu = tester.widget<Material>(
+      find.ancestor(of: selected, matching: find.byType(Material)).first,
+    );
+    expect(connectionMenu.shape, taskMenu.shape);
+    expect(connectionMenu.color, taskMenu.color);
+    expect(connectionMenu.surfaceTintColor, taskMenu.surfaceTintColor);
+    expect(tester.widget<PopupMenuItem<int>>(maximum).height, fileActionMenuItemHeight);
+    expect(find.descendant(of: selected, matching: find.byIcon(Icons.check_rounded)), findsOneWidget);
+    expect(find.descendant(of: maximum, matching: find.byIcon(Icons.check_rounded)), findsNothing);
+    await tester.ensureVisible(maximum);
+    await tester.tap(maximum.hitTestable());
+    await tester.pumpAndSettle();
+    expect(engine.taskConnections, {'http-video': 2048});
+    expect(history.load().single['connections'], 2048);
+    expect(settings.load().connections, 8);
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -1144,11 +1667,12 @@ void main() {
     await tester.pumpAndSettle();
     expect(image, findsNothing);
 
-    await tester.tap(find.byTooltip('编辑下载任务'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.bySemanticsLabel('选择 资料集'));
+    await tester.longPress(folder);
     await tester.pumpAndSettle();
     expect(find.text('已选 2 项'), findsOneWidget);
+    await tester.tap(find.bySemanticsLabel('选择 资料集'));
+    await tester.pumpAndSettle();
+    expect(find.text('已选 0 项'), findsOneWidget);
     await tester.tap(find.byTooltip('完成编辑'));
     await tester.pumpAndSettle();
 
@@ -1249,37 +1773,103 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(SegmentedButton<int>), findsNothing);
     expect(find.text('新建下载').hitTestable(), findsOneWidget);
-    expect(find.text('sample.mp4'), findsOneWidget);
+    final videoTitle = find.text('sample.mp4');
+    expect(videoTitle, findsOneWidget);
     expect(find.text('archive.zip'), findsOneWidget);
     expect(find.text('guide.pdf'), findsOneWidget);
-    expect(find.text('剩余 4秒'), findsOneWidget);
-    final initialPercent = find.text('25.00%');
-    final percentX = tester.getTopLeft(initialPercent).dx;
-    engine.totalLength = 4194304;
+    List<Rect> amountSlots(String label) {
+      final amount = find.text(label);
+      final row = find.ancestor(of: amount, matching: find.byType(Row)).first;
+      return [
+        tester.getRect(amount),
+        tester.getRect(
+          find.descendant(of: row, matching: find.textContaining('/s')),
+        ),
+      ];
+    }
+
+    final initialSlots = amountSlots('1.0KB/4.0KB');
+    engine.completedLength = 115 * 1024 * 1024;
+    engine.totalLength = 400 * 1024 * 1024;
     await tester.pump(const Duration(seconds: 1));
     await tester.pumpAndSettle();
-    expect(tester.getTopLeft(find.text('0.02%')).dx, percentX);
+    expect(amountSlots('115.0MB/400.0MB'), initialSlots);
     expect(
       tester.getTopLeft(find.text('sample.mp4')).dy,
       lessThan(tester.getTopLeft(find.text('guide.pdf')).dy),
     );
     final taskMenus = find.byTooltip('更多操作');
-    final videoMenu = find.descendant(
-      of: find.ancestor(
-        of: find.text('sample.mp4'),
-        matching: find.byWidgetPredicate(
-          (widget) => widget is InkWell && widget.onSecondaryTapDown != null,
-        ),
+    final videoRow = find.ancestor(
+      of: videoTitle,
+      matching: find.byWidgetPredicate(
+        (widget) => widget is InkWell && widget.onSecondaryTapDown != null,
       ),
-      matching: taskMenus,
     );
+    final videoMenu = find.descendant(of: videoRow, matching: taskMenus);
+    final titleColumn = find
+        .ancestor(of: videoTitle, matching: find.byType(Column))
+        .first;
+    expect(tester.widget<Text>(videoTitle).style?.fontSize, 14);
+    expect(
+      tester.getSize(titleColumn).width,
+      inInclusiveRange(
+        tester.getSize(videoRow).width * .64,
+        tester.getSize(videoRow).width * .67,
+      ),
+    );
+    expect(
+      amountSlots('115.0MB/400.0MB').first.top -
+          tester.getRect(videoTitle).bottom,
+      closeTo(2, .01),
+    );
+    expect(tester.getSize(videoRow).height, lessThanOrEqualTo(56));
+    expect(tester.getSize(videoMenu), const Size(36, 44));
+    await tester.longPress(videoTitle);
+    await tester.pumpAndSettle();
+    final selectedCount = find.text('已选 1 项');
+    expect(selectedCount, findsOneWidget);
+    for (final label in ['全选', '暂停', '删除']) {
+      expect(
+        tester.getCenter(find.byTooltip(label)).dy,
+        closeTo(tester.getCenter(selectedCount).dy, 1),
+      );
+    }
+    await tester.tap(find.text('archive.zip'));
+    await tester.pumpAndSettle();
+    expect(find.text('已选 2 项'), findsOneWidget);
+    await tester.tap(videoTitle);
+    await tester.pumpAndSettle();
+    expect(selectedCount, findsOneWidget);
+    expect(engine.videoPreviewRequests, isEmpty);
+    await tester.tap(find.byTooltip('完成编辑'));
+    await tester.pumpAndSettle();
+    expect(selectedCount, findsNothing);
+
     final pause = find.text('暂停');
     final resume = find.text('继续');
     expect(taskMenus, findsNWidgets(3));
     expect(find.widgetWithText(TextButton, '暂停'), findsNothing);
     expect(find.byTooltip('边下边看'), findsNothing);
     await _openTaskMenu(tester, videoMenu);
-    expect(find.text('边下边看'), findsOneWidget);
+    final play = find.text('边下边看');
+    final cast = find.text('投屏到电视');
+    expect(play, findsOneWidget);
+    expect(cast, findsOneWidget);
+    expect(
+      tester.getTopLeft(cast).dy - tester.getTopLeft(play).dy,
+      closeTo(fileActionMenuItemHeight, 1),
+    );
+    await tester.runAsync(() async {
+      await tester.tap(cast);
+      await tester.pump();
+    });
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(AlertDialog, '投屏到电视'), findsOneWidget);
+    expect(engine.videoPreviewRequests, ['http-video']);
+    await tester.tap(find.widgetWithText(TextButton, '关闭'));
+    await tester.pumpAndSettle();
+
+    await _openTaskMenu(tester, videoMenu);
     await tester.tap(pause);
     await tester.pump(const Duration(milliseconds: 350));
     await tester.pumpAndSettle();
@@ -1555,21 +2145,10 @@ void main() {
             '/b.ts',
           ]);
           final playlist = File(completed['outputPath'] as String);
-          expect(
-            await playlist.readAsString(),
-            contains('segments/segment-1.ts'),
-          );
+          expect(await playlist.readAsString(), contains('segments/1'));
           final folder = playlist.parent.path;
-          expect(await File('$folder/segments/segment-0.ts').readAsBytes(), [
-            0x47,
-            1,
-            2,
-          ]);
-          expect(await File('$folder/segments/segment-1.ts').readAsBytes(), [
-            0x47,
-            3,
-            4,
-          ]);
+          expect(await File('$folder/segments/0').readAsBytes(), [0x47, 1, 2]);
+          expect(await File('$folder/segments/1').readAsBytes(), [0x47, 3, 4]);
           expect(completed['filename'], 'video.m3u8');
         } finally {
           await tester.pumpWidget(const SizedBox());
@@ -1670,11 +2249,8 @@ void main() {
           expect(task['filename'], '自选画质.m3u8');
           expect(requests, ['/master.m3u8', '/1080p.m3u8', '/1080.ts']);
           final playlist = File(task['outputPath'] as String);
-          expect(
-            await playlist.readAsString(),
-            contains('segments/segment-0.ts'),
-          );
-          final segment = File('${playlist.parent.path}/segments/segment-0.ts');
+          expect(await playlist.readAsString(), contains('segments/0'));
+          final segment = File('${playlist.parent.path}/segments/0');
           expect(await segment.readAsBytes(), [0x47, 10, 80]);
         } finally {
           await tester.pumpWidget(const SizedBox());
@@ -1817,15 +2393,11 @@ void main() {
             final third = File(task(3)['outputPath'] as String);
             expect(second.path, isNot(third.path));
             expect(
-              await File(
-                '${second.parent.path}/segments/segment-0.ts',
-              ).readAsBytes(),
+              await File('${second.parent.path}/segments/0').readAsBytes(),
               [0x47, 2],
             );
             expect(
-              await File(
-                '${third.parent.path}/segments/segment-0.ts',
-              ).readAsBytes(),
+              await File('${third.parent.path}/segments/0').readAsBytes(),
               [0x47, 3],
             );
 
@@ -1922,15 +2494,12 @@ void main() {
             await until(
               () =>
                   secondRequests == 1 &&
-                  find.text('50.00%').evaluate().isNotEmpty,
+                  find.text('3B/6B').evaluate().isNotEmpty,
             );
             final folderName =
                 history.load().single['hlsPackageFolder'] as String;
             final folder = Directory('${directory.path}/$folderName');
-            expect(
-              File('${folder.path}/segments/segment-0.ts').existsSync(),
-              isTrue,
-            );
+            expect(File('${folder.path}/segments/0').existsSync(), isTrue);
             expect(
               File('${folder.path}/$folderName.m3u8').existsSync(),
               isFalse,

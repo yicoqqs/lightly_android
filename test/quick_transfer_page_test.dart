@@ -602,6 +602,76 @@ void main() {
     expect(find.text('已选 1 项'), findsOneWidget);
   });
 
+  testWidgets(
+    'send picker restores the last subfolder and falls back if removed',
+    (tester) async {
+      const root = 'content://test/tree/work/document/work';
+      const nested = 'content://test/tree/work/document/invoices';
+      const file = 'content://test/tree/work/document/receipt';
+      const subfolder = {'name': '发票', 'uri': nested, 'folder': true};
+      var visited = false;
+      var removed = false;
+      messenger.setMockMethodCallHandler(methods, (call) async {
+        calls.add(call);
+        if (call.method == 'currentSendFolder') {
+          return {
+            'name': '文档',
+            'uri': root,
+            'folder': true,
+            if (visited) 'subfolders': [subfolder],
+          };
+        }
+        if (call.method == 'listSendFolder') {
+          final args = call.arguments as Map;
+          if (args['uri'] == root) return [if (!removed) subfolder];
+          expect(args, {
+            'uri': nested,
+            'ancestors': [root],
+          });
+          if (removed) throw PlatformException(code: 'read_failed');
+          visited = true;
+          return [
+            {'name': '收据.txt', 'uri': file, 'folder': false},
+          ];
+        }
+        return null;
+      });
+      Future<void> openPicker() async {
+        await tester.tap(find.text('选择文件'));
+        await tester.pumpAndSettle();
+      }
+
+      Future<void> addReceipt() async {
+        await tester.tap(find.text('收据.txt'));
+        await tester.pump();
+        await tester.tap(find.text('添加所选项目'));
+        await tester.pumpAndSettle();
+      }
+
+      await open(tester);
+      await focusSender(tester);
+      await openPicker();
+      await tester.tap(find.text('发票'));
+      await tester.pumpAndSettle();
+      await addReceipt();
+
+      await openPicker();
+      expect(find.text('文档'), findsOneWidget);
+      expect(find.text('发票'), findsOneWidget);
+      expect(find.text('收据.txt'), findsOneWidget);
+      expect(find.text('已选 0 项'), findsOneWidget);
+      expect(calls.where((call) => call.method == 'pickSendFolder'), isEmpty);
+      await addReceipt();
+
+      removed = true;
+      await openPicker();
+      expect(find.text('文档'), findsOneWidget);
+      expect(find.text('此目录为空'), findsOneWidget);
+      expect(find.byTooltip('打开其他文件夹'), findsOneWidget);
+      expect(find.text('无法读取目录，点击重试'), findsNothing);
+    },
+  );
+
   testWidgets('send preview supports grid, folder expansion and batch removal', (
     tester,
   ) async {
@@ -938,6 +1008,100 @@ void main() {
     });
   });
 
+  testWidgets(
+    'received files preview text, extract ZIP, and open APK installer',
+    (tester) async {
+      var writable = false;
+      var extracted = false;
+      messenger.setMockMethodCallHandler(methods, (call) async {
+        calls.add(call);
+        switch (call.method) {
+          case 'receiveHistoryContents':
+            final path = (call.arguments as Map)['path'] as List;
+            return path.length > 1
+                ? [
+                    {'name': '说明.txt', 'folder': false, 'bytes': 42},
+                  ]
+                : [
+                    {
+                      'name': 'client-config.yaml',
+                      'folder': false,
+                      'bytes': 22,
+                    },
+                    {'name': 'app.apk', 'folder': false, 'bytes': 64},
+                    {'name': 'sample.zip', 'folder': false, 'bytes': 122},
+                    if (extracted) {'name': 'sample (2)', 'folder': true},
+                  ];
+          case 'previewTransferText':
+            return {'text': 'enabled: true\n', 'truncated': false};
+          case 'extractTransferZip':
+            if (!writable)
+              throw PlatformException(code: 'transfer_folder_required');
+            extracted = true;
+            return 'sample (2)';
+          case 'locateTransferReceipt':
+            writable = true;
+            return true;
+          default:
+            return null;
+        }
+      });
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: QuickTransferReceiptPage(
+            methods: methods,
+            id: 7,
+            title: '资料',
+            location: '手机存储',
+            path: ['资料'],
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('client-config.yaml'));
+      await tester.pumpAndSettle();
+      expect(find.text('enabled: true\n'), findsOneWidget);
+      expect(calls.last.arguments, {
+        'receiptId': 7,
+        'path': ['资料', 'client-config.yaml'],
+      });
+      expect(calls.last.method, 'previewTransferText');
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('app.apk'));
+      await tester.pumpAndSettle();
+      expect(calls.last.method, 'installTransferApk');
+      expect(calls.last.arguments, {
+        'receiptId': 7,
+        'path': ['资料', 'app.apk'],
+      });
+
+      await tester.tap(find.text('sample.zip'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('解压到当前文件夹'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.text('选择文件夹'));
+      await tester.pumpAndSettle();
+      final locate = calls.singleWhere(
+        (call) => call.method == 'locateTransferReceipt',
+      );
+      expect(locate.arguments, {
+        'receiptId': 7,
+        'path': ['资料', 'sample.zip'],
+        'write': true,
+      });
+      expect(find.text('sample (2)'), findsOneWidget);
+      expect(find.text('说明.txt'), findsOneWidget);
+
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.text('sample (2)'), findsOneWidget);
+    },
+  );
+
   testWidgets('receiver without a code goes to the folder choice', (
     tester,
   ) async {
@@ -995,9 +1159,88 @@ void main() {
     expect(calls.last.arguments, {
       'indices': [1],
     });
-    await emit(tester, {'status': 'error', 'error': 'destination_conflict'});
-    expect(find.text('目标位置已有同名项目，请选择其他保存位置'), findsOneWidget);
   });
+
+  testWidgets(
+    'same-name files can be replaced individually, all at once, or skipped',
+    (tester) async {
+      await open(tester);
+      const details = {
+        'status': 'receive_conflicts',
+        'conflicts': [
+          {'index': 1, 'path': '资料/a.txt', 'canOverwrite': true},
+          {'index': 2, 'path': '资料/b.txt', 'canOverwrite': true},
+          {'index': 3, 'path': '资料/c.txt', 'canOverwrite': false},
+        ],
+      };
+      final overwrite = find.widgetWithText(FilledButton, '覆盖所选并继续');
+      await emit(tester, {...details, 'conflictId': 'one'});
+      expect(find.text('接收文件'), findsOneWidget);
+      expect(find.text('发现同名项目'), findsOneWidget);
+      expect(find.text('此项目无法覆盖，将跳过'), findsOneWidget);
+      expect(tester.widget<FilledButton>(overwrite).onPressed, isNull);
+      await tester.tap(find.text('资料/b.txt'));
+      await tester.pump();
+      await tester.tap(overwrite);
+      expect(calls.last.method, 'resolveReceiveConflicts');
+      expect(calls.last.arguments, {
+        'id': 'one',
+        'overwrite': [2],
+      });
+
+      await emit(tester, {...details, 'conflictId': 'all'});
+      await tester.tap(find.text('覆盖全部同名文件'));
+      await tester.pump();
+      await tester.tap(overwrite);
+      expect(calls.last.arguments, {
+        'id': 'all',
+        'overwrite': [1, 2],
+      });
+
+      await emit(tester, {...details, 'conflictId': 'skip'});
+      await tester.tap(find.text('全部跳过'));
+      expect(calls.last.arguments, {'id': 'skip', 'overwrite': <int>[]});
+      await emit(tester, {'status': 'receiving', 'files': 1, 'bytes': 120});
+      expect(find.text('正在接收'), findsOneWidget);
+      expect(find.text('发现同名项目'), findsNothing);
+      await emit(tester, {
+        'status': 'received',
+        'files': 1,
+        'bytes': 120,
+        'skipped': 3,
+      });
+      expect(find.text('接收完成'), findsOneWidget);
+      expect(find.text('已跳过 3 项'), findsOneWidget);
+      expect(calls.where((call) => call.method == 'search'), hasLength(1));
+    },
+  );
+
+  testWidgets(
+    'receiver distinguishes destination errors from a lost connection',
+    (tester) async {
+      await open(tester);
+      await emit(tester, {
+        'status': 'receive_error',
+        'error': 'receive_folder_unreadable',
+        'name': '测试手机',
+      });
+      expect(find.text('无法读取接收文件夹，请重新选择'), findsOneWidget);
+      expect(find.text('文件快传'), findsNothing);
+      expect(find.text('测试手机'), findsOneWidget);
+      await emit(tester, {
+        'status': 'receive_error',
+        'error': 'receive_write_failed',
+      });
+      expect(find.text('无法写入接收位置，请检查文件夹权限和可用空间'), findsOneWidget);
+      await emit(tester, {
+        'status': 'receive_error',
+        'error': 'receive_connection_lost',
+      });
+      expect(find.text('传输连接已断开，请重新连接发送方'), findsOneWidget);
+      await emit(tester, {'status': 'receive_error', 'error': 'offer_expired'});
+      expect(find.text('等待接收超时，可以重新开始发送'), findsOneWidget);
+    },
+  );
 
   testWidgets('receiving reuses the folder and can choose a new location', (
     tester,

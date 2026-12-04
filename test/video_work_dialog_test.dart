@@ -160,12 +160,23 @@ void main() {
           );
           await tester.pumpAndSettle();
           expect(find.text('已登录 · 测试账号'), findsOneWidget);
+          expect(find.text('重新登录'), findsNothing);
+          expect(find.text('退出登录'), findsNothing);
+          expect(find.text('登录 B 站获取高清'), findsNothing);
           await choose(tester, '720P');
-          expect(await result.future, (
-            title: 'B 站样片',
-            url: Uri.parse('https://cdn.bilivideo.com/video-720.m4s'),
-            audioUrl: Uri.parse('https://cdn.bilivideo.com/audio.m4s'),
-          ));
+          final selection = (await result.future)!;
+          expect(selection.title, 'B 站样片');
+          expect(
+            selection.url,
+            Uri.parse('https://cdn.bilivideo.com/video-720.m4s'),
+          );
+          expect(
+            selection.audioUrl,
+            Uri.parse('https://cdn.bilivideo.com/audio.m4s'),
+          );
+          expect(selection.audioBackups, [
+            Uri.parse('https://backup.bilivideo.com/audio.m4s'),
+          ]);
           expect(requests.first.path, '/x/web-interface/nav');
           expect(requests.last.queryParameters['qn'], '64');
           expect(requests.last.queryParameters['fnval'], '4048');
@@ -198,7 +209,10 @@ void main() {
                     },
                   ],
                   'audio': [
-                    {'baseUrl': 'https://cdn.bilivideo.com/audio.m4s'},
+                    {
+                      'baseUrl': 'https://cdn.bilivideo.com/audio.m4s',
+                      'backupUrl': ['https://backup.bilivideo.com/audio.m4s'],
+                    },
                   ],
                 },
               },
@@ -231,11 +245,14 @@ void main() {
           );
           await tester.pumpAndSettle();
           await choose(tester, '720P', action: '开始投屏');
-          expect(await result.future, (
-            title: '投屏样片 - P2 第二集',
-            url: Uri.parse('https://cdn.bilivideo.com/video-64.mp4'),
-            audioUrl: null,
-          ));
+          final selection = (await result.future)!;
+          expect(selection.title, '投屏样片 - P2 第二集');
+          expect(
+            selection.url,
+            Uri.parse('https://cdn.bilivideo.com/video-64.mp4'),
+          );
+          expect(selection.audioUrl, isNull);
+          expect(selection.audioBackups, isEmpty);
           expect(mediaRequests, hasLength(2));
           for (final request in mediaRequests) {
             expect(request.queryParameters['cid'], '222');
@@ -262,33 +279,81 @@ void main() {
     },
   );
 
-  testWidgets('Douyin rechecks sign-in and applies the chosen resolution', (
+  for (final signedIn in [true, false, null]) {
+    testWidgets(
+      'Douyin shows read-only sign-in status ($signedIn) and selects quality',
+      (tester) async {
+        rootBundle.evict('assets/douyin_video.js');
+        var resolves = 0;
+        messenger.setMockMethodCallHandler(androidQuarkLogin, (call) async {
+          expect(call.method, 'hasDouyinSession');
+          return signedIn;
+        });
+        messenger.setMockMethodCallHandler(douyin, (call) async {
+          if (call.method != 'resolve') return null;
+          resolves++;
+          return jsonEncode({
+            'title': '抖音样片',
+            'options': [
+              {
+                'url': 'https://v3-web.douyinvod.com/1080.mp4',
+                'width': 1080,
+                'height': 1920,
+              },
+              {
+                'url': 'https://v3-web.douyinvod.com/720.mp4',
+                'width': 720,
+                'height': 1280,
+              },
+            ],
+          });
+        });
+        final result = await open(
+          tester,
+          DouyinVideoDialog(
+            link: DouyinLink.parse(
+              'https://www.douyin.com/video/7706444912656534810',
+            )!,
+          ),
+        );
+        await tester.pumpAndSettle();
+        final status = switch (signedIn) {
+          true => '已登录',
+          false => '未登录',
+          null => '无法检查抖音登录状态',
+        };
+        expect(find.text(status), findsOneWidget);
+        expect(find.text('重新登录'), findsNothing);
+        expect(find.text('登录抖音'), findsNothing);
+        await choose(tester, '720P（720 × 1280）');
+        expect(
+          (await result.future)?.url.toString(),
+          'https://v3-web.douyinvod.com/720.mp4',
+        );
+        expect(resolves, 1);
+      },
+    );
+  }
+
+  testWidgets('Douyin dialog shows progress and cancels the active resolver', (
     tester,
   ) async {
-    var signedIn = false;
-    var resolves = 0;
-    messenger.setMockMethodCallHandler(androidQuarkLogin, (call) async {
-      if (call.method == 'openDouyin') signedIn = true;
-      return signedIn;
-    });
+    rootBundle.evict('assets/douyin_video.js');
+    final response = Completer<String?>();
+    String? activeRequest;
+    String? cancelledRequest;
+    messenger.setMockMethodCallHandler(androidQuarkLogin, (_) async => true);
     messenger.setMockMethodCallHandler(douyin, (call) async {
-      if (call.method != 'resolve') return null;
-      resolves++;
-      return jsonEncode({
-        'title': '抖音样片',
-        'options': [
-          {
-            'url': 'https://v3-web.douyinvod.com/1080.mp4',
-            'width': 1080,
-            'height': 1920,
-          },
-          {
-            'url': 'https://v3-web.douyinvod.com/720.mp4',
-            'width': 720,
-            'height': 1280,
-          },
-        ],
-      });
+      final args = (call.arguments as Map).cast<String, Object?>();
+      final id = args['requestId'] as String;
+      if (call.method == 'resolve') {
+        activeRequest = id;
+        return response.future;
+      }
+      expect(call.method, 'cancel');
+      cancelledRequest = id;
+      response.complete(null);
+      return null;
     });
     final result = await open(
       tester,
@@ -298,17 +363,16 @@ void main() {
         )!,
       ),
     );
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(activeRequest, isNotNull);
+    expect(find.text('抖音视频解析'), findsOneWidget);
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+    expect(find.text('下载视频'), findsNothing);
+    await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
-    expect(find.text('未登录'), findsOneWidget);
-    await tester.tap(find.text('登录抖音'));
-    await tester.pumpAndSettle();
-    expect(find.text('已登录'), findsOneWidget);
-    await choose(tester, '720P（720 × 1280）');
-    expect(
-      (await result.future)?.url.toString(),
-      'https://v3-web.douyinvod.com/720.mp4',
-    );
-    expect(resolves, 2);
+    expect(await result.future, isNull);
+    expect(cancelledRequest, activeRequest);
+    expect(find.text('抖音视频解析'), findsNothing);
   });
 }
 

@@ -5,22 +5,16 @@ import 'package:lightly_android/task_history.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  test(
-    'download percentages keep two decimals without rounding up to complete',
-    () {
-      final task = DownloadTask('https://example.com/video.mp4', 'HTTP 文件')
-        ..state = 'active'
-        ..remainingDownloadBytes = 1000
-        ..downloadBytesPerSecond = 1000
-        ..progress = 1 / 3;
-
-      expect(task.downloadEstimate, endsWith('33.33%'));
-      task.progress = 0.99998;
-      expect(task.downloadEstimate, endsWith('99.99%'));
-      task.progress = 1;
-      expect(task.downloadEstimate, endsWith('100.00%'));
-    },
-  );
+  test('transfer amounts use a compact label for known and unknown totals', () {
+    final task = DownloadTask('https://example.com/video.mp4', 'HTTP 文件')
+      ..state = 'active'
+      ..downloadedBytes = 1024;
+    expect(task.downloadAmounts, '1.0KB/—');
+    task.totalDownloadBytes = 4096;
+    expect(task.downloadAmounts, '1.0KB/4.0KB');
+    task.hlsDownloading = true;
+    expect(task.downloadAmounts, '1.0KB/4.0KB');
+  });
 
   test('playback position survives completion and history reload', () async {
     final store = TaskHistoryStore.memory();
@@ -60,4 +54,37 @@ void main() {
     final reopened = TaskHistoryStore(file);
     expect(reopened.load().single['state'], 'complete');
   });
+
+  test(
+    'stale windows preserve additions, independent changes and deletions',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'lightly-history-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final file = File.fromUri(directory.uri.resolve('tasks.json'));
+      final first = TaskHistoryStore(file);
+      final second = TaskHistoryStore(file);
+      await file.writeAsString('[{"source":"legacy","state":"complete"}]');
+      final previous = first.load().single;
+      final stale = second.load().single;
+      await first.save([
+        {...previous, 'filename': 'renamed.mp4'},
+        {'recordId': 'new', 'source': 'new', 'state': 'waiting'},
+      ]);
+      await second.save([
+        {...stale, 'playbackPositionMs': 3000},
+      ]);
+      final merged = first.load();
+      expect(merged, [
+        {...previous, 'filename': 'renamed.mp4', 'playbackPositionMs': 3000},
+        {'recordId': 'new', 'source': 'new', 'state': 'waiting'},
+      ]);
+      await first.save([merged.last]);
+      await second.save([
+        {...stale, 'playbackPositionMs': 9000},
+      ]);
+      expect(first.load(), [merged.last]);
+    },
+  );
 }

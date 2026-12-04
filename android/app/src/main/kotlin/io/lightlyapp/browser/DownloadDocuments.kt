@@ -13,24 +13,32 @@ internal object DownloadDocuments {
             DocumentsContract.buildDocumentUriUsingTree(uri, DocumentsContract.getTreeDocumentId(uri))
     }
 
-    fun entries(resolver: ContentResolver, folder: Uri, foldersOnly: Boolean = false): List<Map<String, Any>> {
+    fun entries(
+        resolver: ContentResolver, folder: Uri, foldersOnly: Boolean = false, includeFlags: Boolean = false,
+    ): List<Map<String, Any>> {
         val parent = document(folder)
         val children = DocumentsContract.buildChildDocumentsUriUsingTree(parent, DocumentsContract.getDocumentId(parent))
         val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
-            Document.COLUMN_MIME_TYPE, Document.COLUMN_LAST_MODIFIED, Document.COLUMN_SIZE)
+            Document.COLUMN_MIME_TYPE, Document.COLUMN_LAST_MODIFIED, Document.COLUMN_SIZE).let {
+            if (includeFlags) it + Document.COLUMN_FLAGS else it
+        }
         return requireNotNull(resolver.query(children, columns, null, null, null)).use { cursor ->
             buildList {
                 while (cursor.moveToNext()) {
                     val isFolder = cursor.getString(2) == Document.MIME_TYPE_DIR
                     if (foldersOnly && !isFolder) continue
-                    add(mapOf(
-                        "name" to cursor.getString(1),
-                        "uri" to DocumentsContract.buildDocumentUriUsingTree(parent, cursor.getString(0)).toString(),
-                        "modified" to cursor.getLong(3),
-                        "folder" to isFolder,
-                        "mime" to (cursor.getString(2) ?: ""),
-                        "size" to cursor.getLong(4),
-                    ))
+                    add(buildMap {
+                        put("name", cursor.getString(1))
+                        put("uri", DocumentsContract.buildDocumentUriUsingTree(parent, cursor.getString(0)).toString())
+                        put("modified", cursor.getLong(3))
+                        put("folder", isFolder)
+                        put("mime", cursor.getString(2) ?: "")
+                        put("size", cursor.getLong(4))
+                        if (includeFlags) {
+                            val flags = cursor.getColumnIndex(Document.COLUMN_FLAGS)
+                            put("flags", if (flags >= 0) cursor.getInt(flags) else 0)
+                        }
+                    })
                 }
             }
         }
@@ -73,11 +81,14 @@ internal object DownloadDocuments {
         name: String?,
         sourceParent: Uri?,
         destination: Uri?,
-    ) {
+    ): Uri? {
         require(isGranted(resolver, entry, write = true))
         val source = document(entry)
-        when (operation) {
-            "delete" -> check(DocumentsContract.deleteDocument(resolver, source))
+        return when (operation) {
+            "delete" -> {
+                check(DocumentsContract.deleteDocument(resolver, source))
+                null
+            }
             "rename" -> {
                 val newName = requireNotNull(name)
                 val parent = document(requireNotNull(sourceParent))

@@ -36,6 +36,15 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import android.widget.VideoView
+import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.PlayerView
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -43,24 +52,49 @@ import androidx.core.view.WindowInsetsControllerCompat
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+@OptIn(UnstableApi::class)
 internal class FullscreenVideoPlayer(
     private val activity: Activity,
     uri: Uri,
     state: Bundle?,
     onCast: () -> Unit,
 ) {
+    private val live = activity.intent.getBooleanExtra("liveTv", false)
     private val root = FrameLayout(activity).apply { setBackgroundColor(Color.BLACK) }
-    private val video = VideoView(activity)
+    private val video = if (live) null else VideoView(activity)
+    private val liveSamples = if (live) LiveVideoSamples() else null
+    private val livePlayer = if (live) liveTvPlayer(activity, videoSamples = liveSamples).apply {
+        setAudioAttributes(AudioAttributes.DEFAULT, true)
+    } else null
+    private val liveView = livePlayer?.let { playback ->
+        PlayerView(activity).apply {
+            useController = false
+            player = playback
+        }
+    }
     private val chrome = FrameLayout(activity)
     private val toolbar = LinearLayout(activity)
     private val dock = LinearLayout(activity)
     private val accent = Color.rgb(105, 224, 199)
+    private val videoInfo = PlaybackVideoInfo(activity, accent)
+    private val videoInfoWorker = Executors.newSingleThreadExecutor()
+    private var videoInfoRequest: Future<*>? = null
+    private var videoInfoGeneration = 0
+    private var sourceInfoRequested = false
+    private var sourceVideoFormat: PlaybackVideoFormat? = null
+    private var frameSample: Pair<Long, Long>? = null
+    private var outputFps: Double? = null
+    private var lastInfoUpdate = 0L
+    private var infoSamplingStartedAt = 0L
     private val playlistId = activity.intent.getIntExtra("playlistId", -1)
-    private val playlistChannel = MobileMediaActivity.playlistChannel
-        ?.takeIf { playlistId >= 0 && (uri.scheme == "file" || uri.scheme == "content") }
+    private val playlistChannel = if (live) MobileMediaActivity.livePlaylistChannel
+        else MobileMediaActivity.playlistChannel
+            ?.takeIf { playlistId >= 0 && (uri.scheme == "file" || uri.scheme == "content") }
     private val playlistDirectory = uri.path?.takeIf { uri.scheme == "file" && playlistChannel != null }
         ?.let { File(it).parentFile }
     private val documentPlaylist = uri.scheme == "content"
@@ -78,16 +112,17 @@ internal class FullscreenVideoPlayer(
         maxLines = 1
     }
     private val playlistButton = playlistChannel?.let {
-        iconButton(R.drawable.player_playlist, activity.getString(R.string.playlist)) { showPlaylist() }
+        iconButton(R.drawable.player_playlist, activity.getString(if (live) R.string.tv_channels else R.string.playlist)) { showPlaylist() }
     }
     private val previousVideo = playlistChannel?.let {
-        iconButton(android.R.drawable.ic_media_previous, activity.getString(R.string.previous_episode)) { requestPlaylist("previous") }
+        iconButton(android.R.drawable.ic_media_previous, activity.getString(if (live) R.string.previous_tv_channel else R.string.previous_episode)) { requestPlaylist("previous") }
     }
     private val nextVideo = playlistChannel?.let {
-        iconButton(android.R.drawable.ic_media_next, activity.getString(R.string.next_episode)) { requestPlaylist("next") }
+        iconButton(android.R.drawable.ic_media_next, activity.getString(if (live) R.string.next_tv_channel else R.string.next_episode)) { requestPlaylist("next") }
     }
     private val playlistPanel = playlistChannel?.let {
         VideoPlaylistPanel(activity, accent,
+            live = live,
             select = { requestPlaylist("select", it) },
             changeMode = { requestPlaylist("mode", it) },
             close = { closePlaylist() },
@@ -124,8 +159,8 @@ internal class FullscreenVideoPlayer(
     private var rejectedPlaybackRate = Float.POSITIVE_INFINITY
     private var muted = state?.getBoolean("muted") ?: false
     private var wantsPlayback = state?.getBoolean("playing", true) ?: activity.intent.getBooleanExtra("playing", true)
-    private var positionMs = (state?.getInt("positionMs") ?: activity.intent.getIntExtra("positionMs", 0))
-        .coerceAtLeast(0)
+    private var positionMs = if (live) 0 else
+        (state?.getInt("positionMs") ?: activity.intent.getIntExtra("positionMs", 0)).coerceAtLeast(0)
     private var durationMs = 0
     private var pendingSeek = false
     private var resumed = false
@@ -135,15 +170,23 @@ internal class FullscreenVideoPlayer(
     private var controlsVisible = true
     private var speedMenu: PopupMenu? = null
     private var errorDialog: AlertDialog? = null
+    @Volatile private var lastLiveFrameAt = 0L
+    private var liveWaitStartedAt = 0L
     private var player: MediaPlayer? = null
+    private val isReady get() = livePlayer?.let { it.playbackState == Player.STATE_READY } ?: (player != null)
+    private val isPlaying get() = livePlayer?.isPlaying ?: (video?.isPlaying == true)
+    private val canTogglePlayback get() = livePlayer?.let { it.playbackState != Player.STATE_IDLE } ?: isReady
     private val gestures = FullscreenVideoGestures(activity, gestureSurface(), protectBottomControls = false).apply {
-        onSeek = { delta -> skip(delta, precise = true) }
-        onTemporaryPlaybackRate = ::setTemporaryPlaybackRate
+        if (!live) {
+            onSeek = { delta -> skip(delta, precise = true) }
+            onTemporaryPlaybackRate = ::setTemporaryPlaybackRate
+        }
         onLockChanged = { locked -> showControls(!locked) }
+        onInfoClick = ::toggleVideoInfo
     }
 
     private val hideControls = Runnable {
-        if (video.isPlaying && !scrubbing && speedMenu == null &&
+        if (isPlaying && !scrubbing && speedMenu == null && videoInfo.visibility != View.VISIBLE &&
             playlistPanel?.visibility != View.VISIBLE && accessibility?.isTouchExplorationEnabled != true) {
             showControls(false)
         }
@@ -151,7 +194,11 @@ internal class FullscreenVideoPlayer(
     private val tick = object : Runnable {
         override fun run() {
             capturePosition()
+            livePlayer?.let(::checkLivePlayback)
             if (controlsVisible && playlistPanel?.visibility != View.VISIBLE) updateTimeline()
+            if (videoInfo.visibility == View.VISIBLE && SystemClock.elapsedRealtime() - lastInfoUpdate >= 1_000) {
+                updateVideoInfo(sampleFrames = true)
+            }
             handler.postDelayed(this, 250)
         }
     }
@@ -170,18 +217,28 @@ internal class FullscreenVideoPlayer(
     }
 
     init {
-        root.addView(video, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+        root.addView(requireNotNull(liveView ?: video), FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
         root.addView(loading, FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER))
         // The native controls sit above the gesture surface and receive their touches first.
         root.addView(gestures, FrameLayout.LayoutParams(-1, -1))
         buildControls()
         root.addView(chrome, FrameLayout.LayoutParams(-1, -1))
+        root.addView(videoInfo, FrameLayout.LayoutParams(dp(216), -2, Gravity.LEFT or Gravity.CENTER_VERTICAL).apply {
+            leftMargin = dp(64)
+            rightMargin = dp(12)
+        })
         playlistPanel?.let { root.addView(it, FrameLayout.LayoutParams(-1, -1)) }
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, windowInsets ->
             val safe = windowInsets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.displayCutout())
             toolbar.setPadding(dp(8) + safe.left, dp(5) + safe.top, dp(20) + safe.right, dp(26))
             dock.setPadding(dp(12) + safe.left, dp(26), dp(12) + safe.right, dp(10) + safe.bottom)
             playlistPanel?.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+            val infoParams = videoInfo.layoutParams as FrameLayout.LayoutParams
+            if (infoParams.leftMargin != dp(64) + safe.left || infoParams.rightMargin != dp(12) + safe.right) {
+                infoParams.leftMargin = dp(64) + safe.left
+                infoParams.rightMargin = dp(12) + safe.right
+                videoInfo.layoutParams = infoParams
+            }
             windowInsets
         }
 
@@ -193,6 +250,13 @@ internal class FullscreenVideoPlayer(
         updateButtons()
         updateTimeline()
 
+        video?.let(::configureLocalVideo)
+        livePlayer?.let(::configureLiveVideo)
+        loadVideo()
+        requestPlaylist("list")
+    }
+
+    private fun configureLocalVideo(video: VideoView) {
         video.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) = Unit
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
@@ -207,14 +271,10 @@ internal class FullscreenVideoPlayer(
         video.setOnPreparedListener { prepared ->
             player = prepared
             durationMs = prepared.duration.coerceAtLeast(0)
-            if (!orientationChosen && prepared.videoWidth > 0 && prepared.videoHeight > 0) {
-                orientationChosen = true
-                if (prepared.videoWidth > prepared.videoHeight && !isLandscape) {
-                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                }
-            }
+            chooseOrientation(prepared.videoWidth, prepared.videoHeight)
             prepared.setOnSeekCompleteListener {
                 pendingSeek = false
+                resetVideoFrameSample()
                 capturePosition()
                 updateTimeline()
             }
@@ -224,33 +284,125 @@ internal class FullscreenVideoPlayer(
             if (resumed && wantsPlayback) startPlayback()
             updateButtons()
             showControls(true)
+            if (videoInfo.visibility == View.VISIBLE) {
+                requestVideoSourceInfo()
+                updateVideoInfo(sampleFrames = true)
+            }
         }
-        video.setOnCompletionListener {
-            ended = true
-            gestures.cancelGesture()
-            pendingSeek = false
-            wantsPlayback = false
-            positionMs = durationMs
-            updateButtons()
-            showControls(true)
-            requestPlaylist("ended")
-        }
+        video.setOnCompletionListener { playbackEnded() }
         video.setOnErrorListener { _, _, _ ->
             player = null
-            gestures.cancelGesture()
-            pendingSeek = false
-            loading.visibility = View.GONE
-            updateButtons()
-            showControls(true)
-            errorDialog = AlertDialog.Builder(activity)
-                .setMessage(activity.getString(R.string.could_not_play_this_video_check))
-                .setPositiveButton(activity.getString(R.string.close)) { _, _ -> if (playlistPanel == null) activity.finish() }
-                .setOnCancelListener { if (playlistPanel == null) activity.finish() }
-                .show()
+            showPlaybackError()
             true
         }
-        video.setVideoURI(streamUri ?: currentUri)
-        requestPlaylist("list")
+    }
+
+    private fun configureLiveVideo(playback: ExoPlayer) {
+        applyVolume()
+        playback.setVideoFrameMetadataListener { _, _, _, _ ->
+            lastLiveFrameAt = SystemClock.elapsedRealtime()
+        }
+        playback.addListener(object : Player.Listener {
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                chooseOrientation(videoSize.width, videoSize.height)
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                loading.visibility = if (playbackState == Player.STATE_BUFFERING) View.VISIBLE else View.GONE
+                if (playbackState == Player.STATE_ENDED) failLivePlayback()
+                else updateButtons()
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (isPlaying) activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                else activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                // Some IPTV links return HLS from a URL without a playlist extension.
+                if (shouldRetryLiveAsHls(playback, error)) {
+                    loadVideo(forceHls = true)
+                    return
+                }
+                val connectionFailed = error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
+                failLivePlayback(if (connectionFailed) R.string.could_not_connect_to_tv_stream else null)
+            }
+        })
+    }
+
+    private fun checkLivePlayback(playback: ExoPlayer) {
+        val expectingFrames = playback.isPlaying &&
+            playback.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO)
+        if (!playback.playWhenReady || playback.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE ||
+            (playback.playbackState != Player.STATE_BUFFERING && !expectingFrames)) {
+            liveWaitStartedAt = 0L
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (liveWaitStartedAt == 0L) liveWaitStartedAt = now
+        if (now - maxOf(liveWaitStartedAt, lastLiveFrameAt) >= 15_000L) {
+            failLivePlayback()
+        }
+    }
+
+    private fun failLivePlayback(message: Int? = null) {
+        wantsPlayback = false
+        livePlayer?.stop()
+        playlistChannel?.invokeMethod("playbackFailed", mapOf("source" to currentUri.toString()))
+        showPlaybackError(message)
+    }
+
+    private fun loadVideo(forceHls: Boolean = false) {
+        videoInfoGeneration++
+        videoInfoRequest?.cancel(true)
+        sourceInfoRequested = false
+        sourceVideoFormat = null
+        resetVideoFrameSample()
+        val source = streamUri ?: currentUri
+        if (livePlayer != null) {
+            liveSamples?.reset()
+            infoSamplingStartedAt = SystemClock.elapsedRealtime()
+            liveWaitStartedAt = 0L
+            lastLiveFrameAt = 0L
+            livePlayer.setMediaItem(liveTvMediaItem(source, forceHls))
+            livePlayer.playWhenReady = resumed && wantsPlayback && !ended
+            livePlayer.prepare()
+        } else {
+            video?.setVideoURI(source)
+        }
+    }
+
+    private fun chooseOrientation(width: Int, height: Int) {
+        if (orientationChosen || width <= 0 || height <= 0) return
+        orientationChosen = true
+        if (width > height && !isLandscape) {
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+    }
+
+    private fun playbackEnded() {
+        ended = true
+        gestures.cancelGesture()
+        pendingSeek = false
+        wantsPlayback = false
+        positionMs = durationMs
+        updateButtons()
+        showControls(true)
+        if (!live) requestPlaylist("ended")
+    }
+
+    private fun showPlaybackError(message: Int? = null) {
+        gestures.cancelGesture()
+        pendingSeek = false
+        loading.visibility = View.GONE
+        updateButtons()
+        showControls(true)
+        errorDialog = AlertDialog.Builder(activity)
+            .setMessage(activity.getString(message ?: if (live) R.string.could_not_play_tv_channel else R.string.could_not_play_this_video_check))
+            .setPositiveButton(activity.getString(R.string.close)) { _, _ -> if (playlistPanel == null) activity.finish() }
+            .setOnCancelListener { if (playlistPanel == null) activity.finish() }
+            .show()
     }
 
     private fun buildControls() {
@@ -271,14 +423,14 @@ internal class FullscreenVideoPlayer(
             val times = LinearLayout(activity).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(8), 0, dp(8), 0)
-                addView(time)
+                addView(if (live) label(12f).apply { text = activity.getString(R.string.live_tv_status) } else time)
                 addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
                 if (previousVideo != null && nextVideo != null) {
                     addView(previousVideo, LinearLayout.LayoutParams(dp(48), dp(40)))
                     addView(nextVideo, LinearLayout.LayoutParams(dp(48), dp(40)))
                     addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
                 }
-                addView(duration)
+                if (!live) addView(duration)
             }
             addView(times)
             timeline.apply {
@@ -308,11 +460,13 @@ internal class FullscreenVideoPlayer(
                     }
                 })
             }
-            addView(timeline, LinearLayout.LayoutParams(-1, dp(34)))
+            if (!live) addView(timeline, LinearLayout.LayoutParams(-1, dp(34)))
 
             val buttons = LinearLayout(activity).apply { gravity = Gravity.CENTER_VERTICAL }
-            for (button in listOf(playButton, rewindButton, forwardButton)) {
-                buttons.addView(button, LinearLayout.LayoutParams(dp(48), dp(48)))
+            buttons.addView(playButton, LinearLayout.LayoutParams(dp(48), dp(48)))
+            if (!live) {
+                buttons.addView(rewindButton, LinearLayout.LayoutParams(dp(48), dp(48)))
+                buttons.addView(forwardButton, LinearLayout.LayoutParams(dp(48), dp(48)))
             }
             buttons.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
             speedButton.apply {
@@ -323,7 +477,7 @@ internal class FullscreenVideoPlayer(
                 setOnClickListener { chooseSpeed() }
             }
             buttons.addView(volumeButton, LinearLayout.LayoutParams(dp(48), dp(48)))
-            buttons.addView(speedButton, LinearLayout.LayoutParams(dp(56), dp(48)))
+            if (!live) buttons.addView(speedButton, LinearLayout.LayoutParams(dp(56), dp(48)))
             addView(buttons, LinearLayout.LayoutParams(-1, -2))
         }
         chrome.addView(dock, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
@@ -339,6 +493,7 @@ internal class FullscreenVideoPlayer(
     }
 
     private fun playlistUri(path: String): Uri? {
+        if (live) return webAddress(path)
         if (documentPlaylist) return Uri.parse(path).takeIf { it.scheme == "content" }
         val directory = playlistDirectory ?: return null
         return runCatching { File(path).canonicalFile }
@@ -350,6 +505,7 @@ internal class FullscreenVideoPlayer(
         val panel = playlistPanel ?: return
         if (panel.visibility == View.VISIBLE) return
         handler.removeCallbacks(hideControls)
+        closeVideoInfo()
         chrome.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         gestures.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         panel.visibility = View.VISIBLE
@@ -435,6 +591,7 @@ internal class FullscreenVideoPlayer(
     }
 
     private fun updateEpisodeButtons() {
+        if (live) castButton.isEnabled = !playlistBusy
         previousVideo?.apply {
             isEnabled = !playlistBusy && hasPreviousVideo
             alpha = if (isEnabled) 1f else .35f
@@ -447,7 +604,7 @@ internal class FullscreenVideoPlayer(
 
     private fun openPlaylistVideo(uri: Uri, name: String, position: Int, url: String?) {
         gestures.cancelGesture()
-        if (uri == currentUri && player != null) {
+        if (!live && uri == currentUri && player != null) {
             wantsPlayback = true
             seek(0)
             if (resumed) startPlayback()
@@ -455,7 +612,8 @@ internal class FullscreenVideoPlayer(
             return
         }
         errorDialog?.dismiss()
-        video.stopPlayback()
+        livePlayer?.stop()
+        video?.stopPlayback()
         currentUri = uri
         streamUri = localHlsUri(url, uri)
         title.text = name
@@ -470,7 +628,7 @@ internal class FullscreenVideoPlayer(
         updateButtons()
         updateTimeline()
         showControls(true)
-        video.setVideoURI(streamUri ?: currentUri)
+        loadVideo()
     }
 
     private fun gestureSurface(): View = View(activity).apply {
@@ -516,6 +674,7 @@ internal class FullscreenVideoPlayer(
 
     private fun showControls(show: Boolean) {
         handler.removeCallbacks(hideControls)
+        if (!show || gestures.isLocked) closeVideoInfo()
         gestures.showLockButton(show)
         if (gestures.isLocked) {
             controlsVisible = false
@@ -534,24 +693,180 @@ internal class FullscreenVideoPlayer(
         }
         if (show) {
             if (playlistPanel?.visibility != View.VISIBLE) updateTimeline()
-            if (wantsPlayback && resumed && !scrubbing && speedMenu == null) handler.postDelayed(hideControls, 3_500)
+            if (wantsPlayback && resumed && !scrubbing && speedMenu == null && videoInfo.visibility != View.VISIBLE) {
+                handler.postDelayed(hideControls, 3_500)
+            }
         }
     }
 
+    private fun toggleVideoInfo() {
+        if (gestures.isLocked) return
+        if (videoInfo.visibility == View.VISIBLE) {
+            closeVideoInfo()
+        } else {
+            videoInfo.visibility = View.VISIBLE
+            infoSamplingStartedAt = SystemClock.elapsedRealtime()
+            gestures.showInfoSelected(true)
+            resetVideoFrameSample()
+            requestVideoSourceInfo()
+            updateVideoInfo(sampleFrames = true)
+        }
+        showControls(true)
+    }
+
+    private fun closeVideoInfo() {
+        if (videoInfo.visibility != View.VISIBLE) return
+        videoInfo.visibility = View.GONE
+        gestures.showInfoSelected(false)
+        resetVideoFrameSample()
+    }
+
+    private fun requestVideoSourceInfo() {
+        val localPlayer = player ?: return
+        if (sourceInfoRequested) return
+        sourceInfoRequested = true
+        val generation = videoInfoGeneration
+        val offlineManifest = currentUri.takeIf { streamUri != null }
+        val playerSize = videoDimensions(localPlayer.videoWidth, localPlayer.videoHeight)
+        sourceVideoFormat = runCatching {
+            val tracks = localPlayer.trackInfo
+            val index = localPlayer.getSelectedTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_VIDEO)
+            val track = tracks.getOrNull(index) ?: tracks.firstOrNull {
+                it.trackType == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_VIDEO
+            }
+            track?.format?.playbackVideoFormat()?.let { format ->
+                if (offlineManifest != null) format.copy(bitrate = null) else format
+            }
+        }.getOrNull()
+        val uri = streamUri ?: currentUri
+        fun publish(format: PlaybackVideoFormat?) {
+            if (released || generation != videoInfoGeneration || format == null) return
+            val current = sourceVideoFormat
+            sourceVideoFormat = PlaybackVideoFormat(
+                size = format.size ?: current?.size,
+                fps = current?.fps ?: format.fps,
+                bitrate = current?.bitrate ?: format.bitrate,
+                estimatedFps = current?.fps == null && format.estimatedFps,
+                estimatedBitrate = current?.bitrate == null && format.estimatedBitrate,
+            )
+            if (videoInfo.visibility == View.VISIBLE) updateVideoInfo(sampleFrames = false)
+        }
+        val hls = streamUri != null || uri.lastPathSegment?.endsWith(".m3u8", ignoreCase = true) == true
+        if (offlineManifest != null) {
+            val samplePosition = positionMs
+            videoInfoRequest = videoInfoWorker.submit {
+                val format = readOfflineHlsPlaybackFormat(offlineManifest, samplePosition, playerSize)
+                handler.post { publish(format) }
+            }
+        } else if (hls || uri.scheme == "http" || uri.scheme == "https") {
+            readCastVideoFormat(activity.applicationContext, uri, hls) { data ->
+                if (data != null) publish(PlaybackVideoFormat(
+                    size = videoDimensions(data["width"]?.toInt() ?: 0, data["height"]?.toInt() ?: 0),
+                    fps = data["fps"]?.toDouble(),
+                    bitrate = data["bitrate"]?.toLong(),
+                ))
+            }
+        } else {
+            val context = activity.applicationContext
+            videoInfoRequest = videoInfoWorker.submit {
+                val format = readLocalPlaybackFormat(context, uri, playerSize)
+                handler.post { publish(format) }
+            }
+        }
+    }
+
+    private fun updateVideoInfo(sampleFrames: Boolean) {
+        val liveFormat = livePlayer?.videoFormat
+        val sample = liveSamples?.rates
+        val decodedSize = livePlayer?.videoSize?.let { videoDimensions(it.width, it.height) }
+            ?: player?.let { videoDimensions(it.videoWidth, it.videoHeight) }
+        val format = if (liveFormat == null) sourceVideoFormat ?: PlaybackVideoFormat() else {
+            val fps = liveFormat.frameRate.toDouble().takeIf { it > 0 && it.isFinite() }
+            val bitrate = liveFormat.averageBitrate.toLong().takeIf { it > 0 }
+            PlaybackVideoFormat(
+                size = videoDimensions(liveFormat.width, liveFormat.height),
+                fps = sample?.fps ?: fps,
+                bitrate = bitrate ?: sample?.bitrate,
+                estimatedFps = sample?.fps != null,
+                estimatedBitrate = bitrate == null && sample != null,
+                fieldsPerSecond = sample?.fieldsPerSecond,
+                samplesPerSecond = sample?.samplesPerSecond,
+                declaredFps = sample?.fps == null && fps != null,
+            )
+        }
+        val surface = liveView?.videoSurfaceView ?: video
+        val outputSize = if (decodedSize != null) surface?.let { videoDimensions(it.width, it.height) } else null
+        if (sampleFrames) sampleVideoFrames()
+        val sampling = liveFormat != null && sample == null && isPlaying &&
+            SystemClock.elapsedRealtime() - infoSamplingStartedAt < 6_000
+        videoInfo.showValues(format.copy(size = format.size ?: decodedSize), outputSize, outputFps, sampling)
+    }
+
+    private fun resetVideoFrameSample() {
+        frameSample = null
+        outputFps = null
+        lastInfoUpdate = 0L
+    }
+
+    private fun sampleVideoFrames() {
+        val now = SystemClock.elapsedRealtime()
+        lastInfoUpdate = now
+        if (!isPlaying || pendingSeek) {
+            frameSample = null
+            outputFps = if (isReady && !pendingSeek) 0.0 else null
+            return
+        }
+        val frames = renderedFrameCount() ?: run {
+            frameSample = null
+            outputFps = null
+            return
+        }
+        val previous = frameSample
+        frameSample = now to frames
+        outputFps = previous?.let { (time, count) ->
+            val elapsed = now - time
+            if (elapsed > 0 && frames >= count) (frames - count) * 1000.0 / elapsed else null
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun renderedFrameCount(): Long? {
+        livePlayer?.videoDecoderCounters?.let { counters ->
+            counters.ensureUpdated()
+            return counters.renderedOutputBufferCount.toLong()
+        }
+        if (Build.VERSION.SDK_INT < 26) return null
+        return runCatching {
+            val metrics = player?.metrics ?: return@runCatching null
+            val frames = (metrics.get(MediaPlayer.MetricsConstants.FRAMES) as? Number)?.toLong()
+                ?.takeIf { it > 0 } ?: return@runCatching null
+            val dropped = (metrics.get(MediaPlayer.MetricsConstants.FRAMES_DROPPED) as? Number)?.toLong() ?: 0L
+            (frames - dropped).coerceAtLeast(0L)
+        }.getOrNull()
+    }
+
     private fun startPlayback() {
-        video.start()
+        if (livePlayer != null) livePlayer.play() else video?.start()
         applySpeed()
         activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
     private fun togglePlayback() {
-        if (player == null) return
+        if (!canTogglePlayback) return
         wantsPlayback = !wantsPlayback
         if (wantsPlayback) {
-            if (ended) seek(0)
+            if (ended) {
+                if (livePlayer != null) {
+                    ended = false
+                    livePlayer.seekToDefaultPosition()
+                } else {
+                    seek(0)
+                }
+            }
             startPlayback()
         } else {
-            video.pause()
+            livePlayer?.pause()
+            video?.pause()
             capturePosition()
         }
         updateButtons()
@@ -572,13 +887,15 @@ internal class FullscreenVideoPlayer(
         if (precise && Build.VERSION.SDK_INT >= 26) {
             prepared.seekTo(positionMs.toLong(), MediaPlayer.SEEK_CLOSEST)
         } else {
-            video.seekTo(positionMs)
+            video?.seekTo(positionMs)
         }
         if (revealControls) showControls(true)
     }
 
     private fun capturePosition() {
-        if (player != null && !pendingSeek && !ended) positionMs = video.currentPosition.coerceAtLeast(0)
+        if (player != null && !pendingSeek && !ended) {
+            positionMs = video?.currentPosition?.coerceAtLeast(0) ?: 0
+        }
     }
 
     private fun chooseSpeed() {
@@ -590,7 +907,7 @@ internal class FullscreenVideoPlayer(
             menu.findItem(speeds.indexOf(speed))?.isChecked = true
             setOnMenuItemClickListener { item ->
                 speed = speeds[item.itemId]
-                if (video.isPlaying) applySpeed()
+                if (isPlaying) applySpeed()
                 updateButtons()
                 true
             }
@@ -614,7 +931,7 @@ internal class FullscreenVideoPlayer(
             return true
         }
         val current = player ?: return false
-        if (!resumed || !video.isPlaying || ended) return false
+        if (!resumed || !isPlaying || ended) return false
         if (rate < rejectedPlaybackRate) {
             val applied = runCatching {
                 current.playbackParams = current.playbackParams.setSpeed(rate)
@@ -669,21 +986,22 @@ internal class FullscreenVideoPlayer(
 
     private fun applyVolume() {
         val volume = if (muted || fastSeekRate != null) 0f else 1f
+        livePlayer?.volume = volume
         player?.setVolume(volume, volume)
     }
 
     private fun updateButtons() {
-        val playing = wantsPlayback && !ended && player != null
+        val playing = wantsPlayback && !ended && canTogglePlayback
         playButton.setImageResource(if (playing) R.drawable.player_pause else R.drawable.player_play)
         playButton.contentDescription = if (playing) activity.getString(R.string.pause) else activity.getString(R.string.play)
         volumeButton.setImageResource(if (muted) R.drawable.player_muted else R.drawable.player_volume)
         volumeButton.contentDescription = if (muted) activity.getString(R.string.unmute) else activity.getString(R.string.mute)
         speedButton.text = speedLabel(speed)
         speedButton.contentDescription = activity.getString(R.string.playback_speed_value, speedLabel(speed))
-        playButton.isEnabled = player != null
-        castButton.isEnabled = player != null
-        rewindButton.isEnabled = durationMs > 0 && video.canSeekBackward()
-        forwardButton.isEnabled = durationMs > 0 && video.canSeekForward()
+        playButton.isEnabled = canTogglePlayback
+        if (!live) castButton.isEnabled = player != null
+        rewindButton.isEnabled = durationMs > 0 && video?.canSeekBackward() == true
+        forwardButton.isEnabled = durationMs > 0 && video?.canSeekForward() == true
         timeline.isEnabled = rewindButton.isEnabled || forwardButton.isEnabled
         if (!playing) activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
@@ -709,9 +1027,12 @@ internal class FullscreenVideoPlayer(
 
     fun pause() {
         resumed = false
+        closeVideoInfo()
+        liveWaitStartedAt = 0L
         gestures.cancelGesture()
         capturePosition()
-        if (player != null) video.pause()
+        livePlayer?.pause()
+        if (player != null) video?.pause()
         activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         speedMenu?.dismiss()
         handler.removeCallbacksAndMessages(null)
@@ -719,7 +1040,7 @@ internal class FullscreenVideoPlayer(
 
     fun resume() {
         resumed = true
-        if (wantsPlayback && player != null) startPlayback()
+        if (wantsPlayback && !ended && (livePlayer != null || player != null)) startPlayback()
         showControls(true)
         handler.post(tick)
     }
@@ -738,6 +1059,7 @@ internal class FullscreenVideoPlayer(
     }
 
     fun resultPosition(): Int? {
+        if (live) return 0
         capturePosition()
         return when {
             ended -> 0
@@ -749,10 +1071,12 @@ internal class FullscreenVideoPlayer(
     fun wasPlaying(): Boolean = wantsPlayback && !ended
 
     fun localSource(): String? = if (playlistChannel == null) null
-        else if (documentPlaylist) currentUri.toString() else currentUri.path
+        else if (live || documentPlaylist) currentUri.toString() else currentUri.path
 
     fun release() {
         released = true
+        videoInfoRequest?.cancel(true)
+        videoInfoWorker.shutdownNow()
         removePlaylistBack?.invoke()
         removePlaylistBack = null
         gestures.release()
@@ -760,7 +1084,9 @@ internal class FullscreenVideoPlayer(
         errorDialog?.dismiss()
         handler.removeCallbacksAndMessages(null)
         chrome.animate().cancel()
-        video.stopPlayback()
+        liveView?.player = null
+        livePlayer?.release()
+        video?.stopPlayback()
     }
 
     private fun speedLabel(value: Float) = "${value.toString().removeSuffix(".0")}×"

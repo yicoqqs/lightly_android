@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'app_language.dart';
+import 'hls_download.dart' show OfflineHlsVideo;
 
 const videoPlaylistChannel = MethodChannel('clear_download/video_playlist');
 
@@ -50,45 +51,98 @@ int _compareNames(String a, String b) {
 }
 
 class VideoPlaylist {
-  VideoPlaylist._(this.items, this.currentIndex);
+  VideoPlaylist._(this.items, this.currentIndex, this._aliases);
 
   final List<VideoPlaylistItem> items;
+  final Map<String, String> _aliases;
   int currentIndex;
   VideoPlaylistMode mode = VideoPlaylistMode.sequential;
   List<int> _shuffled = const [];
 
-  static Future<VideoPlaylist?> load(String media) async {
+  static Future<VideoPlaylist?> load(
+    String media, {
+    Map<String, String> preferredPaths = const {},
+  }) async {
     final file = File(media);
     if (!file.isAbsolute) return null;
     final items = <VideoPlaylistItem>[];
+    final folder = file.parent;
+    final published = await OfflineHlsVideo.publishedPlaylists(folder);
+    final sourceKey = videoPathKey(file.path);
+    final inPackage = published.any(
+      (item) => videoPathKey(item.path) == sourceKey,
+    );
+    final root = inPackage ? folder.parent : folder;
+
+    void addVideo(File entry) {
+      final name = entry.uri.pathSegments.last;
+      if (isPlaylistVideo(name)) items.add((path: entry.path, name: name));
+    }
+
     try {
-      await for (final entry in file.parent.list(followLinks: false)) {
-        if (entry is! File) continue;
-        final name = entry.uri.pathSegments.last;
-        if (isPlaylistVideo(name)) items.add((path: entry.path, name: name));
+      await for (final entry in root.list(followLinks: false)) {
+        if (entry is File) {
+          addVideo(entry);
+        } else if (entry is Directory) {
+          // A downloaded HLS video lives beside its segments in its own folder.
+          final manifests =
+              videoPathKey(entry.path) == videoPathKey(folder.path)
+              ? published
+              : await OfflineHlsVideo.publishedPlaylists(entry);
+          for (final manifest in manifests) {
+            addVideo(manifest);
+          }
+        }
       }
     } on FileSystemException {
       return null;
     }
-    return fromItems(file.path, items);
+    return fromItems(file.path, items, preferredPaths: preferredPaths);
   }
 
   static VideoPlaylist? fromItems(
     String source,
-    Iterable<VideoPlaylistItem> items,
-  ) {
-    final sorted = {
-      for (final item in items) videoPathKey(item.path): item,
-    }.values.toList()..sort((a, b) => _compareNames(a.name, b.name));
+    Iterable<VideoPlaylistItem> items, {
+    Map<String, String> preferredPaths = const {},
+  }) {
+    final byPath = {for (final item in items) videoPathKey(item.path): item};
+    final aliases = <String, String>{};
+    for (final MapEntry(key: original, value: preferred)
+        in preferredPaths.entries) {
+      final originalKey = videoPathKey(original);
+      final preferredKey = videoPathKey(preferred);
+      if (originalKey != preferredKey && byPath.containsKey(preferredKey)) {
+        aliases[originalKey] = preferredKey;
+        byPath.remove(originalKey);
+      }
+    }
+    final sorted = byPath.values.toList()
+      ..sort((a, b) => _compareNames(a.name, b.name));
     final currentPath = videoPathKey(source);
     final index = sorted.indexWhere(
-      (item) => videoPathKey(item.path) == currentPath,
+      (item) =>
+          videoPathKey(item.path) == (aliases[currentPath] ?? currentPath),
     );
-    return index < 0 ? null : VideoPlaylist._(List.unmodifiable(sorted), index);
+    return index < 0
+        ? null
+        : VideoPlaylist._(List.unmodifiable(sorted), index, aliases);
+  }
+
+  int indexOf(String source) {
+    final key = videoPathKey(source);
+    return items.indexWhere(
+      (item) => videoPathKey(item.path) == (_aliases[key] ?? key),
+    );
   }
 
   bool hasSameItems(VideoPlaylist other) {
     if (items.length != other.items.length) return false;
+    if (_aliases.length != other._aliases.length ||
+        _aliases.entries.any(
+          (entry) => other._aliases[entry.key] != entry.value,
+        )) {
+      return false;
+    }
     for (var index = 0; index < items.length; index++) {
       if (items[index] != other.items[index]) return false;
     }
@@ -132,12 +186,14 @@ class VideoPlaylistSession {
     required this.savePosition,
     this.documents,
     this.playbackUrl,
+    this.preferredPaths,
   });
 
   final int Function(String path) resumePosition;
   final void Function(String path, int position) savePosition;
   final List<VideoPlaylistItem>? documents;
   final Future<String?> Function(String path)? playbackUrl;
+  final Map<String, String> Function()? preferredPaths;
   VideoPlaylist? _playlist;
 
   Future<VideoPlaylist?> playlistFor(
@@ -147,19 +203,21 @@ class VideoPlaylistSession {
     var playlist = _playlist;
     if (refresh || playlist == null) {
       final selected = documents;
+      final preferred = preferredPaths?.call() ?? const <String, String>{};
       final refreshed = selected == null
-          ? await VideoPlaylist.load(source)
-          : VideoPlaylist.fromItems(source, selected);
+          ? await VideoPlaylist.load(source, preferredPaths: preferred)
+          : VideoPlaylist.fromItems(
+              source,
+              selected,
+              preferredPaths: preferred,
+            );
       if (refreshed == null) return null;
       if (playlist == null || !playlist.hasSameItems(refreshed)) {
         refreshed.setMode(playlist?.mode ?? VideoPlaylistMode.sequential);
         _playlist = playlist = refreshed;
       }
     }
-    final key = videoPathKey(source);
-    final current = playlist.items.indexWhere(
-      (item) => videoPathKey(item.path) == key,
-    );
+    final current = playlist.indexOf(source);
     if (current < 0) return null;
     playlist.currentIndex = current;
     return playlist;

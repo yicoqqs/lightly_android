@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:lightly_android/android_storage.dart';
 import 'package:lightly_android/dlna_cast.dart';
 import 'package:lightly_android/video_playlist.dart';
 
@@ -64,6 +65,283 @@ void main() {
       'urn:schemas-upnp-org:service:RenderingControl:1',
     );
   });
+
+  test('sends a live HLS source directly to the TV by default', () async {
+    final renderer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => renderer.close(force: true));
+    final actions = <String>[];
+    String? mediaMetadata;
+    renderer.listen((request) async {
+      final body = await utf8.decoder.bind(request).join();
+      final action = request.headers.value('SOAPACTION')!.split('#').last;
+      actions.add(action.replaceAll('"', ''));
+      if (action == 'SetAVTransportURI"') mediaMetadata = body;
+      await request.response.close();
+    });
+
+    final origin = 'http://127.0.0.1:${renderer.port}';
+    final source = '$origin/live.m3u8?key=one&quality=2160';
+    final manager = CastManager.instance;
+    addTearDown(manager.stop);
+    final session = await manager.start(
+      device: parseDeviceDescription(description, '$origin/description.xml')!,
+      media: source,
+      page: '',
+      title: '直播频道.ts',
+      live: true,
+      position: const Duration(seconds: 12),
+    );
+    expect(session.live, isTrue);
+    expect(session.liveMode, LiveCastMode.direct);
+    expect(session.mediaUrl, source);
+    expect(session.backgroundEnabled, isFalse);
+    expect(mediaMetadata, contains('application/vnd.apple.mpegurl'));
+    expect(
+      mediaMetadata,
+      contains(
+        '<CurrentURI>$origin/live.m3u8?key=one&amp;quality=2160</CurrentURI>',
+      ),
+    );
+    expect(await session.positionInfo(), (position: null, duration: null));
+    await manager.stop(expected: session);
+    expect(actions, ['SetAVTransportURI', 'Play', 'Stop']);
+  });
+
+  test(
+    'switches live channels on the same renderer and restores on rejection',
+    () async {
+      final renderer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => renderer.close(force: true));
+      final actions = <String>[];
+      var mediaMetadata = '';
+      renderer.listen((request) async {
+        final body = await utf8.decoder.bind(request).join();
+        final action = request.headers
+            .value('SOAPACTION')!
+            .split('#')
+            .last
+            .replaceAll('"', '');
+        actions.add(action);
+        if (action == 'SetAVTransportURI') mediaMetadata = body;
+        if (action == 'Play' && mediaMetadata.contains('/rejected.m3u8')) {
+          request.response
+            ..statusCode = HttpStatus.internalServerError
+            ..write('<errorCode>718</errorCode>');
+        }
+        await request.response.close();
+      });
+      final origin = 'http://127.0.0.1:${renderer.port}';
+      final channels = [
+        (media: '$origin/one.m3u8', title: '直播一', group: '新闻'),
+        (media: '$origin/two.ts', title: '直播二', group: '体育'),
+        (media: '$origin/rejected.m3u8', title: '不可播', group: ''),
+      ];
+      final manager = CastManager.instance;
+      addTearDown(manager.stop);
+      final session = await manager.start(
+        device: parseDeviceDescription(description, '$origin/description.xml')!,
+        media: channels.first.media,
+        page: '',
+        title: channels.first.title,
+        live: true,
+        liveSelection: (channels: channels, index: 0),
+      );
+      actions.clear();
+      await session.playLiveChannel(1);
+      expect(actions, ['SetAVTransportURI', 'Play']);
+      expect(manager.session, same(session));
+      expect(session.liveChannelIndex, 1);
+      expect(session.mediaUrl, channels[1].media);
+      expect(session.title, '直播二');
+      expect(mediaMetadata, contains(channels[1].media));
+
+      actions.clear();
+      await expectLater(
+        session.playLiveChannel(2),
+        throwsA(
+          isA<CastChannelSwitchFailure>().having(
+            (failure) => failure.detail,
+            'television error',
+            contains('UPnP 718'),
+          ),
+        ),
+      );
+      expect(actions, [
+        'SetAVTransportURI',
+        'Play',
+        'SetAVTransportURI',
+        'Play',
+      ]);
+      expect(session.liveChannelIndex, 1);
+      expect(session.mediaUrl, channels[1].media);
+      expect(mediaMetadata, contains(channels[1].media));
+    },
+  );
+
+  for (final rejection in [501, 701, 714]) {
+    test('recovers a live switch rejected with UPnP $rejection', () async {
+      final renderer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => renderer.close(force: true));
+      final origin = 'http://127.0.0.1:${renderer.port}';
+      final channels = [
+        (media: '$origin/one.m3u8', title: '直播一', group: ''),
+        (media: '$origin/two.m3u8', title: '直播二', group: ''),
+      ];
+      final actions = <String>[];
+      var stopped = false;
+      renderer.listen((request) async {
+        final body = await utf8.decoder.bind(request).join();
+        final action = request.headers
+            .value('SOAPACTION')!
+            .split('#')
+            .last
+            .replaceAll('"', '');
+        actions.add(action);
+        if (action == 'Stop') {
+          stopped = true;
+          if (rejection == 501) {
+            request.response
+              ..statusCode = HttpStatus.internalServerError
+              ..write('<errorCode>501</errorCode>');
+          }
+        }
+        if (action == 'SetAVTransportURI' &&
+            body.contains('<CurrentURI>${channels[1].media}</CurrentURI>') &&
+            (rejection != 701 || !stopped)) {
+          request.response
+            ..statusCode = HttpStatus.internalServerError
+            ..write('<errorCode>$rejection</errorCode>');
+        }
+        await request.response.close();
+      });
+
+      // The simulated receiver accepts the relay URL without requesting media.
+      AndroidStorage.nativeLibraries = Directory.systemTemp.path;
+      final manager = CastManager.instance;
+      addTearDown(manager.stop);
+      final session = await manager.start(
+        device: parseDeviceDescription(description, '$origin/description.xml')!,
+        media: channels.first.media,
+        page: '',
+        title: channels.first.title,
+        live: true,
+        liveSelection: (channels: channels, index: 0),
+      );
+      actions.clear();
+      await session.playLiveChannel(1);
+      expect(session.title, '直播二');
+      expect(session.media, channels[1].media);
+      expect(session.liveChannelIndex, 1);
+      if (rejection == 701) {
+        expect(actions, [
+          'SetAVTransportURI',
+          'Stop',
+          'SetAVTransportURI',
+          'Play',
+        ]);
+        expect(session.liveMode, LiveCastMode.direct);
+        actions.clear();
+        await session.playLiveChannel(0);
+        expect(actions, ['Stop', 'SetAVTransportURI', 'Play']);
+      } else {
+        expect(actions, [
+          'SetAVTransportURI',
+          if (rejection == 501) ...['Stop', 'SetAVTransportURI'],
+          'SetAVTransportURI',
+          'Play',
+        ]);
+        expect(session.liveMode, LiveCastMode.original);
+        expect(session.mediaUrl, endsWith('/live.ts'));
+      }
+    });
+  }
+
+  for (final startupStalls in [false, true]) {
+    test(
+      startupStalls
+          ? 'remembers a direct URI timeout when the first relay was rejected'
+          : 'falls back while the old SetAVTransportURI has not responded',
+      () async {
+        final renderer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => renderer.close(force: true));
+        final releaseStalledRequest = Completer<void>();
+        addTearDown(releaseStalledRequest.complete);
+        final origin = 'http://127.0.0.1:${renderer.port}';
+        final channels = [
+          (media: '$origin/one.m3u8', title: '直播一', group: ''),
+          (media: '$origin/two.m3u8', title: '直播二', group: ''),
+        ];
+        final stalledUri = channels[startupStalls ? 0 : 1].media;
+        final actions = <String>[];
+        final urls = <String>[];
+        var relayRequests = 0;
+        renderer.listen((request) async {
+          final body = await utf8.decoder.bind(request).join();
+          final action = request.headers
+              .value('SOAPACTION')!
+              .split('#')
+              .last
+              .replaceAll('"', '');
+          actions.add(action);
+          if (action == 'SetAVTransportURI') {
+            final url = RegExp(
+              r'<CurrentURI>([^<]+)</CurrentURI>',
+            ).firstMatch(body)![1]!;
+            urls.add(url);
+            if (url == stalledUri) {
+              await releaseStalledRequest.future;
+            } else if (url.endsWith('/live.ts')) {
+              relayRequests++;
+              if (startupStalls && relayRequests == 1) {
+                request.response
+                  ..statusCode = HttpStatus.internalServerError
+                  ..write('<errorCode>718</errorCode>');
+              }
+            }
+          }
+          try {
+            await request.response.close();
+          } on IOException {
+            // The client has already disconnected a stalled request.
+          }
+        });
+        AndroidStorage.nativeLibraries = Directory.systemTemp.path;
+        final manager = CastManager.instance;
+        addTearDown(manager.stop);
+        final session = await manager.start(
+          device: parseDeviceDescription(
+            description,
+            '$origin/description.xml',
+          )!,
+          media: channels.first.media,
+          page: '',
+          title: channels.first.title,
+          live: true,
+          liveSelection: (channels: channels, index: 0),
+        );
+        if (startupStalls) {
+          expect(session.directStartFailed, isTrue);
+          expect(urls, [channels.first.media, endsWith('/live.ts')]);
+        }
+        actions.clear();
+        urls.clear();
+        await session.playLiveChannel(1).timeout(const Duration(seconds: 6));
+        expect(session.liveMode, LiveCastMode.original);
+        expect(session.liveChannelIndex, 1);
+        expect(session.directStartFailed, isFalse);
+        expect(releaseStalledRequest.isCompleted, isFalse);
+        expect(urls, [
+          if (!startupStalls) channels[1].media,
+          endsWith('/live.ts'),
+        ]);
+        expect(actions, [
+          if (!startupStalls) 'SetAVTransportURI',
+          'SetAVTransportURI',
+          'Play',
+        ]);
+      },
+    );
+  }
 
   test('round-trips a device through JSON', () {
     final device = parseDeviceDescription(
@@ -414,17 +692,17 @@ void main() {
       await manifest.writeAsString(
         '#EXTM3U\n#LIGHTLY-OFFLINE-HLS\n#EXT-X-VERSION:7\n'
         '#EXT-X-TARGETDURATION:10\n#EXT-X-PLAYLIST-TYPE:VOD\n'
-        '#EXT-X-MAP:URI="segments/segment-0.mp4"\n'
-        '#EXTINF:10,\nsegments/segment-1.m4s\n'
+        '#EXT-X-MAP:URI="segments/0"\n'
+        '#EXTINF:10,\nsegments/1\n'
         '#EXT-X-DISCONTINUITY\n'
-        '#EXT-X-MAP:URI="segments/segment-2.mp4"\n'
-        '#EXTINF:10,\nsegments/segment-3.m4s\n'
-        '#EXTINF:10,\nsegments/segment-4.m4s\n'
+        '#EXT-X-MAP:URI="segments/2"\n'
+        '#EXTINF:10,\nsegments/3\n'
+        '#EXTINF:10,\nsegments/4\n'
         '#EXT-X-ENDLIST\n',
       );
       await File.fromUri(
-        parts.uri.resolve('segment-3.m4s'),
-      ).writeAsString('data');
+        parts.uri.resolve('3'),
+      ).writeAsBytes([0, 0, 0, 8, ...ascii.encode('moof')]);
       final renderer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(() => renderer.close(force: true));
       final client = HttpClient();
@@ -476,12 +754,19 @@ void main() {
       final slice = await utf8.decoder.bind(response).join();
       expect(slice, contains('MEDIA-SEQUENCE:1'));
       expect(slice, contains('DISCONTINUITY-SEQUENCE:1'));
-      expect(slice, isNot(contains('segment-1.m4s')));
-      expect(slice, contains('MAP:URI="segments/segment-2.mp4"'));
+      expect(slice, isNot(contains('\nsegments/1\n')));
+      expect(slice, contains('MAP:URI="segments/2"'));
       final segment = await (await client.getUrl(
-        applied.last.resolve('segments/segment-3.m4s'),
+        applied.last.resolve('segments/3'),
       )).close();
-      expect(await utf8.decoder.bind(segment).join(), 'data');
+      expect(segment.headers.contentType?.mimeType, 'video/mp4');
+      expect(await segment.expand((chunk) => chunk).toList(), [
+        0,
+        0,
+        0,
+        8,
+        ...ascii.encode('moof'),
+      ]);
       relTime = '00:00:03';
       duration = '00:00:20';
       expect(await session.positionInfo(), (
@@ -494,7 +779,7 @@ void main() {
       final restored = await (await client.getUrl(applied.last)).close();
       expect(
         await utf8.decoder.bind(restored).join(),
-        contains('segment-1.m4s'),
+        contains('\nsegments/1\n'),
       );
     },
   );

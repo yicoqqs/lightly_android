@@ -104,12 +104,6 @@ class DouyinVideo {
 
   static String newRequestId() => (++_nextRequestId).toString();
 
-  static Future<bool> signIn() async =>
-      await const MethodChannel(
-        'clear_download/quark_login',
-      ).invokeMethod<bool>('openDouyin') ??
-      false;
-
   static Future<DouyinVideo> resolve(
     DouyinLink link, {
     required String requestId,

@@ -186,6 +186,7 @@ class QuarkShareClient implements SharePreviewClient {
             token: item['share_fid_token'] is String
                 ? item['share_fid_token'] as String
                 : '',
+            parentId: parameters['pdir_fid'] ?? '0',
           ),
         );
       }

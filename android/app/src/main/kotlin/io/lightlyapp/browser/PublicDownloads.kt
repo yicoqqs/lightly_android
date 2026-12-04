@@ -92,7 +92,7 @@ internal object PublicDownloads {
         return "${Environment.DIRECTORY_DOWNLOADS}/$relative/"
     }
 
-    fun manageFile(context: Context, uri: Uri, operation: String, name: String?, relative: String?) {
+    fun manageFile(context: Context, uri: Uri, operation: String, name: String?, relative: String?): Uri? {
         val resolver = context.contentResolver
         val columns = arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.RELATIVE_PATH,
             MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.OWNER_PACKAGE_NAME)
@@ -103,12 +103,15 @@ internal object PublicDownloads {
             val currentPath = cursor.getString(1)
             check(currentPath.startsWith(publicPath("")))
             val mime = cursor.getString(2) ?: "application/octet-stream"
-            when (operation) {
-                "delete" -> check(resolver.delete(uri, null, null) == 1)
+            return when (operation) {
+                "delete" -> {
+                    check(resolver.delete(uri, null, null) == 1)
+                    null
+                }
                 "rename", "move", "copy" -> {
                     val targetName = name ?: currentName
                     val targetPath = if (relative == null) currentPath else publicPath(relative)
-                    if (operation != "copy" && targetPath == currentPath && targetName == currentName) return
+                    if (operation != "copy" && targetPath == currentPath && targetName == currentName) return uri
                     val occupied = resolver.query(collection, arrayOf(MediaStore.MediaColumns._ID),
                         "${MediaStore.MediaColumns.RELATIVE_PATH} = ? AND ${MediaStore.MediaColumns.DISPLAY_NAME} = ?",
                         arrayOf(targetPath, targetName), null)
@@ -119,7 +122,7 @@ internal object PublicDownloads {
                     }
                     if (operation != "copy") {
                         check(resolver.update(uri, values, null, null) == 1)
-                        return
+                        return uri
                     }
                     values.put(MediaStore.MediaColumns.MIME_TYPE, mime)
                     values.put(pending, 1)
@@ -133,6 +136,7 @@ internal object PublicDownloads {
                         runCatching { resolver.delete(target, null, null) }
                         throw error
                     }
+                    target
                 }
                 else -> error("Unknown file operation")
             }

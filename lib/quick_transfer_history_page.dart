@@ -210,8 +210,57 @@ class QuickTransferReceiptPage extends StatefulWidget {
 
 class _ReceiptContentsState extends State<QuickTransferReceiptPage> {
   late final _thumbnails = QuickTransferThumbnails(widget.methods);
-  late final _contents = _loadContents();
+  late var _contents = _loadContents();
   late bool _grid = widget.initialGrid;
+  bool _extracting = false;
+
+  static const _textExtensions = {
+    'txt',
+    'text',
+    'md',
+    'markdown',
+    'yaml',
+    'yml',
+    'json',
+    'jsonl',
+    'xml',
+    'csv',
+    'tsv',
+    'ini',
+    'conf',
+    'cfg',
+    'config',
+    'log',
+    'toml',
+    'properties',
+    'html',
+    'htm',
+    'css',
+    'js',
+    'jsx',
+    'tsx',
+    'py',
+    'dart',
+    'java',
+    'kt',
+    'c',
+    'cpp',
+    'h',
+    'cs',
+    'go',
+    'rs',
+    'php',
+    'sql',
+    'sh',
+    'bat',
+    'ps1',
+    'srt',
+    'ass',
+    'ssa',
+    'vtt',
+    'lrc',
+    'cue',
+  };
 
   Future<List<QuickTransferFileViewItem>> _loadContents() async {
     final entries = await widget.methods.invokeListMethod<Map>(
@@ -243,19 +292,108 @@ class _ReceiptContentsState extends State<QuickTransferReceiptPage> {
     if (mounted) setState(() {});
   }
 
-  Future<void> _openFolder(QuickTransferFileViewItem item) =>
+  Future<void> _openFolder(List<String> path) =>
       Navigator.of(context).push<void>(
         MaterialPageRoute(
           builder: (_) => QuickTransferReceiptPage(
             methods: widget.methods,
             id: widget.id,
-            title: item.name,
+            title: path.last,
             location: widget.location,
-            path: item.path,
+            path: path,
             initialGrid: _grid,
           ),
         ),
       );
+
+  VoidCallback? _fileAction(
+    QuickTransferFileViewItem item,
+    List<QuickTransferFileViewItem> items,
+  ) {
+    if (_extracting) return null;
+    if (item.folder) return () => _openFolder(item.path);
+    if (item.extension == 'apk') return () => _installApk(item);
+    if (item.extension == 'zip') return () => _extractZip(item);
+    if (item.media case final media?) return () => _preview(media, items);
+    if (_textExtensions.contains(item.extension) ||
+        (item.mime?.startsWith('text/') ?? false)) {
+      return () => Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (_) => _ReceiptTextPage(methods: widget.methods, item: item),
+        ),
+      );
+    }
+    return null;
+  }
+
+  void _showFileError(String message) {
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(appText(message))));
+  }
+
+  Future<void> _installApk(QuickTransferFileViewItem item) async {
+    try {
+      await openQuickTransferFile<void>(
+        context,
+        widget.methods,
+        'installTransferApk',
+        item.source!,
+      );
+    } on PlatformException {
+      if (mounted) _showFileError('无法打开 APK 安装程序');
+    }
+  }
+
+  Future<void> _extractZip(QuickTransferFileViewItem item) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(appText('解压 ZIP')),
+        content: Text(item.name),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: Text(appText('取消')),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: Text(appText('解压到当前文件夹')),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true || _extracting) return;
+    setState(() => _extracting = true);
+    String? folder;
+    try {
+      folder = await openQuickTransferFile<String>(
+        context,
+        widget.methods,
+        'extractTransferZip',
+        item.source!,
+        write: true,
+      );
+    } on PlatformException catch (error) {
+      if (mounted) {
+        _showFileError(switch (error.code) {
+          'archive_invalid' => 'ZIP 文件为空、损坏或需要密码',
+          'archive_limit' => 'ZIP 解压内容超出限制',
+          'cleanup_failed' => '解压失败，部分文件可能仍留在目标文件夹',
+          'transfer_folder_mismatch' => '所选文件夹中找不到这次接收的文件',
+          _ => '无法解压此 ZIP 文件',
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _extracting = false);
+    }
+    if (!mounted || folder == null) return;
+    final refreshed = _loadContents();
+    setState(() {
+      _contents = refreshed;
+    });
+    await _openFolder([...widget.path, folder]);
+  }
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -275,6 +413,8 @@ class _ReceiptContentsState extends State<QuickTransferReceiptPage> {
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
             child: SelectableText([widget.location, ...widget.path].join('/')),
           ),
+          if (_extracting)
+            LinearProgressIndicator(semanticsLabel: appText('正在解压 ZIP…')),
           Expanded(
             child: FutureBuilder<List<QuickTransferFileViewItem>>(
               future: _contents,
@@ -293,12 +433,7 @@ class _ReceiptContentsState extends State<QuickTransferReceiptPage> {
                       items: items,
                       thumbnails: _thumbnails,
                       grid: _grid,
-                      onOpen: (item) {
-                        if (item.folder) return () => _openFolder(item);
-                        if (item.media case final media?)
-                          return () => _preview(media, items);
-                        return null;
-                      },
+                      onOpen: (item) => _fileAction(item, items),
                     ),
                   ],
                 );
@@ -306,6 +441,63 @@ class _ReceiptContentsState extends State<QuickTransferReceiptPage> {
             ),
           ),
         ],
+      ),
+    ),
+  );
+}
+
+class _ReceiptTextPage extends StatefulWidget {
+  const _ReceiptTextPage({required this.methods, required this.item});
+
+  final MethodChannel methods;
+  final QuickTransferFileViewItem item;
+
+  @override
+  State<_ReceiptTextPage> createState() => _ReceiptTextPageState();
+}
+
+class _ReceiptTextPageState extends State<_ReceiptTextPage> {
+  late final _preview = openQuickTransferFile<Map>(
+    context,
+    widget.methods,
+    'previewTransferText',
+    widget.item.source!,
+  );
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: Text(widget.item.name)),
+    body: SafeArea(
+      child: FutureBuilder<Map?>(
+        future: _preview,
+        builder: (context, snapshot) {
+          if (snapshot.connectionState != ConnectionState.done) {
+            return const Center(child: CircularProgressIndicator());
+          }
+          final text = snapshot.data?['text'] as String?;
+          if (text == null || text.isEmpty) {
+            return Center(
+              child: Text(appText(text == null ? '无法预览此文本文件' : '文本文件为空')),
+            );
+          }
+          return SingleChildScrollView(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (snapshot.data?['truncated'] == true)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 12),
+                    child: Text(appText('文件较大，仅预览开头内容')),
+                  ),
+                SelectableText(
+                  text,
+                  style: const TextStyle(fontFamily: 'monospace'),
+                ),
+              ],
+            ),
+          );
+        },
       ),
     ),
   );

@@ -12,6 +12,7 @@ typedef QuarkSelection = ({
   QuarkShareSession? session,
   List<QuarkDownloadFile> files,
   int skipped,
+  String passcode,
 });
 
 typedef QuarkDownloadFile = ({QuarkShareEntry entry, List<String> folders});
@@ -23,11 +24,13 @@ class QuarkShareDialog extends StatefulWidget {
     this.cookie,
     this.client,
     this.resolveLink,
+    this.singleFile = false,
   });
 
   final CloudShare share;
   final String? cookie;
   final SharePreviewClient? client;
+  final bool singleFile;
   final Future<String> Function(
     QuarkShareSession session,
     QuarkShareEntry file,
@@ -44,6 +47,7 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
   final _scroll = ScrollController();
   final _path = <QuarkShareEntry>[];
   QuarkShareSession? _session;
+  String _openedPasscode = '';
   List<QuarkShareEntry> _entries = [];
   final _selected = <String, QuarkDownloadFile>{};
   bool _loading = false;
@@ -74,15 +78,16 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
       _error = null;
     });
     try {
+      final passcode = _passcode.text.trim();
       final session =
-          _session ??
-          await _client.open(widget.share, passcode: _passcode.text.trim());
+          _session ?? await _client.open(widget.share, passcode: passcode);
       if (!mounted) return;
       final directory = path.isEmpty ? '0' : path.last.id;
       final entries = await _client.list(session, directory: directory);
       if (!mounted) return;
       if (_scroll.hasClients) _scroll.jumpTo(0);
       setState(() {
+        if (_session == null) _openedPasscode = passcode;
         _session = session;
         _loaded = true;
         _path
@@ -184,6 +189,7 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
         session: session,
         files: files.values.toList(),
         skipped: skipped.difference(files.keys.toSet()).length,
+        passcode: _openedPasscode,
       ));
     } catch (error) {
       if (!mounted) return;
@@ -399,6 +405,8 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
                     child: Text(
                       _expanding
                           ? appText('正在读取文件夹…')
+                          : widget.singleFile
+                          ? appText('选择下载源')
                           : _selected.values.any(
                               (item) => item.entry.isDirectory,
                             )
@@ -423,6 +431,7 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
     final canSelect = !_loading && !_expanding && downloadable;
     void updateSelection(bool? checked) => setState(() {
       if (checked == true) {
+        if (widget.singleFile) _selected.clear();
         _selected[entry.id] = (
           entry: entry,
           folders: _path.map((parent) => parent.name).toList(),
@@ -474,13 +483,14 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
                     )
                   : const Icon(Icons.link, size: 20),
             ),
-          Tooltip(
-            message: entry.isDirectory ? appText('下载整个文件夹') : appText('选择文件'),
-            child: Checkbox(
-              value: selected,
-              onChanged: canSelect ? updateSelection : null,
+          if (!widget.singleFile || !entry.isDirectory)
+            Tooltip(
+              message: entry.isDirectory ? appText('下载整个文件夹') : appText('选择文件'),
+              child: Checkbox(
+                value: selected,
+                onChanged: canSelect ? updateSelection : null,
+              ),
             ),
-          ),
         ],
       ),
     );

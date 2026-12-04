@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'browser_sync_merge.dart';
 import 'browser_sync_state.dart';
+import 'live_tv_playlist.dart';
 import 'quark_session_sync.dart';
 import 'app_language.dart';
 
@@ -150,6 +151,7 @@ class SyncConflictReview {
   }
 
   static String _title(List<String> path) {
+    if (_isLiveTvSource(path)) return appText('直播源');
     if (path.first == quarkSessionSyncKey) return appText('网盘登录会话');
     if (path.first.startsWith('login:')) return appText('登录账号');
     if (path.first == 'file:bookmarks-bar.json') return appText('设置 · 显示书签栏');
@@ -170,6 +172,7 @@ class SyncConflictReview {
   }
 
   static String _subtitle(List<String> path) {
+    if (_isLiveTvSource(path)) return appText('已保存的 M3U 源');
     if (path.first == quarkSessionSyncKey) return appText('夸克网盘');
     if (path.first.startsWith('login:')) {
       final account = jsonDecode(path.first.substring(6)) as List;
@@ -200,6 +203,9 @@ class SyncConflictReview {
       return appText('已保存的凭据（内容已隐藏）');
     }
     final item = value['value'];
+    if (_isLiveTvSource(path) && item is Map && item['channels'] is List) {
+      return '${_safe(item['name'])} · ${appText('{0} 个频道', [(item['channels'] as List).length])}';
+    }
     if (path.length == 3 &&
         path.first == 'file:bookmarks.json' &&
         path[1] == 'entries' &&
@@ -215,4 +221,9 @@ class SyncConflictReview {
     if (item == null) return appText('未设置');
     return _safe(item);
   }
+
+  static bool _isLiveTvSource(List<String> path) =>
+      path.length == 2 &&
+      path.first == 'file:browser-settings.json' &&
+      path.last.startsWith(LiveTvProfile.sourcePrefix);
 }

@@ -3,8 +3,11 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:flutter/services.dart';
+
 import 'android_storage.dart';
 import 'hls_download.dart';
+import 'live_cast_transcoder.dart';
 import 'video_http.dart';
 import 'app_language.dart';
 
@@ -15,7 +18,7 @@ typedef _HlsCastClip = ({
   Duration duration,
 });
 
-/// Serves one media item to a TV on the local network.
+/// Supplies a playback address for one cast media item.
 ///
 /// Local files are streamed straight from disk. Remote URLs (the direct video
 /// or HLS playlist discovered by the in-page player) are proxied so the TV only
@@ -34,9 +37,25 @@ class CastServer {
     this._offline,
     this.dlnaContentFeatures,
     this._hlsClip,
+    this._transcoder,
   );
 
-  final HttpServer _server;
+  /// Gives the renderer the source URL without opening a local HTTP server.
+  CastServer.direct(String media, {String page = '', String? userAgent})
+    : _server = null,
+      _token = '',
+      _media = media,
+      _page = page,
+      _browserUserAgent = userAgent,
+      _name = Uri.parse(media).pathSegments.lastOrNull ?? '',
+      _localAddress = '',
+      _document = null,
+      _offline = null,
+      dlnaContentFeatures = null,
+      _hlsClip = null,
+      _transcoder = null;
+
+  final HttpServer? _server;
   final String _token;
   final String _media;
   final String _page;
@@ -47,11 +66,13 @@ class CastServer {
   final OfflineHlsVideo? _offline;
   final String? dlnaContentFeatures;
   final _HlsCastClip? _hlsClip;
+  final LiveCastTranscoder? _transcoder;
   int _activeRequests = 0;
   final _elapsed = Stopwatch()..start();
   int _mediaRequests = 0;
   int _mediaErrors = 0;
   int? _lastMediaRequest;
+  Future<CastVideoFormat?>? _videoFormat;
   final HttpClient _client = HttpClient()
     ..connectionTimeout = const Duration(seconds: 8)
     ..autoUncompress = false;
@@ -62,12 +83,14 @@ class CastServer {
     required String title,
     required String host,
     String? userAgent,
+    LiveCastTranscoder? transcoder,
   }) => _start(
     media: media,
     page: page,
     name: _mediaName(title, media),
     host: host,
     userAgent: userAgent,
+    transcoder: transcoder,
   );
 
   static Future<CastServer> _start({
@@ -77,14 +100,22 @@ class CastServer {
     required String host,
     String? userAgent,
     _HlsCastClip? hlsClip,
+    LiveCastTranscoder? transcoder,
+    String? localAddress,
   }) async {
-    final localAddress = await _resolveLocalAddress(host);
-    final document = Uri.tryParse(media)?.scheme == 'content'
+    localAddress ??= await _resolveLocalAddress(host);
+    final mediaUri = Uri.tryParse(media);
+    final document = mediaUri?.scheme == 'content'
         ? await _CastDocument.open(media)
         : null;
     final file = File(media);
     final offline = file.isAbsolute ? await OfflineHlsVideo.open(file) : null;
+    final seekableTorrent =
+        mediaUri?.scheme == 'http' &&
+        mediaUri?.host == '127.0.0.1' &&
+        mediaUri?.pathSegments.firstOrNull == 'bt-preview';
     final seekableFile =
+        seekableTorrent ||
         document != null ||
         (offline == null && file.isAbsolute && await file.exists());
     final HttpServer server;
@@ -105,36 +136,143 @@ class CastServer {
       media,
       page,
       userAgent,
-      name,
+      transcoder == null ? name : 'live.ts',
       localAddress,
       document,
       offline,
-      seekableFile &&
-              !name.toLowerCase().endsWith('.m3u8') &&
-              !name.toLowerCase().endsWith('.mpd')
+      transcoder != null
+          ? transcoder.contentFeatures
+          : seekableFile &&
+                !name.toLowerCase().endsWith('.m3u8') &&
+                !name.toLowerCase().endsWith('.mpd')
           ? 'DLNA.ORG_OP=01;DLNA.ORG_CI=0;'
                 'DLNA.ORG_FLAGS=01700000000000000000000000000000'
           : null,
       hlsClip,
+      transcoder,
     );
     server.listen(instance._handle, onError: (Object _) {});
     return instance;
   }
 
   /// The URL that should be handed to the TV.
-  String get playUrl => Uri(
-    scheme: 'http',
-    host: _localAddress,
-    port: _server.port,
-    pathSegments: ['cast', _token, _name],
-  ).toString();
+  String get playUrl => direct
+      ? _media
+      : Uri(
+          scheme: 'http',
+          host: _localAddress,
+          port: _server!.port,
+          pathSegments: ['cast', _token, _name],
+        ).toString();
 
   String get localAddress => _localAddress;
+  bool get direct => _server == null;
+  LiveCastTranscoder? get liveTranscoder => _transcoder;
+  String get mime {
+    if (_transcoder != null) return LiveCastTranscoder.mime;
+    final type = contentTypeFor(_name);
+    return direct && type == 'application/octet-stream'
+        ? 'application/vnd.apple.mpegurl'
+        : type;
+  }
+
   bool get isHls =>
       _offline != null ||
       (Uri.tryParse(_media)?.path.toLowerCase().endsWith('.m3u8') ?? false);
+  bool get isDownloadPreview {
+    final source = Uri.tryParse(_media);
+    return source != null &&
+        source.scheme == 'http' &&
+        source.host == '127.0.0.1' &&
+        const {
+          'preview',
+          'bt-preview',
+        }.contains(source.pathSegments.firstOrNull);
+  }
+
   Duration get playbackOffset => _hlsClip?.offset ?? Duration.zero;
   Duration? get originalDuration => _hlsClip?.duration;
+
+  Future<CastVideoFormat?> readVideoFormat() =>
+      _videoFormat ??= _readVideoFormat().then((format) {
+        if (isDownloadPreview &&
+            (format?.bitrate == null || format?.fps == null)) {
+          _videoFormat = null;
+        }
+        return format;
+      });
+
+  Future<CastVideoFormat?> _readVideoFormat() async {
+    if (!Platform.isAndroid) return null;
+    final hls = isHls || mime == 'application/vnd.apple.mpegurl';
+    final preview = isDownloadPreview && !hls;
+    var sample = preview ? await _sampleVideoFormat(hls: false) : null;
+    if (sample case (
+      width: int(),
+      height: int(),
+      bitrate: int(),
+      fps: double(),
+    )) {
+      return sample;
+    }
+    Map<String, num>? metadata;
+    try {
+      metadata = await androidDownloads.invokeMapMethod<String, num>(
+        'readCastVideoFormat',
+        {'source': preview ? _media : playUrl, 'hls': hls},
+      );
+    } on PlatformException {
+      // Some cast sources do not provide readable metadata.
+    } on MissingPluginException {
+      // Video metadata is read by Android.
+    }
+    final width = metadata?['width']?.toInt();
+    final height = metadata?['height']?.toInt();
+    final bitrate = metadata?['bitrate']?.toInt();
+    final fps = metadata?['fps']?.toDouble();
+    if (!preview &&
+        (hls || metadata?['videoTracks'] == 1) &&
+        (width == null || height == null || bitrate == null || fps == null)) {
+      sample = await _sampleVideoFormat(hls: hls);
+    }
+    if (metadata == null && sample == null) return null;
+    return (
+      width: width ?? sample?.width,
+      height: height ?? sample?.height,
+      bitrate: bitrate ?? sample?.bitrate,
+      fps: fps ?? sample?.fps,
+    );
+  }
+
+  Future<CastVideoFormat?> _sampleVideoFormat({required bool hls}) async {
+    CastServer? temporaryProxy;
+    try {
+      final preview = isDownloadPreview && !hls;
+      var source = Uri.parse(preview ? _media : playUrl);
+      // The bundled FFmpeg reads HTTP. Keep any HTTPS access inside the app.
+      if (direct && source.scheme == 'https') {
+        temporaryProxy = await CastServer.start(
+          media: _media,
+          page: _page,
+          title: _name,
+          host: '127.0.0.1',
+          userAgent: _browserUserAgent,
+        );
+        source = Uri.parse(temporaryProxy.playUrl);
+      }
+      return await sampleCastVideoFormat(
+        '${AndroidStorage.nativeLibraries}/liblightly_ffmpeg.so',
+        source,
+        hls: hls,
+        // MP4 and MOV can store their track metadata at the end of the file.
+        sequential: preview && mime != 'video/mp4' && mime != 'video/quicktime',
+      );
+    } catch (_) {
+      return null;
+    } finally {
+      await temporaryProxy?.close();
+    }
+  }
 
   Future<CastServer?> fromHlsPosition(Duration target, String host) async {
     if (!isHls) return null;
@@ -172,14 +310,62 @@ class CastServer {
     );
   }
 
-  Future<CastServer> forDevice(String host) => _start(
-    media: _media,
-    page: _page,
-    name: _name,
-    host: host,
-    userAgent: _browserUserAgent,
-    hlsClip: _hlsClip,
-  );
+  Future<CastServer> forDevice(
+    String host, {
+    LiveCastTranscoder? transcoder,
+  }) async {
+    if (direct && transcoder == null) return asDirect();
+    final current = _transcoder;
+    return _start(
+      media: _media,
+      page: _page,
+      name: _name,
+      host: host,
+      userAgent: _browserUserAgent,
+      hlsClip: _hlsClip,
+      transcoder:
+          transcoder ??
+          (current == null
+              ? null
+              : LiveCastTranscoder(
+                  current.program,
+                  original: current.original,
+                )),
+    );
+  }
+
+  CastServer asDirect() =>
+      CastServer.direct(_media, page: _page, userAgent: _browserUserAgent);
+
+  Future<CastServer> forLiveChannel(
+    String media,
+    String host, {
+    LiveCastTranscoder? transcoder,
+  }) async {
+    final current = _transcoder;
+    final relay =
+        transcoder ??
+        (current == null
+            ? null
+            : LiveCastTranscoder(current.program, original: current.original));
+    if (relay == null) {
+      return CastServer.direct(
+        media,
+        page: _page,
+        userAgent: _browserUserAgent,
+      );
+    }
+    return _start(
+      media: media,
+      page: _page,
+      name: 'live.ts',
+      host: host,
+      localAddress: direct ? null : _localAddress,
+      userAgent: _browserUserAgent,
+      transcoder: relay,
+    );
+  }
+
   bool get isServing => _activeRequests > 0;
   String get diagnostics => appText('视频请求 {0} 次，异常 {1} 次，最近一次在第 {2} 秒', [
     _mediaRequests,
@@ -188,9 +374,10 @@ class CastServer {
   ]);
 
   Future<void> close() async {
+    _transcoder?.close();
     _client.close(force: true);
     try {
-      await _server.close(force: true);
+      await _server?.close(force: true);
     } finally {
       await _document?.close();
     }
@@ -232,6 +419,7 @@ class CastServer {
     final extension = name.contains('.')
         ? name.split('.').last.toLowerCase()
         : '';
+    if (mediaExtension == 'm3u8' && extension != 'm3u8') return '$name.m3u8';
     if (_videoExtensions.contains(extension)) return name;
     if (_videoExtensions.contains(mediaExtension)) {
       return '$name.$mediaExtension';
@@ -365,11 +553,14 @@ class CastServer {
           request.response.statusCode = HttpStatus.notFound;
           await request.response.close();
         } else {
+          final name = file.uri.pathSegments.last;
           await _serveRange(
             request,
             await file.length(),
             file.openRead,
-            contentType: contentTypeFor(file.uri.pathSegments.last),
+            contentType: name.endsWith('.m3u8')
+                ? contentTypeFor(name)
+                : (await hlsSegmentContentType(file)).mimeType,
           );
         }
         return;
@@ -383,6 +574,27 @@ class CastServer {
           return;
         }
         await _serveRemote(request, target);
+        return;
+      }
+      if (_transcoder case final transcoder?) {
+        if (segments.length == 3 && segments[2] == _name) {
+          await transcoder.serve(
+            request,
+            Uri(
+              scheme: 'http',
+              host: '127.0.0.1',
+              port: _server!.port,
+              pathSegments: ['cast', _token, 'source'],
+            ),
+          );
+        } else if (segments.length == 3 &&
+            segments[2] == 'source' &&
+            request.connectionInfo?.remoteAddress.isLoopback == true) {
+          await _serveRemote(request, Uri.parse(_media));
+        } else {
+          request.response.statusCode = HttpStatus.notFound;
+          await request.response.close();
+        }
         return;
       }
       final document = _document;
@@ -418,10 +630,10 @@ class CastServer {
     }
   }
 
-  String _proxyUrl(Uri target) => Uri(
+  String _proxyUrl(Uri target, String host) => Uri(
     scheme: 'http',
-    host: _localAddress,
-    port: _server.port,
+    host: host,
+    port: _server!.port,
     pathSegments: [
       'cast',
       _token,
@@ -527,7 +739,15 @@ class CastServer {
     HttpClientResponse response,
   ) async => _sendPlaylist(
     request,
-    _rewritePlaylist(await _readPlaylist(response), target),
+    _rewritePlaylist(
+      await _readPlaylist(response),
+      target,
+      host:
+          _transcoder != null &&
+              request.connectionInfo?.remoteAddress.isLoopback == true
+          ? '127.0.0.1'
+          : _localAddress,
+    ),
   );
 
   static Future<String> _readPlaylist(Stream<List<int>> source) async {
@@ -660,7 +880,8 @@ class CastServer {
     );
   }
 
-  String _rewritePlaylist(String source, Uri base) {
+  String _rewritePlaylist(String source, Uri base, {String? host}) {
+    final proxyHost = host ?? _localAddress;
     final output = StringBuffer();
     final uriAttribute = RegExp(r'URI="([^"]+)"');
     for (final line in const LineSplitter().convert(source)) {
@@ -673,12 +894,12 @@ class CastServer {
         output.writeln(
           line.replaceAllMapped(uriAttribute, (match) {
             final resolved = base.resolve(match.group(1)!);
-            return 'URI="${_proxyUrl(resolved)}"';
+            return 'URI="${_proxyUrl(resolved, proxyHost)}"';
           }),
         );
         continue;
       }
-      output.writeln(_proxyUrl(base.resolve(trimmed)));
+      output.writeln(_proxyUrl(base.resolve(trimmed), proxyHost));
     }
     return output.toString();
   }
@@ -711,7 +932,6 @@ class CastServer {
       HttpHeaders.contentTypeHeader,
       HttpHeaders.contentLengthHeader,
       HttpHeaders.contentRangeHeader,
-      HttpHeaders.acceptRangesHeader,
     ]) {
       final value = response.headers.value(name);
       if (value != null) out.headers.set(name, value);
@@ -722,9 +942,11 @@ class CastServer {
         contentType ?? 'application/octet-stream',
       );
     }
-    if (out.headers.value(HttpHeaders.acceptRangesHeader) == null) {
-      out.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
-    }
+    final ranges = response.headers[HttpHeaders.acceptRangesHeader];
+    out.headers.set(
+      HttpHeaders.acceptRangesHeader,
+      ranges?.toSet().join(', ') ?? 'bytes',
+    );
     if (request.method == 'HEAD') {
       await response.drain<void>();
       await out.close();

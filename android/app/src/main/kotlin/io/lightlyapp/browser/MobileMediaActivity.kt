@@ -20,6 +20,7 @@ import java.util.concurrent.Executors
 class MobileMediaActivity : Activity() {
     companion object {
         internal var playlistChannel: MethodChannel? = null
+        internal var livePlaylistChannel: MethodChannel? = null
     }
 
     private var video: FullscreenVideoPlayer? = null

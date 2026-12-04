@@ -1,5 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="tv_channels">頻道清單</string>
+    <string name="previous_tv_channel">上一個頻道</string>
+    <string name="next_tv_channel">下一個頻道</string>
+    <string name="current_tv_channel">目前頻道：%1$s</string>
+    <string name="live_tv_status">直播</string>
+    <string name="could_not_play_tv_channel">此頻道暫時無法播放，請檢查直播來源或切換頻道。</string>
+    <string name="could_not_connect_to_tv_stream">暫時連不上此直播來源，請檢查播放網址或切換頻道。</string>
     <string name="could_not_access_saved_browser_credentials">無法讀寫本機瀏覽器憑據</string>
     <string name="could_not_read_the_video_for">無法讀取影片用于投屏</string>
     <string name="reading_diagnostics">讀取診斷時</string>
@@ -18,9 +25,24 @@
     <string name="phone_storage_path">手機存儲 / %1$s</string>
     <string name="authorized_folder">已授權資料夾</string>
     <string name="download_task">下載任務</string>
+    <string name="quick_transfer_notification">檔案快傳</string>
+    <string name="quick_transfer_select_destination">檔案快傳 · 正在選擇儲存資料夾</string>
     <string name="downloading_app_title">轻 · 正在下載</string>
     <string name="tap_to_view_downloads">點此查看下載任務</string>
     <string name="lock_playback_controls">鎖定播放控件</string>
+    <string name="show_playback_video_info">顯示影片資訊</string>
+    <string name="hide_playback_video_info">隱藏影片資訊</string>
+    <string name="playback_video_source">影片來源</string>
+    <string name="playback_video_output">播放輸出</string>
+    <string name="playback_video_resolution">解析度</string>
+    <string name="playback_video_fps">影格率</string>
+    <string name="playback_video_bitrate">位元率</string>
+    <string name="playback_video_metric_unknown">未知</string>
+    <string name="playback_video_metric_sampling">取樣中…</string>
+    <string name="playback_video_declared_fps">標稱 %1$s</string>
+    <string name="playback_video_fields_per_second">%1$s 場/秒</string>
+    <string name="playback_video_samples_per_second">%1$s 樣本/秒</string>
+    <string name="playback_original_stream_bitrate">原始串流 · %1$s</string>
     <string name="playback_seek_forward">快進</string>
     <string name="playback_seek_back">后退</string>
     <string name="seconds_unit">秒</string>
@@ -118,14 +140,10 @@
     <string name="current_playlist_video">%1$s，當前影片</string>
     <string name="close_playlist">關閉播放列表</string>
     <string name="no_playable_videos_in_this_folder">此目錄中沒有可播放的影片</string>
-    <string name="sign_in_to_douyin">抖音登錄</string>
-    <string name="sign_in_to_bilibili">嗶哩嗶哩登錄</string>
     <string name="invalid_douyin_video_link">無效的抖音作品鏈接</string>
-    <string name="the_sign_in_window_is_open">網頁登錄窗口已打開</string>
-    <string name="loading_douyin_video">正在讀取抖音影片</string>
+    <string name="douyin_resolver_busy">正在解析另一部抖音影片</string>
     <string name="could_not_start_the_system_webview">無法啟動系統 WebView</string>
     <string name="timed_out_loading_the_douyin_video">讀取抖音影片超時</string>
-    <string name="close_web_session">%1$s · 關閉</string>
     <string name="canceled">已取消解析</string>
     <string name="exit_fullscreen">退出全屏</string>
     <string name="download_video">下載影片</string>

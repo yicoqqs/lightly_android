@@ -735,13 +735,13 @@ void main() {
       of: find.byType(BottomSheet),
       matching: find.byType(TextButton),
     );
-    expect(shortcuts, findsNWidgets(7));
-    final firstRow = ['刷新', '桌面版网站', '广告过滤', '加入书签']
+    expect(shortcuts, findsNWidgets(8));
+    final firstRow = ['书签管理', '加入书签', '广告过滤', '刷新']
         .map(
           (label) => tester.getTopLeft(find.widgetWithText(TextButton, label)),
         )
         .toList();
-    final secondRow = ['书签管理', '文件快传', '设置']
+    final secondRow = ['桌面版网站', '文件快传', '电视直播', '设置']
         .map(
           (label) => tester.getTopLeft(find.widgetWithText(TextButton, label)),
         )
@@ -754,8 +754,10 @@ void main() {
     );
     expect(
       secondRow.map((position) => position.dx),
-      firstRow.take(3).map((position) => position.dx),
+      firstRow.take(secondRow.length).map((position) => position.dx),
     );
+    final liveTvShortcut = find.widgetWithText(TextButton, '电视直播');
+    expect(liveTvShortcut.hitTestable(), findsOneWidget);
     expect(find.text('广告过滤').hitTestable(), findsOneWidget);
     expect(find.text('设置').hitTestable(), findsOneWidget);
 
@@ -763,6 +765,16 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(BottomSheet), findsNothing);
     expect(reloads.single['id'], isA<int>());
+    await tester.tap(menu);
+    await tester.pumpAndSettle();
+    await tester.tap(liveTvShortcut);
+    await tester.pumpAndSettle();
+    expect(find.byType(BottomSheet), findsNothing);
+    expect(find.widgetWithText(AppBar, '电视直播'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('example.com').hitTestable(), findsOneWidget);
+
     await tester.tap(menu);
     await tester.pumpAndSettle();
     await tester.tap(find.text('文件快传'));
@@ -862,6 +874,8 @@ void main() {
   testWidgets(
     'opens downloads as a page and preserves tasks without adding a tab',
     (tester) async {
+      await tester.binding.setSurfaceSize(const Size(393, 852));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
       const transferEvents = MethodChannel('lightly/quick_transfer/events');
       const transferMethods = MethodChannel('lightly/quick_transfer');
       final transferCalls = <String>[];
@@ -892,7 +906,15 @@ void main() {
       expect(find.byTooltip('前进'), findsNothing);
       expect(find.byTooltip('书签管理').hitTestable(), findsNothing);
       expect(find.byTooltip('设置').hitTestable(), findsNothing);
+      final liveTv = find.byTooltip('电视直播').hitTestable();
       final transfer = find.byTooltip('文件快传').hitTestable();
+      expect(
+        find.descendant(
+          of: liveTv,
+          matching: find.byIcon(Icons.live_tv_outlined),
+        ),
+        findsOneWidget,
+      );
       expect(
         find.descendant(
           of: transfer,
@@ -903,6 +925,7 @@ void main() {
       final toolbar = [
         find.byTooltip('标签页').hitTestable(),
         find.byTooltip('打开下载').hitTestable(),
+        liveTv,
         transfer,
         find.byTooltip('菜单').hitTestable(),
       ].map(tester.getCenter).toList();
@@ -913,6 +936,12 @@ void main() {
         tester.getCenter(find.byType(BrowserAddressField)).dy,
         lessThan(toolbar.first.dy),
       );
+      await tester.tap(liveTv);
+      await tester.pumpAndSettle();
+      expect(find.widgetWithText(AppBar, '电视直播'), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(liveTv, findsOneWidget);
       await tester.tap(transfer);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
@@ -924,6 +953,7 @@ void main() {
       await tester.tap(find.byTooltip('菜单'));
       await tester.pumpAndSettle();
       expect(find.text('书签管理'), findsOneWidget);
+      expect(find.text('电视直播'), findsNothing);
       expect(find.text('设置'), findsOneWidget);
       expect(find.text('文件快传'), findsNothing);
       expect(find.text('加入书签'), findsNothing);

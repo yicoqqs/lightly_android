@@ -137,6 +137,23 @@ internal object QuickTransferProtocol {
         }
     }
 
+    fun selectionAfterSkipping(entries: List<Entry>, selected: Set<Int>, skippedPaths: Set<List<String>>): Set<Int> {
+        if (skippedPaths.isEmpty()) return selected
+        val selectedParents = selected.mapTo(hashSetOf()) { entries[it].path.dropLast(1) }
+        val keptParents = hashSetOf<List<String>>()
+        return buildSet {
+            for (index in entries.indices.reversed()) {
+                if (index !in selected) continue
+                val entry = entries[index]
+                val path = entry.path
+                if (path.indices.any { path.subList(0, it + 1) in skippedPaths }) continue
+                if (entry.directory && path in selectedParents && path !in keptParents) continue
+                add(index)
+                keptParents.add(path.dropLast(1))
+            }
+        }
+    }
+
     fun checkName(name: String): String {
         require(name.length in 1..255 && name.isNotBlank() && name != "." && name != "..")
         require(name.none { it == '/' || it == '\\' || it.code < 32 || it.code == 127 })

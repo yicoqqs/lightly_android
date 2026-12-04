@@ -58,12 +58,15 @@ class _QuickTransferFilePickerState extends State<QuickTransferFilePicker> {
         'currentSendFolder',
       );
       if (mounted && folder != null) {
-        _folders.add(folder);
-        await _loadFolder();
-        if (mounted && _readFailed) {
-          _folders.clear();
-          _readFailed = false;
+        final subfolders = (folder['subfolders'] as List?)
+            ?.cast<Map<Object?, Object?>>();
+        _folders.addAll([folder, ...?subfolders]);
+        while (mounted && _folders.isNotEmpty) {
+          await _loadFolder();
+          if (!mounted || !_readFailed) return;
+          _folders.removeLast();
         }
+        _readFailed = false;
       }
     } on PlatformException {
       // The selection page can still open a new location.
@@ -106,6 +109,11 @@ class _QuickTransferFilePickerState extends State<QuickTransferFilePicker> {
       final entries = await widget.methods
           .invokeListMethod<Map<Object?, Object?>>('listSendFolder', {
             'uri': _uri(_folders.last),
+            if (_folders.length > 1)
+              'ancestors': _folders
+                  .take(_folders.length - 1)
+                  .map(_uri)
+                  .toList(),
           });
       if (!mounted) return;
       final sorted = [...?entries]

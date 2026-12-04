@@ -190,8 +190,11 @@ picture.m3u8
         expect(await read(url), contains('URI="audio.m3u8"'));
         expect(
           await read(url.resolve('audio.m3u8')),
-          contains('segment-2.aac'),
+          contains('\n2\n'),
         );
+        final sound = await (await client.getUrl(url.resolve('2'))).close();
+        expect(sound.headers.contentType?.mimeType, 'audio/aac');
+        expect(await sound.expand((bytes) => bytes).toList(), [0xff, 0xf1, 2]);
         expect(
           requests,
           containsAllInOrder([
@@ -287,16 +290,16 @@ picture.m3u8
       addTearDown(() => client.close(force: true));
       final list = await (await client.getUrl(preview)).close();
       final previewPlaylist = await list.transform(utf8.decoder).join();
-      expect(previewPlaylist, contains('segment-1.ts'));
+      expect(previewPlaylist, contains('\n1\n'));
       expect(previewPlaylist, isNot(contains('#EXT-X-KEY')));
-      final first = await client.getUrl(preview.resolve('segment-0.ts'));
+      final first = await client.getUrl(preview.resolve('0'));
       first.headers.set(HttpHeaders.rangeHeader, 'bytes=1-2');
       final partial = await first.close();
       expect(partial.statusCode, HttpStatus.partialContent);
       expect(await partial.expand((bytes) => bytes).toList(), [1, 2]);
 
       final next = (await client.getUrl(
-        preview.resolve('segment-1.ts'),
+        preview.resolve('1'),
       )).close();
       releaseSecond.complete();
       expect(await (await next).expand((bytes) => bytes).toList(), [
@@ -307,7 +310,7 @@ picture.m3u8
       final result = await downloading;
       expect(await _segment(result, 0).readAsBytes(), [0x47, 1, 2]);
       final replay = await (await client.getUrl(
-        preview.resolve('segment-1.ts'),
+        preview.resolve('1'),
       )).close();
       expect(await replay.expand((bytes) => bytes).toList(), [0x47, 3, 4]);
       expect([firstRequests, secondRequests], [1, 1]);
@@ -376,7 +379,7 @@ picture.m3u8
       expect(received, unorderedEquals(order));
       expect(
         (await file.readAsLines()).where((line) => !line.startsWith('#')),
-        [for (final index in order) 'segments/segment-$index.ts'],
+        [for (final index in order) 'segments/$index'],
       );
       for (final index in order) {
         expect(await _segment(file, index).readAsBytes(), [0x47, index]);
@@ -593,7 +596,9 @@ third.ts
       await indexFile.delete();
       final playlist = await result.readAsString();
       expect(playlist, contains('#EXT-X-DISCONTINUITY'));
-      expect(playlist, contains('segments/segment-1.ts'));
+      expect(playlist, contains('\nsegments/1\n'));
+      expect((await offline.files()).map((file) => file.uri.pathSegments.last),
+          unorderedEquals([result.uri.pathSegments.last, '0', '1']));
       expect(await _segment(result, 0).readAsBytes(), [0x47, 1, 2]);
       expect(await _segment(result, 1).readAsBytes(), [0x47, 3, 4]);
       expect(await offline.size(), await result.length() + 6);
@@ -615,7 +620,7 @@ third.ts
         final index = await (await client.getUrl(url)).close();
         expect(await index.transform(utf8.decoder).join(), playlist);
         final part = await (await client.getUrl(
-          url.resolve('segments/segment-1.ts'),
+          url.resolve('segments/1'),
         )).close();
         expect(part.headers.contentType?.mimeType, 'video/mp2t');
         expect(await part.expand((bytes) => bytes).toList(), [0x47, 3, 4]);
@@ -715,7 +720,7 @@ third.ts
         final cache = packageFolder == null
             ? hlsTransferDirectory(manifest, taskId)
             : Directory('${packageFolder.path}/segments');
-        await File('${cache.path}/segment-0.ts').writeAsBytes([0x47]);
+        await File('${cache.path}/0').writeAsBytes([0x47]);
         requests.clear();
         await expectLater(
           downloadHlsVideo(
@@ -761,7 +766,7 @@ third.ts
         expect(await _segment(result, 0).readAsBytes(), [0x47, 1, 2]);
         final offline = (await OfflineHlsVideo.open(result))!;
         expect(transfer.publishedPackageBytes, await offline.size());
-        final audio = await offline.resolve(['segments', 'segment-1.aac']);
+        final audio = await offline.resolve(['segments', '1']);
         expect(await audio!.readAsBytes(), [0xff, 0xf1, 3]);
         expect(
           await File('${cache.path}/ready-to-save.json').exists(),
@@ -868,10 +873,10 @@ third.ts
       expect(copies.first, (0, 2));
       expect(copies.last, (2, 2));
       expect(progress.first.completed, 1);
-      expect(progress.first.remainingBytes, 2);
+      expect(progress.first.estimatedTotalBytes, 4);
       expect(progress.last.completed, 2);
       expect(progress.last.bytes, 4);
-      expect(progress.last.remainingBytes, 0);
+      expect(progress.last.estimatedTotalBytes, 4);
       expect(firstRequests, 1);
       expect(secondRequests, 3);
       expect(result.path, endsWith('.m3u8'));
@@ -884,4 +889,4 @@ third.ts
 }
 
 File _segment(File manifest, int index) =>
-    File('${manifest.parent.path}/segments/segment-$index.ts');
+    File('${manifest.parent.path}/segments/$index');

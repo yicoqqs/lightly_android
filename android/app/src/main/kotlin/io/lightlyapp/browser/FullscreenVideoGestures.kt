@@ -39,6 +39,7 @@ internal class FullscreenVideoGestures(
     var onTemporaryPlaybackRate: ((Float?) -> Boolean)? = null
     var touchesControls: ((Float, Float) -> Boolean)? = null
     var onLockChanged: ((Boolean) -> Unit)? = null
+    var onInfoClick: (() -> Unit)? = null
     var isLocked = false
         private set
 
@@ -59,16 +60,20 @@ internal class FullscreenVideoGestures(
     private var increasingRateAtEdge = false
     private var multiplePointers = false
     private var contentAccessibility = content.importantForAccessibility
-    private val lockBounds = Rect()
-    private val lockButton = ImageButton(activity).apply {
-        setImageResource(R.drawable.player_lock_open)
+    private val buttonBounds = Rect()
+    private fun sideButton(icon: Int, action: () -> Unit) = ImageButton(activity).apply {
+        setImageResource(icon)
         scaleType = ImageView.ScaleType.CENTER
         val rippleMask = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             setColor(Color.WHITE)
         }
         background = RippleDrawable(ColorStateList.valueOf(0x42FFFFFF), null, rippleMask)
-        setOnClickListener { toggleLock() }
+        setOnClickListener { action() }
+    }
+    private val lockButton = sideButton(R.drawable.player_lock_open, ::toggleLock)
+    private val infoButton = sideButton(R.drawable.player_video_info) { onInfoClick?.invoke() }.apply {
+        visibility = INVISIBLE
     }
     private val seekDirection = feedbackTextView().apply {
         visibility = GONE
@@ -132,13 +137,19 @@ internal class FullscreenVideoGestures(
         addView(lockButton, LayoutParams(dp(48), dp(48), Gravity.LEFT or Gravity.CENTER_VERTICAL).apply {
             leftMargin = lockMargin
         })
+        addView(infoButton, LayoutParams(dp(48), dp(48), Gravity.LEFT or Gravity.CENTER_VERTICAL).apply {
+            leftMargin = lockMargin
+            bottomMargin = dp(54)
+        })
         ViewCompat.setOnApplyWindowInsetsListener(this) { _, insets ->
-            val safe = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
-            val params = lockButton.layoutParams as LayoutParams
+            val safe = insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.displayCutout())
             val leftMargin = safe.left + lockMargin
-            if (params.leftMargin != leftMargin) {
-                params.leftMargin = leftMargin
-                lockButton.layoutParams = params
+            for (button in listOf(lockButton, infoButton)) {
+                val params = button.layoutParams as LayoutParams
+                if (params.leftMargin != leftMargin) {
+                    params.leftMargin = leftMargin
+                    button.layoutParams = params
+                }
             }
             insets
         }
@@ -155,22 +166,32 @@ internal class FullscreenVideoGestures(
 
     override fun onInterceptTouchEvent(event: MotionEvent): Boolean =
         if (isLocked) {
-            event.actionMasked == MotionEvent.ACTION_POINTER_DOWN || !isOnLockButton(event.x, event.y)
+            event.actionMasked == MotionEvent.ACTION_POINTER_DOWN || !isOnButton(lockButton, event.x, event.y)
         } else super.onInterceptTouchEvent(event)
 
     override fun onTouchEvent(event: MotionEvent): Boolean = isLocked || super.onTouchEvent(event)
 
     fun isInControlArea(x: Float, y: Float): Boolean =
-        isOnLockButton(x, y) || (protectBottomControls && y >= height - dp(56)) || touchesControls?.invoke(x, y) == true
+        isOnButton(lockButton, x, y) || isOnButton(infoButton, x, y) ||
+            (protectBottomControls && y >= height - dp(56)) || touchesControls?.invoke(x, y) == true
 
     fun showLockButton(show: Boolean) {
         lockButton.visibility = if (show || isLocked) VISIBLE else INVISIBLE
+        infoButton.visibility = if (show && !isLocked && onInfoClick != null) VISIBLE else INVISIBLE
     }
 
-    private fun isOnLockButton(x: Float, y: Float): Boolean {
-        if (lockButton.visibility != VISIBLE) return false
-        lockButton.getHitRect(lockBounds)
-        return lockBounds.contains(x.toInt(), y.toInt())
+    fun showInfoSelected(show: Boolean) {
+        infoButton.isSelected = show
+        infoButton.contentDescription = activity.getString(
+            if (show) R.string.hide_playback_video_info else R.string.show_playback_video_info,
+        )
+        if (Build.VERSION.SDK_INT >= 26) infoButton.tooltipText = infoButton.contentDescription
+    }
+
+    private fun isOnButton(button: ImageButton, x: Float, y: Float): Boolean {
+        if (button.visibility != VISIBLE) return false
+        button.getHitRect(buttonBounds)
+        return buttonBounds.contains(x.toInt(), y.toInt())
     }
 
     private fun toggleLock() {
@@ -195,6 +216,7 @@ internal class FullscreenVideoGestures(
 
     private fun updateLanguage() {
         lockButton.contentDescription = lockDescription()
+        showInfoSelected(infoButton.isSelected)
         seekUnit.text = activity.getString(R.string.seconds_unit)
         val widestDirection = maxOf(
             seekDirection.paint.measureText(activity.getString(R.string.playback_seek_forward)),

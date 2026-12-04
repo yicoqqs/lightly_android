@@ -20,6 +20,8 @@ pub struct File {
     pub personal: bool,
     pub name: String,
     pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<String>,
 }
 
 pub fn share_id(source: &str) -> Option<String> {
