@@ -13,6 +13,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.webkit.WebView
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import androidx.webkit.JavaScriptReplyProxy
 import androidx.webkit.WebMessageCompat
@@ -28,7 +29,6 @@ internal class WebVideoOverlay(
 ) {
     private val context = surface.context
     private val script by lazy { context.assets.open("web_video_overlay.js").bufferedReader().use { it.readText() } }
-    private val scan = "window.__lightlyVideoOverlay?.scan() ?? null"
     private val douyinVideoPath = Regex("/video/[0-9]{8,30}")
     private val bilibiliVideoPath = Regex("/video/(?:BV[A-Za-z0-9]{10}|av[0-9]+)/?")
     private val bilibiliHosts = setOf("www.bilibili.com", "m.bilibili.com", "bilibili.com")
@@ -41,19 +41,26 @@ internal class WebVideoOverlay(
     private var visibleVideo: JSONObject? = null
     private var visiblePage: String? = null
     private val tick = Runnable { refresh() }
-    private val castButton = button(context.getString(R.string.cast_to_tv), "cast")
-    private val downloadButton = button(context.getString(R.string.download_video), "download").apply {
+    private val buttonSize = dp(44)
+    private val videoInfo = PlaybackVideoInfo(context, Color.rgb(105, 224, 199))
+    private val castButton = button(VideoActionIcon(context, true), R.string.cast_to_tv) { send("cast") }
+    private val downloadButton = button(VideoActionIcon(context, false), R.string.download_video) { send("download") }.apply {
         setOnLongClickListener {
             send("downloadOptions")
             true
         }
         isLongClickable = false
     }
+    private val infoButton = button(ImageView(context).apply {
+        setImageResource(R.drawable.player_video_info)
+        scaleType = ImageView.ScaleType.CENTER
+    }, R.string.show_playback_video_info, ::toggleVideoInfo)
     private val toolbar = LinearLayout(context).apply {
         visibility = View.GONE
         elevation = dp(3).toFloat()
-        addView(castButton, LinearLayout.LayoutParams(dp(44), dp(44)))
-        addView(downloadButton, LinearLayout.LayoutParams(dp(44), dp(44)))
+        for (button in listOf(castButton, downloadButton, infoButton)) {
+            addView(button, LinearLayout.LayoutParams(buttonSize, buttonSize))
+        }
     }
 
     fun attach(web: WebView?) {
@@ -61,6 +68,7 @@ internal class WebVideoOverlay(
         fullscreenControls = null
         hide()
         (toolbar.parent as? ViewGroup)?.removeView(toolbar)
+        (videoInfo.parent as? ViewGroup)?.removeView(videoInfo)
         if (web != null) {
             attachToolbar(surface, fullscreen = false)
             install(web)
@@ -87,10 +95,15 @@ internal class WebVideoOverlay(
 
     private fun attachToolbar(parent: FrameLayout, fullscreen: Boolean) {
         (toolbar.parent as? ViewGroup)?.removeView(toolbar)
+        (videoInfo.parent as? ViewGroup)?.removeView(videoInfo)
         toolbar.translationX = 0f
         toolbar.translationY = 0f
+        videoInfo.translationX = 0f
+        videoInfo.translationY = 0f
         val horizontal = if (fullscreen) Gravity.RIGHT else Gravity.LEFT
-        parent.addView(toolbar, FrameLayout.LayoutParams(dp(88), dp(44), Gravity.TOP or horizontal))
+        parent.addView(toolbar, FrameLayout.LayoutParams(buttonSize * 3, buttonSize, Gravity.TOP or horizontal))
+        parent.addView(videoInfo, FrameLayout.LayoutParams(dp(216), ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or horizontal).apply { if (fullscreen) topMargin = buttonSize + dp(4) })
     }
 
     fun setEnabled(value: Boolean) {
@@ -182,6 +195,7 @@ internal class WebVideoOverlay(
         visibleVideo = null
         visiblePage = null
         toolbar.visibility = View.GONE
+        closeVideoInfo()
     }
 
     private fun schedule(delay: Long) {
@@ -203,7 +217,8 @@ internal class WebVideoOverlay(
         }
         val currentRevision = revision
         val topPage = web.url
-        web.evaluateJavascript(scan) { raw ->
+        val includeMetrics = videoInfo.visibility == View.VISIBLE
+        web.evaluateJavascript("window.__lightlyVideoOverlay?.scan($includeMetrics) ?? null") { raw ->
             if (page !== web || !enabled || currentRevision != revision) return@evaluateJavascript
             schedule(650)
             val data = videoData(raw)
@@ -215,6 +230,7 @@ internal class WebVideoOverlay(
             visiblePage = topPage
             val media = webAddress(data.optString("url"))
             castButton.visibility = if (media != null || hasCastWork(data)) View.VISIBLE else View.INVISIBLE
+            val width = buttonSize * 3
             val extension = media?.path?.substringAfterLast('.')?.lowercase()
             val hasOptions = extension == "m3u8" || extension == "mpd"
             downloadButton.isLongClickable = hasOptions
@@ -226,7 +242,6 @@ internal class WebVideoOverlay(
                     else downloadButton.contentDescription
             }
             if (fullscreenControls == null) {
-                val width = toolbar.layoutParams.width
                 val height = toolbar.layoutParams.height
                 toolbar.translationX = (web.width * data.getDouble("x").toFloat() - width - dp(6))
                     .coerceIn(0f, (web.width - width).coerceAtLeast(0).toFloat())
@@ -234,7 +249,67 @@ internal class WebVideoOverlay(
                     .coerceIn(0f, (web.height - height).coerceAtLeast(0).toFloat())
             }
             toolbar.visibility = View.VISIBLE
+            if (includeMetrics && videoInfo.visibility == View.VISIBLE) updateVideoInfo(data)
         }
+    }
+
+    private fun toggleVideoInfo() {
+        if (videoInfo.visibility == View.VISIBLE) {
+            closeVideoInfo()
+            return
+        }
+        val data = visibleVideo ?: return
+        if (!enabled || page?.url != visiblePage) return
+        videoInfo.visibility = View.VISIBLE
+        updateInfoButton()
+        updateVideoInfo(data, sampling = true)
+        schedule(0)
+    }
+
+    fun closeVideoInfo() {
+        if (videoInfo.visibility != View.VISIBLE) return
+        videoInfo.visibility = View.GONE
+        updateInfoButton()
+    }
+
+    private fun updateInfoButton() {
+        val shown = videoInfo.visibility == View.VISIBLE
+        infoButton.isSelected = shown
+        infoButton.contentDescription = context.getString(
+            if (shown) R.string.hide_playback_video_info else R.string.show_playback_video_info,
+        )
+        if (android.os.Build.VERSION.SDK_INT >= 26) infoButton.tooltipText = infoButton.contentDescription
+    }
+
+    private fun updateVideoInfo(data: JSONObject, sampling: Boolean = false) {
+        val metrics = data.optJSONObject("metrics")
+        fun number(key: String, upper: Double) = metrics?.optDouble(key)?.takeIf { it.isFinite() && it > 0 && it <= upper }
+        fun size(width: String, height: String) =
+            videoDimensions(number(width, 32768.0)?.toInt() ?: 0, number(height, 32768.0)?.toInt() ?: 0)
+        val fps = number("fps", 1000.0)
+        val bitrate = number("bitrate", 2_000_000_000.0)?.toLong()
+        videoInfo.showValues(
+            PlaybackVideoFormat(size("width", "height"), fps, bitrate,
+                estimatedFps = fps != null, estimatedBitrate = bitrate != null),
+            size("outputWidth", "outputHeight"),
+            number("outputFps", 1000.0),
+            sampling || metrics?.optBoolean("sampling") == true,
+        )
+        if (fullscreenControls != null) return
+        val width = minOf(dp(216), surface.width)
+        if (width <= 0) return
+        if (videoInfo.layoutParams.width != width) {
+            videoInfo.layoutParams = videoInfo.layoutParams.apply { this.width = width }
+        }
+        videoInfo.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+        videoInfo.translationX = (toolbar.translationX + buttonSize * 3 - width)
+            .coerceIn(0f, (surface.width - width).toFloat())
+        val height = videoInfo.measuredHeight
+        val below = toolbar.translationY + buttonSize + dp(4)
+        val above = toolbar.translationY - height - dp(4)
+        videoInfo.translationY = (if (below + height <= surface.height) below else above)
+            .coerceIn(0f, (surface.height - height).coerceAtLeast(0).toFloat())
     }
 
     private fun videoData(raw: String?): JSONObject? {
@@ -264,6 +339,7 @@ internal class WebVideoOverlay(
         if (!enabled || web.url != visiblePage) return
         val media = webAddress(data.optString("url"))
         if (action == "cast" && media == null && !hasCastWork(data)) return
+        closeVideoInfo()
         onAction(action, buildMap {
             if (media != null) put("url", media.toString())
             webAddress(data.optString("work"))?.let { put("work", it.toString()) }
@@ -273,16 +349,16 @@ internal class WebVideoOverlay(
         })
     }
 
-    private fun button(label: String, action: String): View = VideoActionIcon(context, action == "cast").apply {
-        contentDescription = label
+    private fun button(view: View, label: Int, onClick: () -> Unit): View = view.apply {
+        contentDescription = context.getString(label)
         isFocusable = true
-        if (android.os.Build.VERSION.SDK_INT >= 26) tooltipText = label
+        if (android.os.Build.VERSION.SDK_INT >= 26) tooltipText = contentDescription
         val rippleMask = GradientDrawable().apply {
             setColor(Color.WHITE)
             cornerRadius = dp(12).toFloat()
         }
         background = RippleDrawable(ColorStateList.valueOf(0x42FFFFFF), null, rippleMask)
-        setOnClickListener { send(action) }
+        setOnClickListener { onClick() }
     }
 
     private fun dp(value: Int) = (value * context.resources.displayMetrics.density).roundToInt()

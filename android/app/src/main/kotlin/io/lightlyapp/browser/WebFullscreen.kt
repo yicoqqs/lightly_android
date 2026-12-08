@@ -75,6 +75,7 @@ internal class WebFullscreen(private val activity: Activity) {
 
         private fun showControls(show: Boolean, animate: Boolean = true) {
             controlsShown = show
+            if (!show) videoOverlay.closeVideoInfo()
             layer.showLockButton(show)
             val animation = controls.animate()
             animation.cancel()

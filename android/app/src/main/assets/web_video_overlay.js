@@ -5,6 +5,7 @@
     const protectedSources = new WeakMap();
     const playlists = new WeakMap();
     const frames = new WeakMap();
+    const videoSamples = new WeakMap();
     let nextRequest = 0;
     let lastVideo = null;
     let lastFrame = null;
@@ -129,7 +130,62 @@
             right: Math.min(a.right, b.right), bottom: Math.min(a.bottom, b.bottom)};
     }
 
-    function scan(maxDepth = 3) {
+    function videoMetrics(video) {
+        const view = video.ownerDocument.defaultView;
+        const style = view.getComputedStyle(video);
+        const width = video.videoWidth;
+        const height = video.videoHeight;
+        const boxWidth = video.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+        const boxHeight = video.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
+        let outputWidth = boxWidth;
+        let outputHeight = boxHeight;
+        if (width > 0 && height > 0 && style.objectFit !== 'fill') {
+            const fit = Math.min(boxWidth / width, boxHeight / height);
+            const scale = style.objectFit === 'contain' ? fit :
+                style.objectFit === 'scale-down' ? Math.min(1, fit) : 1;
+            if (style.objectFit !== 'cover') {
+                outputWidth = Math.min(boxWidth, width * scale);
+                outputHeight = Math.min(boxHeight, height * scale);
+            }
+        }
+        const metrics = {width, height, outputWidth, outputHeight};
+        const quality = video.getVideoPlaybackQuality?.();
+        const point = {
+            source: video.currentSrc, width, height, rate: video.playbackRate,
+            time: performance.now() / 1000, position: video.currentTime,
+            total: quality?.totalVideoFrames, dropped: quality?.droppedVideoFrames,
+            bytes: video.webkitVideoDecodedByteCount,
+            playing: !video.paused && !video.ended && !video.seeking && video.readyState >= 2,
+        };
+        const previous = videoSamples.get(video);
+        const sameStream = previous && previous.source === point.source &&
+            previous.width === width && previous.height === height;
+        const elapsed = point.time - previous?.time;
+        const advanced = point.position - previous?.position;
+        if (!sameStream || !point.playing || !previous.playing || point.rate !== previous.rate ||
+            elapsed > 3.5 || advanced < 0 || Math.abs(advanced - elapsed * point.rate) > 0.35) {
+            if (sameStream && !video.seeking && !point.playing &&
+                advanced >= 0 && advanced <= elapsed * previous.rate + 0.35) {
+                point.fps = previous.fps;
+                point.bitrate = previous.bitrate;
+            }
+            videoSamples.set(video, point);
+        } else if (elapsed >= 1.2 && advanced >= 0.3) {
+            const frames = point.total - previous.total;
+            const presented = frames - (point.dropped - previous.dropped);
+            const bytes = point.bytes - previous.bytes;
+            point.fps = frames > 0 ? frames / advanced : undefined;
+            point.outputFps = presented > 0 && presented <= frames ? presented / elapsed : undefined;
+            point.bitrate = bytes > 0 ? bytes * 8 / advanced : bytes === 0 ? previous.bitrate : undefined;
+            point.sampled = true;
+            videoSamples.set(video, point);
+        }
+        const {fps, outputFps, bitrate, sampled} = videoSamples.get(video);
+        const canSample = Number.isFinite(point.total) || point.bytes > 0;
+        return {...metrics, fps, outputFps, bitrate, sampling: point.playing && canSample && !sampled};
+    }
+
+    function scan(maxDepth = 3, includeMetrics = false) {
         const viewport = window.visualViewport;
         const left = viewport?.offsetLeft ?? 0;
         const top = viewport?.offsetTop ?? 0;
@@ -200,12 +256,14 @@
                         top: innerTop + report.top * frame.clientHeight,
                         right: innerLeft + report.right * frame.clientWidth,
                         bottom: innerTop + report.bottom * frame.clientHeight}, visible);
-                    consider(null, child, {url: report.url, work: report.work, page: report.page, position: report.position}, mediaRect, report.playing);
+                    consider(null, child, {url: report.url, work: report.work, page: report.page,
+                        position: report.position, metrics: report.metrics}, mediaRect, report.playing);
                 } else if (inner?.defaultView) {
                     visit(inner, rect.left + frame.clientLeft, rect.top + frame.clientTop, visible, depth + 1);
                 }
                 state.request = ++nextRequest;
-                child.postMessage({[messageKey]: 'scan', request: state.request, depth: maxDepth - depth - 1}, '*');
+                child.postMessage({[messageKey]: 'scan', request: state.request, depth: maxDepth - depth - 1,
+                    includeMetrics}, '*');
             }
         }
         visit(document, 0, 0, {left, top, right: left + width, bottom: top + height}, 0);
@@ -215,6 +273,7 @@
         lastWork = best?.work ?? '';
         if (!best) return null;
         const {video, frame, ...result} = best;
+        result.metrics = includeMetrics ? (video ? videoMetrics(video) : result.metrics) : undefined;
         return result;
     }
 
@@ -389,7 +448,8 @@
         const type = message[messageKey];
         if (window !== window.parent && event.source === window.parent) {
             if (type === 'scan' && Number.isInteger(message.depth) && message.depth >= 0 && message.depth < 3) {
-                window.parent.postMessage({[messageKey]: 'result', request: message.request, video: scan(message.depth)}, event.origin);
+                window.parent.postMessage({[messageKey]: 'result', request: message.request,
+                    video: scan(message.depth, message.includeMetrics === true)}, event.origin);
             } else if (type === 'pause') {
                 pause(message.source);
             }
@@ -415,9 +475,15 @@
     });
 
     window.__lightlyVideoOverlay = {
-        scan() {
-            const result = scan();
-            return result && {url: result.url, work: result.work, page: result.page, position: result.position, x: result.right, y: result.top};
+        scan(includeMetrics = false) {
+            const result = scan(3, includeMetrics);
+            if (!result) return null;
+            const ratio = devicePixelRatio * (window.visualViewport?.scale ?? 1);
+            const metrics = result.metrics && {...result.metrics,
+                outputWidth: Math.round(result.metrics.outputWidth * ratio),
+                outputHeight: Math.round(result.metrics.outputHeight * ratio)};
+            return {url: result.url, work: result.work, page: result.page, position: result.position,
+                x: result.right, y: result.top, metrics};
         },
         pause,
         fullscreenGesture,
