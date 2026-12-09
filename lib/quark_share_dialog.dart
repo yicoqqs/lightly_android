@@ -25,12 +25,14 @@ class QuarkShareDialog extends StatefulWidget {
     this.client,
     this.resolveLink,
     this.singleFile = false,
+    this.onPreviewReady,
   });
 
   final CloudShare share;
   final String? cookie;
   final SharePreviewClient? client;
   final bool singleFile;
+  final ValueChanged<String>? onPreviewReady;
   final Future<String> Function(
     QuarkShareSession session,
     QuarkShareEntry file,
@@ -52,6 +54,7 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
   final _selected = <String, QuarkDownloadFile>{};
   bool _loading = false;
   bool _loaded = false;
+  bool _reportedPreview = false;
   bool _expanding = false;
   String? _error;
   String? _copyingFile;
@@ -96,6 +99,10 @@ class _QuarkShareDialogState extends State<QuarkShareDialog> {
         _entries = entries;
         _loading = false;
       });
+      if (!_reportedPreview && (ModalRoute.of(context)?.isCurrent ?? true)) {
+        _reportedPreview = true;
+        widget.onPreviewReady?.call(session.title ?? '');
+      }
     } catch (error) {
       if (!mounted) return;
       setState(() {

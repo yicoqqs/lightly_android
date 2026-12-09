@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:lightly_android/main.dart' show DownloadTask;
@@ -53,6 +54,68 @@ void main() {
     await Future.wait([first, latest]);
     final reopened = TaskHistoryStore(file);
     expect(reopened.load().single['state'], 'complete');
+  });
+
+  test(
+    'cleared download links stay gone when a completed task is replayed',
+    () {
+      final directory = Directory.systemTemp.createTempSync('download-links-');
+      addTearDown(() => directory.deleteSync(recursive: true));
+      final file = File.fromUri(directory.uri.resolve('tasks.json'));
+      final links = TaskHistoryStore(file).downloadLinks;
+      const older = (
+        address: 'https://example.com/file.zip',
+        name: 'file.zip',
+        completedAt: 10,
+      );
+      const current = (
+        address: 'https://example.com/file.zip',
+        name: 'new-file.zip',
+        completedAt: 20,
+      );
+      links.remember([const MapEntry('first submission', older)]);
+      links.remember([const MapEntry('second submission', current)]);
+      expect(links.load(), [current]);
+      links.clear();
+
+      final reopened = TaskHistoryStore(file).downloadLinks;
+      reopened.remember([
+        const MapEntry('first submission', older),
+        const MapEntry('second submission', current),
+      ]);
+      expect(reopened.load(), isEmpty);
+      reopened.remember([const MapEntry('new submission', current)]);
+      expect(reopened.load(), [current]);
+    },
+  );
+
+  test('download link migration only carries over confirmed submissions', () {
+    final directory = Directory.systemTemp.createTempSync(
+      'old-download-links-',
+    );
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final file = File.fromUri(directory.uri.resolve('tasks.json'));
+    final legacy = File('${file.path}.links.json');
+    const input = 'https://example.com/submitted.zip';
+    const imported = 'https://example.com/added-from-task-list.zip';
+    final original = jsonEncode({
+      'entries': [
+        for (final address in [input, imported])
+          {'address': address, 'name': '', 'completedAt': 10},
+      ],
+      'recorded': ['confirmed-task'],
+    });
+    legacy.writeAsStringSync(original);
+    final store = TaskHistoryStore(file);
+    final sources = {'confirmed-task': input, 'unconfirmed-task': imported};
+    store.migrateDownloadLinks(sources);
+    expect(store.downloadLinks.load().map((entry) => entry.address), [input]);
+    expect(legacy.readAsStringSync(), original);
+
+    store.downloadLinks.clear();
+    final reopened = TaskHistoryStore(file);
+    reopened.migrateDownloadLinks(sources);
+    expect(reopened.downloadLinks.load(), isEmpty);
   });
 
   test(

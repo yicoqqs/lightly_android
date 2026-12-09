@@ -11,10 +11,12 @@ class DouyinVideoDialog extends StatefulWidget {
     super.key,
     required this.link,
     this.forCasting = false,
+    this.onPreviewReady,
   });
 
   final DouyinLink link;
   final bool forCasting;
+  final ValueChanged<String>? onPreviewReady;
 
   @override
   State<DouyinVideoDialog> createState() => _DouyinVideoDialogState();
@@ -44,19 +46,29 @@ class _DouyinVideoDialogState extends State<DouyinVideoDialog> {
     _readingWork = !widget.link.isShortLink;
     _pending =
         DouyinVideo.resolve(
-            widget.link,
-            requestId: requestId,
-            cancelled: () => !mounted || attempt != _attempt,
-            onReadingWork: () {
-              if (mounted && attempt == _attempt && !_readingWork) {
-                setState(() => _readingWork = true);
+              widget.link,
+              requestId: requestId,
+              cancelled: () => !mounted || attempt != _attempt,
+              onReadingWork: () {
+                if (mounted && attempt == _attempt && !_readingWork) {
+                  setState(() => _readingWork = true);
+                }
+              },
+            )
+            .then((video) {
+              if (mounted &&
+                  attempt == _attempt &&
+                  video.options.isNotEmpty &&
+                  (ModalRoute.of(context)?.isCurrent ?? true)) {
+                widget.onPreviewReady?.call(video.title);
               }
-            },
-          ).whenComplete(() {
-            if (attempt == _attempt) {
-              _requestId = null;
-            }
-          })
+              return video;
+            })
+            .whenComplete(() {
+              if (attempt == _attempt) {
+                _requestId = null;
+              }
+            })
           ..ignore();
   }
 

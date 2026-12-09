@@ -12,10 +12,12 @@ class BilibiliVideoDialog extends StatefulWidget {
     super.key,
     required this.link,
     this.forCasting = false,
+    this.onPreviewReady,
   });
 
   final BilibiliLink link;
   final bool forCasting;
+  final ValueChanged<String>? onPreviewReady;
 
   @override
   State<BilibiliVideoDialog> createState() => _BilibiliVideoDialogState();
@@ -31,6 +33,7 @@ class _BilibiliVideoDialogState extends State<BilibiliVideoDialog> {
   String? _nickname;
   String? _authError;
   bool _authBusy = true;
+  bool _reportedPreview = false;
 
   @override
   void initState() {
@@ -91,6 +94,10 @@ class _BilibiliVideoDialogState extends State<BilibiliVideoDialog> {
         _qualities = {..._qualities, ...media.qualities};
         _quality = media.qualityCode;
       });
+      if (!_reportedPreview && (ModalRoute.of(context)?.isCurrent ?? true)) {
+        _reportedPreview = true;
+        widget.onPreviewReady?.call(video.title);
+      }
     }, onError: (Object _) {});
   }
 

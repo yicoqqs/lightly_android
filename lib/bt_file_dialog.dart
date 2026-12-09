@@ -13,11 +13,13 @@ class BtFileDialog extends StatefulWidget {
     required this.preview,
     required this.title,
     required this.loading,
+    this.onPreviewReady,
   });
 
   final Future<Map<String, dynamic>> preview;
   final String title;
   final String loading;
+  final VoidCallback? onPreviewReady;
 
   @override
   State<BtFileDialog> createState() => _BtFileDialogState();
@@ -26,6 +28,16 @@ class BtFileDialog extends StatefulWidget {
 class _BtFileDialogState extends State<BtFileDialog> {
   final _scroll = ScrollController();
   final _selected = <int>{};
+  late final _preview = widget.preview.then((result) {
+    if (result case {'torrent': final String torrent, 'files': final List files}
+        when mounted &&
+            torrent.isNotEmpty &&
+            files.isNotEmpty &&
+            (ModalRoute.of(context)?.isCurrent ?? true)) {
+      widget.onPreviewReady?.call();
+    }
+    return result;
+  });
 
   @override
   void dispose() {
@@ -39,7 +51,7 @@ class _BtFileDialogState extends State<BtFileDialog> {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     return FutureBuilder(
-      future: widget.preview,
+      future: _preview,
       builder: (context, snapshot) {
         final loading = snapshot.connectionState != ConnectionState.done;
         final files = snapshot.data?['files'] as List? ?? const [];

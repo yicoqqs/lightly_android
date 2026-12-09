@@ -179,6 +179,41 @@ class _DirectDownloadEngine extends _PageEngine {
   };
 }
 
+class _DownloadLinkHistoryEngine extends _PageEngine {
+  final submitted = <String>[];
+  final outputs = <String, File>{};
+
+  @override
+  Future<String> add(
+    String source, {
+    String? directory,
+    int connections = 8,
+    String? sha256,
+    String? filename,
+    String? referer,
+    String? userAgent,
+  }) async {
+    submitted.add(source);
+    final id = 'http-history-${submitted.length}';
+    final name = Uri.parse(source).pathSegments.last;
+    outputs[id] = File.fromUri(Directory(directory!).uri.resolve(name))
+      ..writeAsStringSync('download');
+    states[id] = 'waiting';
+    return id;
+  }
+
+  @override
+  Future<Map<String, dynamic>> status(String gid) async => {
+    ...await super.status(gid),
+    if (outputs[gid] case final file?) ...{
+      'dir': file.parent.path,
+      'files': [
+        {'path': file.path},
+      ],
+    },
+  };
+}
+
 Future<void> _openTaskMenu(WidgetTester tester, Finder menu) async {
   await tester.tap(menu);
   await tester.pump(const Duration(milliseconds: 350));
@@ -186,6 +221,170 @@ Future<void> _openTaskMenu(WidgetTester tester, Finder menu) async {
 }
 
 void main() {
+  testWidgets(
+    'download history replays successful input and keeps tasks on clear',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final directory = Directory.systemTemp.createTempSync('download-links-');
+      addTearDown(() => directory.deleteSync(recursive: true));
+      final taskFile = File.fromUri(directory.uri.resolve('tasks.json'));
+      final history = TaskHistoryStore(taskFile);
+      final settings = DownloadSettingsStore.memory();
+      settings.save(
+        DownloadSettings(directory: directory.path, connections: 8),
+      );
+      final engine = _DownloadLinkHistoryEngine();
+      const oldLink = 'https://example.com/old.zip';
+      const outsideLink = 'https://example.com/other-entry.zip';
+      const cancelledLink = 'https://example.com/cancelled.zip';
+      const successfulLink = 'https://example.com/movie.mkv?part=1&format=full';
+      const failedLink = 'https://example.com/missing.zip';
+      final oldFile = File.fromUri(directory.uri.resolve('old.zip'))
+        ..writeAsStringSync('already downloaded');
+      final outsideFile = File.fromUri(directory.uri.resolve('other-entry.zip'))
+        ..writeAsStringSync('already downloaded elsewhere');
+      await history.save([
+        (DownloadTask(oldLink, 'HTTP 文件')
+              ..state = 'complete'
+              ..filename = 'old.zip'
+              ..outputPath = oldFile.path
+              ..completedAt = 1)
+            .toRecord(),
+        (DownloadTask(outsideLink, 'HTTP 文件')
+              ..state = 'complete'
+              ..filename = 'other-entry.zip'
+              ..outputPath = outsideFile.path)
+            .toRecord(),
+      ]);
+      history.downloadLinks.remember([
+        const MapEntry('old-confirmed-input', (
+          address: oldLink,
+          name: 'old.zip',
+          completedAt: 1,
+        )),
+      ]);
+
+      Future<void> openDownloads(TaskHistoryStore store) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: DownloadHome(
+              downloadEngine: engine,
+              historyStore: store,
+              settingsStore: settings,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      await openDownloads(history);
+      final newButton = find.text('新建下载');
+      final historyButton = find.text('历史下载');
+      final torrentButton = find.text('打开种子');
+      expect(
+        tester.getCenter(historyButton).dx,
+        greaterThan(tester.getCenter(newButton).dx),
+      );
+      expect(
+        tester.getCenter(historyButton).dx,
+        lessThan(tester.getCenter(torrentButton).dx),
+      );
+      expect(
+        tester.getCenter(historyButton).dy,
+        tester.getCenter(newButton).dy,
+      );
+
+      final input = find.widgetWithText(TextField, '粘贴下载链接，每行一个。');
+      await tester.tap(newButton);
+      await tester.pumpAndSettle();
+      await tester.enterText(input, cancelledLink);
+      await tester.pump();
+      await tester.tap(find.byTooltip('关闭'));
+      await tester.pumpAndSettle();
+      expect(engine.submitted, isEmpty);
+
+      await tester.tap(newButton);
+      await tester.pumpAndSettle();
+      await tester.enterText(input, '$successfulLink\n$failedLink');
+      await tester.pump();
+      await tester.tap(find.text('立即下载'));
+      await tester.pumpAndSettle();
+      expect(engine.submitted, [successfulLink, failedLink]);
+
+      await tester.tap(historyButton);
+      await tester.pumpAndSettle();
+      expect(find.text(oldLink), findsOneWidget);
+      expect(find.text(outsideLink), findsNothing);
+      expect(find.text(cancelledLink), findsNothing);
+      expect(find.text(successfulLink), findsNothing);
+      engine.states['http-history-1'] = 'complete';
+      engine.states['http-history-2'] = 'error';
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      expect(find.text(successfulLink), findsOneWidget);
+      expect(find.text(failedLink), findsNothing);
+
+      final copied = <String>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied.add((call.arguments as Map)['text'] as String);
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+      await tester.longPress(find.text(successfulLink));
+      await tester.pumpAndSettle();
+      expect(copied, [successfulLink]);
+      expect(find.text('下载链接已复制'), findsOneWidget);
+      expect(engine.submitted, [successfulLink, failedLink]);
+
+      final oldRow = find.ancestor(
+        of: find.text(oldLink),
+        matching: find.byType(ListTile),
+      );
+      await tester.tap(
+        find.descendant(of: oldRow, matching: find.byTooltip('删除下载链接记录')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text(oldLink), findsNothing);
+      expect(oldFile.existsSync(), isTrue);
+
+      await tester.tap(find.text(successfulLink));
+      await tester.pumpAndSettle();
+      expect(engine.submitted, [successfulLink, failedLink, successfulLink]);
+      expect(find.text('添加下载链接'), findsNothing);
+
+      await tester.tap(historyButton);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('清空'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, '清空'));
+      await tester.pumpAndSettle();
+      expect(find.text('暂无历史下载'), findsOneWidget);
+      expect(oldFile.existsSync(), isTrue);
+      engine.states['http-history-3'] = 'complete';
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      expect(find.text('暂无历史下载'), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox());
+      final reopened = TaskHistoryStore(taskFile);
+      await openDownloads(reopened);
+      expect(find.text('old.zip'), findsOneWidget);
+      expect(reopened.load(), hasLength(5));
+      await tester.tap(historyButton);
+      await tester.pumpAndSettle();
+      expect(find.text('暂无历史下载'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
   testWidgets('the delete menu clears the partial file of a failed HTTP task', (
     tester,
   ) async {

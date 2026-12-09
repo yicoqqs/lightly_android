@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'android_storage.dart';
 import 'bookmark_store.dart' show withProfileFileWriteLock;
+import 'download_link_history.dart';
 
 /// Stores task metadata separately from the Rust engine's resume state.
 class TaskHistoryStore {
@@ -10,6 +11,9 @@ class TaskHistoryStore {
   TaskHistoryStore.memory() : file = null, recoverLegacyFiles = false;
 
   final File? file;
+  late final downloadLinks = DownloadLinkHistory(
+    file == null ? null : File('${file!.path}.submitted-links.json'),
+  );
   final bool recoverLegacyFiles;
   List<Map<String, dynamic>> _memory = [];
   List<Map<String, dynamic>>? _baseline;
@@ -33,6 +37,15 @@ class TaskHistoryStore {
     final records = _read();
     _baseline = records.map(Map<String, dynamic>.of).toList();
     return records;
+  }
+
+  void migrateDownloadLinks(Map<String, String> taskSources) {
+    if (file case final taskFile?) {
+      downloadLinks.importConfirmed(
+        File('${taskFile.path}.links.json'),
+        taskSources,
+      );
+    }
   }
 
   List<Map<String, dynamic>> _read() {
