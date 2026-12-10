@@ -96,9 +96,18 @@ internal class FullscreenVideoPlayer(
         else MobileMediaActivity.playlistChannel
             ?.takeIf { playlistId >= 0 && (uri.scheme == "file" || uri.scheme == "content") }
     private val playlistDirectory = uri.path?.takeIf { uri.scheme == "file" && playlistChannel != null }
-        ?.let { File(it).parentFile }
+        ?.let { path ->
+            runCatching {
+                val parent = File(path).canonicalFile.parentFile
+                val requested = activity.intent.getStringExtra("playlistDirectory")
+                    ?.let { File(it).canonicalFile }
+                requested?.takeIf { it == parent || it == parent?.parentFile } ?: parent
+            }.getOrNull()
+        }
     private val documentPlaylist = uri.scheme == "content"
-    private var currentUri = state?.getString("playlistSource")?.let(::playlistUri) ?: uri
+    private var currentUri = state?.let { saved ->
+        saved.getString("playlistSource")?.let { playlistUri(it, saved.getString("playbackUrl")) }
+    } ?: uri
     private var streamUri = localHlsUri(
         if (state == null) activity.intent.getStringExtra("playbackUrl")
         else state.getString("playbackUrl"),
@@ -492,12 +501,16 @@ internal class FullscreenVideoPlayer(
         }
     }
 
-    private fun playlistUri(path: String): Uri? {
+    private fun playlistUri(path: String, playbackUrl: String?): Uri? {
         if (live) return webAddress(path)
         if (documentPlaylist) return Uri.parse(path).takeIf { it.scheme == "content" }
         val directory = playlistDirectory ?: return null
         return runCatching { File(path).canonicalFile }
-            .getOrNull()?.takeIf { it.parentFile == directory && it.isFile }
+            .getOrNull()?.takeIf {
+                it.isFile && (it.parentFile == directory ||
+                    (it.parentFile?.parentFile == directory &&
+                        localHlsUri(playbackUrl, Uri.fromFile(it)) != null))
+            }
             ?.let(Uri::fromFile)
     }
 
@@ -549,7 +562,8 @@ internal class FullscreenVideoPlayer(
                 if (released || activity.isFinishing) return
                 val snapshot = result as? Map<*, *>
                 val media = snapshot?.get("media") as? Map<*, *>
-                val selected = (media?.get("path") as? String)?.let(::playlistUri)
+                val playbackUrl = media?.get("playbackUrl") as? String
+                val selected = (media?.get("path") as? String)?.let { playlistUri(it, playbackUrl) }
                 if (media != null && selected == null) {
                     playlistError(activity.getString(R.string.could_not_open_the_video_from))
                     return
@@ -565,7 +579,7 @@ internal class FullscreenVideoPlayer(
                 if (selected != null) {
                     autoNextPending = false
                     openPlaylistVideo(selected, media["title"] as? String ?: activity.getString(R.string.video_playback),
-                        media["positionMs"] as? Int ?: 0, media["playbackUrl"] as? String)
+                        media["positionMs"] as? Int ?: 0, playbackUrl)
                 }
                 finishPlaylistRequest()
             }

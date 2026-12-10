@@ -704,6 +704,7 @@ class MainActivity : FlutterActivity() {
                             call.argument<String>("title"), call.argument<Int>("positionMs") ?: 0)
                             .putExtra("playbackUrl", call.argument<String>("playbackUrl"))
                             .putExtra("playlistId", call.argument<Int>("playlistId") ?: -1)
+                            .putExtra("playlistDirectory", call.argument<String>("playlistDirectory"))
                             .putExtra("liveTv", live)
                             .putExtra("playing", call.argument<Boolean>("playing") ?: true)
                         startActivityForResult(playback, 4105)

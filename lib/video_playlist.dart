@@ -59,6 +59,15 @@ class VideoPlaylist {
   VideoPlaylistMode mode = VideoPlaylistMode.sequential;
   List<int> _shuffled = const [];
 
+  static Future<Directory> directoryFor(File source) async {
+    final folder = source.parent;
+    final published = await OfflineHlsVideo.publishedPlaylists(folder);
+    final sourceKey = videoPathKey(source.path);
+    return published.any((item) => videoPathKey(item.path) == sourceKey)
+        ? folder.parent
+        : folder;
+  }
+
   static Future<VideoPlaylist?> load(
     String media, {
     Map<String, String> preferredPaths = const {},
@@ -66,13 +75,7 @@ class VideoPlaylist {
     final file = File(media);
     if (!file.isAbsolute) return null;
     final items = <VideoPlaylistItem>[];
-    final folder = file.parent;
-    final published = await OfflineHlsVideo.publishedPlaylists(folder);
-    final sourceKey = videoPathKey(file.path);
-    final inPackage = published.any(
-      (item) => videoPathKey(item.path) == sourceKey,
-    );
-    final root = inPackage ? folder.parent : folder;
+    final root = await directoryFor(file);
 
     void addVideo(File entry) {
       final name = entry.uri.pathSegments.last;
@@ -85,10 +88,7 @@ class VideoPlaylist {
           addVideo(entry);
         } else if (entry is Directory) {
           // A downloaded HLS video lives beside its segments in its own folder.
-          final manifests =
-              videoPathKey(entry.path) == videoPathKey(folder.path)
-              ? published
-              : await OfflineHlsVideo.publishedPlaylists(entry);
+          final manifests = await OfflineHlsVideo.publishedPlaylists(entry);
           for (final manifest in manifests) {
             addVideo(manifest);
           }

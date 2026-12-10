@@ -50,6 +50,7 @@ import 'video_download_dialog.dart' show VideoSelection;
 import 'video_playlist.dart';
 import 'video_positions.dart';
 import 'app_language.dart';
+import 'app_version.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -1922,17 +1923,8 @@ class _DownloadHomeState extends State<DownloadHome> {
   }
 
   Future<void> loadAppVersion() async {
-    try {
-      final metadata = await rootBundle.loadString('pubspec.yaml');
-      final match = RegExp(
-        r'^version:\s*([^\s+]+)',
-        multiLine: true,
-      ).firstMatch(metadata);
-      if (mounted)
-        setState(() => appVersion = match?.group(1) ?? appText('未知'));
-    } catch (_) {
-      if (mounted) setState(() => appVersion = appText('未知'));
-    }
+    final version = await loadBundledAppVersion();
+    if (mounted) setState(() => appVersion = version ?? appText('未知'));
   }
 
   Future<void> restoreHistoryAndPending() async {
@@ -3076,6 +3068,10 @@ class _DownloadHomeState extends State<DownloadHome> {
           );
         }
         final url = await playbackUrl(media);
+        final playlistDirectory =
+            url != null && playlistId != null && documents == null
+            ? await VideoPlaylist.directoryFor(File(media))
+            : null;
         if (!canContinue()) break;
         final playback = await androidDownloads
             .invokeMapMethod<String, Object>('playMedia', {
@@ -3085,6 +3081,8 @@ class _DownloadHomeState extends State<DownloadHome> {
               'positionMs': position,
               'playing': playing,
               if (playlistId != null) 'playlistId': playlistId,
+              if (playlistDirectory != null)
+                'playlistDirectory': playlistDirectory.path,
             });
         if (playback == null || !canContinue()) break;
         final source = playback['source'];
@@ -3656,10 +3654,12 @@ class _DownloadHomeState extends State<DownloadHome> {
               },
               detail: appText('普通下载和分片视频队列各自使用此上限'),
             ),
-            if (appVersion case final version?)
-              ListTile(title: Text(appText('版本')), trailing: Text(version)),
           ],
         ),
+        if (appVersion case final version?) ...[
+          separator(),
+          ListTile(title: Text(appText('版本')), subtitle: Text(version)),
+        ],
         if (settingsError case final message?)
           Padding(
             padding: const EdgeInsets.all(16),

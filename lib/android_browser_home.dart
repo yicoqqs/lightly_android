@@ -1398,32 +1398,23 @@ class _AndroidBrowserHomeState extends State<AndroidBrowserHome>
     if (sync == null || profile == null) return;
     Navigator.of(context).push<void>(
       MaterialPageRoute(
-        builder: (pageContext) => Scaffold(
-          appBar: AppBar(title: Text(appText('浏览器设置'))),
-          body: SafeArea(
-            child: ListenableBuilder(
-              listenable: sync,
-              builder: (_, _) => StatefulBuilder(
-                builder: (_, refreshSettings) => BrowserSettingsPage(
-                  preferences: _preferences,
-                  sync: sync,
-                  onSave: (preferences) {
-                    if (sync.clearingLocalData) return false;
-                    try {
-                      preferences.save(profile.preferencesFile);
-                      refreshSettings(() => _preferences = preferences);
-                      return true;
-                    } on FileSystemException {
-                      _message(appText('无法保存浏览器设置'));
-                      return false;
-                    }
-                  },
-                  onOpenHistory: () {
-                    Navigator.pop(pageContext);
-                    unawaited(_openLibrary(history: true));
-                  },
-                ),
-              ),
+        builder: (_) => ListenableBuilder(
+          listenable: sync,
+          builder: (_, _) => StatefulBuilder(
+            builder: (_, refreshSettings) => BrowserSettingsPage(
+              preferences: _preferences,
+              sync: sync,
+              onSave: (preferences) {
+                if (sync.clearingLocalData) return false;
+                try {
+                  preferences.save(profile.preferencesFile);
+                  refreshSettings(() => _preferences = preferences);
+                  return true;
+                } on FileSystemException {
+                  _message(appText('无法保存浏览器设置'));
+                  return false;
+                }
+              },
             ),
           ),
         ),

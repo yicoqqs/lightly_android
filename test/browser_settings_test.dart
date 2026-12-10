@@ -105,7 +105,6 @@ void main() {
           body: BrowserSettingsPage(
             preferences: const BrowserPreferences(),
             onSave: (_) => true,
-            onOpenHistory: () {},
           ),
         ),
       ),
@@ -164,12 +163,13 @@ void main() {
           body: BrowserSettingsPage(
             preferences: const BrowserPreferences(),
             onSave: (_) => true,
-            onOpenHistory: () {},
           ),
         ),
       ),
     );
 
+    await tester.tap(find.text('主页与活动'));
+    await tester.pumpAndSettle();
     final home = find.text('主页').first;
     final activity = find.text('活动');
     expect(tester.getTopLeft(activity).dy, tester.getTopLeft(home).dy);
@@ -186,9 +186,55 @@ void main() {
       greaterThan(tester.getTopLeft(home).dy),
     );
     expect(tester.getTopLeft(activity).dx, tester.getTopLeft(home).dx);
-    await tester.ensureVisible(find.text('管理浏览历史'));
+    await tester.ensureVisible(find.text('记录浏览历史'));
     await tester.pumpAndSettle();
-    expect(find.text('管理浏览历史').hitTestable(), findsOneWidget);
+    expect(find.text('记录浏览历史').hitTestable(), findsOneWidget);
+    expect(find.text('管理浏览历史'), findsNothing);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'settings search filters sections and finds the bundled version',
+    (tester) async {
+      const version = '1.2.3+45';
+      const passwords = MethodChannel('clear_download/browser_passwords');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(passwords, (_) async => []);
+      messenger.setMockMessageHandler('flutter/assets', (message) async {
+        if (const StringCodec().decodeMessage(message) == 'pubspec.yaml') {
+          return const StringCodec().encodeMessage('version: $version\n');
+        }
+        return null;
+      });
+      rootBundle.evict('pubspec.yaml');
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(passwords, null);
+        messenger.setMockMessageHandler('flutter/assets', null);
+        rootBundle.evict('pubspec.yaml');
+      });
+      await tester.pumpWidget(
+        MaterialApp(
+          home: BrowserSettingsPage(
+            preferences: const BrowserPreferences(),
+            onSave: (_) => true,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text(version), findsOneWidget);
+      final search = find.byType(TextField);
+      await tester.enterText(search, version);
+      await tester.pumpAndSettle();
+      expect(find.text('版本'), findsOneWidget);
+      expect(find.text('主页与活动'), findsNothing);
+      await tester.enterText(search, '密码管理');
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('密码管理').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(search).controller!.text, '密码管理');
+      expect(find.text('主页与活动'), findsNothing);
+    },
+  );
 }

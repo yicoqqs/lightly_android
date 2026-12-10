@@ -9,6 +9,7 @@ import 'browser_sync.dart';
 import 'browser_sync_page.dart';
 import 'lightly_palette.dart';
 import 'app_language.dart';
+import 'app_version.dart';
 
 class BrowserPreferences {
   static const _desktopSitePrefix = 'desktopSite:';
@@ -127,7 +128,6 @@ class BrowserSettingsPage extends StatefulWidget {
     super.key,
     required this.preferences,
     required this.onSave,
-    required this.onOpenHistory,
     this.onOpenPrivacyPage,
     this.passwordPageRequest = 0,
     this.passwordPageSite,
@@ -136,7 +136,6 @@ class BrowserSettingsPage extends StatefulWidget {
 
   final BrowserPreferences preferences;
   final bool Function(BrowserPreferences) onSave;
-  final VoidCallback onOpenHistory;
   final ValueChanged<BrowserPrivacyPage>? onOpenPrivacyPage;
   final int passwordPageRequest;
   final String? passwordPageSite;
@@ -148,8 +147,10 @@ class BrowserSettingsPage extends StatefulWidget {
 
 class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
   late final _home = TextEditingController(text: widget.preferences.homeUrl);
+  final _search = TextEditingController();
+  final _version = loadBundledAppVersion();
   String? _homeError;
-  late String _section = widget.passwordPageRequest != 0 ? 'passwords' : 'home';
+  late String? _section = widget.passwordPageRequest != 0 ? 'passwords' : null;
   late int _seenLocalDataRevision;
 
   @override
@@ -190,6 +191,7 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
   void dispose() {
     widget.sync?.removeListener(_onLocalDataReset);
     _home.dispose();
+    _search.dispose();
     super.dispose();
   }
 
@@ -369,15 +371,6 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
             ),
           ),
         ),
-        const Divider(color: _line),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: TextButton.icon(
-            onPressed: widget.onOpenHistory,
-            icon: const Icon(Icons.arrow_forward, size: 17),
-            label: Text(appText('管理浏览历史')),
-          ),
-        ),
       ]);
 
   Widget _privacySection(double gutter) {
@@ -437,177 +430,230 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
     );
   }
 
-  Widget _sectionButton({
-    required String section,
-    required IconData icon,
-    required String label,
-  }) {
-    final selected = _section == section;
-    return Semantics(
-      selected: selected,
-      child: TextButton.icon(
-        onPressed: () => setState(() => _section = section),
-        style: TextButton.styleFrom(
-          alignment: Alignment.centerLeft,
-          backgroundColor: selected ? LightlyPalette.primaryContainer : null,
-          foregroundColor: selected ? _accent : _muted,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-          ),
+  Widget _homeAndActivity() => SingleChildScrollView(
+    padding: const EdgeInsets.all(16),
+    child: Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 1000),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final home = _homeCard(widget.preferences);
+            final activity = _activityCard(widget.preferences);
+            final wide =
+                constraints.maxWidth >=
+                860 * MediaQuery.textScalerOf(context).scale(1);
+            return wide
+                ? Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(flex: 5, child: home),
+                      const SizedBox(width: 20),
+                      Expanded(flex: 3, child: activity),
+                    ],
+                  )
+                : Column(
+                    children: [home, const SizedBox(height: 16), activity],
+                  );
+          },
         ),
-        icon: Icon(icon, size: 18),
-        label: Text(label),
       ),
+    ),
+  );
+
+  Widget _settingsList() {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final groups = [
+      (
+        title: '浏览器',
+        items: [
+          (id: 'home', label: '主页与活动', icon: Icons.home_outlined),
+          if (widget.onOpenPrivacyPage != null)
+            (id: 'privacy', label: '隐私与安全', icon: Icons.shield_outlined),
+        ],
+      ),
+      (
+        title: '数据与同步',
+        items: [
+          (id: 'passwords', label: '密码管理', icon: Icons.key_outlined),
+          if (widget.sync != null)
+            (id: 'sync', label: '同步', icon: Icons.sync_outlined),
+        ],
+      ),
+      (
+        title: '关于轻',
+        items: [(id: 'version', label: '版本', icon: Icons.info_outline)],
+      ),
+    ];
+
+    return FutureBuilder<String?>(
+      future: _version,
+      builder: (context, snapshot) {
+        final version =
+            snapshot.data ??
+            (snapshot.connectionState == ConnectionState.done
+                ? appText('未知')
+                : null);
+        final query = _search.text.trim().toLowerCase();
+        final visible = [
+          for (final group in groups)
+            (
+              title: group.title,
+              items: group.items.where((item) {
+                final terms = [
+                  group.title,
+                  appText(group.title),
+                  item.label,
+                  appText(item.label),
+                  if (item.id == 'version' && version != null) version,
+                ];
+                return terms.any((term) => term.toLowerCase().contains(query));
+              }).toList(),
+            ),
+        ].where((group) => group.items.isNotEmpty);
+
+        return Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 680),
+            child: ListView(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+              children: [
+                TextField(
+                  controller: _search,
+                  onChanged: (_) => setState(() {}),
+                  textInputAction: TextInputAction.search,
+                  decoration: InputDecoration(
+                    hintText: appText('搜索设置'),
+                    prefixIcon: const Icon(Icons.search_rounded),
+                    suffixIcon: _search.text.isEmpty
+                        ? null
+                        : IconButton(
+                            tooltip: appText('清除'),
+                            onPressed: () => setState(_search.clear),
+                            icon: const Icon(Icons.close_rounded),
+                          ),
+                    filled: true,
+                    fillColor: colors.surfaceContainerHighest,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(16),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                ),
+                if (visible.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 36),
+                    child: Text(
+                      appText('没有匹配的设置'),
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: colors.onSurfaceVariant),
+                    ),
+                  ),
+                for (final group in visible) ...[
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 24, 12, 8),
+                    child: Semantics(
+                      header: true,
+                      child: Text(
+                        appText(group.title),
+                        style: theme.textTheme.labelLarge?.copyWith(
+                          color: colors.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ),
+                  Material(
+                    color: colors.surface,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(16),
+                      side: BorderSide(color: colors.outlineVariant),
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    child: Column(
+                      children: [
+                        for (final (index, item) in group.items.indexed) ...[
+                          if (index > 0)
+                            const Divider(height: 1, indent: 52, endIndent: 16),
+                          ListTile(
+                            minTileHeight: 60,
+                            leading: Icon(
+                              item.icon,
+                              color: colors.primary,
+                              size: 21,
+                            ),
+                            title: Text(appText(item.label)),
+                            subtitle: item.id == 'version' && version != null
+                                ? Text(version)
+                                : null,
+                            trailing: item.id == 'version'
+                                ? null
+                                : Icon(
+                                    Icons.chevron_right_rounded,
+                                    color: colors.onSurfaceVariant,
+                                  ),
+                            onTap: item.id == 'version'
+                                ? null
+                                : () {
+                                    FocusScope.of(context).unfocus();
+                                    setState(() => _section = item.id);
+                                  },
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 
   @override
   Widget build(BuildContext context) {
     Localizations.maybeLocaleOf(context);
-    final preferences = widget.preferences;
-    return ColoredBox(
-      color: LightlyPalette.surfaceLow,
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final compact = constraints.maxWidth < 680;
-          final gutter = compact ? 16.0 : 32.0;
-          final homeAndActivity = SingleChildScrollView(
-            padding: EdgeInsets.symmetric(horizontal: gutter, vertical: gutter),
-            child: Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 1100),
-                child: LayoutBuilder(
-                  builder: (context, contentConstraints) {
-                    final twoColumns =
-                        contentConstraints.maxWidth >=
-                        860 * MediaQuery.textScalerOf(context).scale(1);
-                    final home = _homeCard(preferences);
-                    final activity = _activityCard(preferences);
-                    return Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Text(
-                          appText('主页与活动'),
-                          style: Theme.of(context).textTheme.headlineSmall
-                              ?.copyWith(
-                                color: _ink,
-                                fontWeight: FontWeight.w700,
-                              ),
-                        ),
-                        const SizedBox(height: 20),
-                        if (twoColumns)
-                          Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Expanded(flex: 5, child: home),
-                              const SizedBox(width: 20),
-                              Expanded(flex: 3, child: activity),
-                            ],
-                          )
-                        else ...[
-                          home,
-                          const SizedBox(height: 16),
-                          activity,
-                        ],
-                      ],
-                    );
-                  },
-                ),
-              ),
-            ),
-          );
-          final content = _section == 'sync' && widget.sync != null
-              ? BrowserSyncPage(sync: widget.sync!)
-              : _section == 'passwords'
-              ? ListenableBuilder(
-                  listenable: widget.sync ?? const AlwaysStoppedAnimation(0),
-                  builder: (context, _) => BrowserPasswordsPage(
-                    key: ValueKey((
-                      widget.sync?.lastSync,
-                      widget.sync?.localDataRevision,
-                    )),
-                    siteRequest: widget.passwordPageRequest,
-                    requestedSite: widget.passwordPageSite,
-                  ),
-                )
-              : _section == 'privacy'
-              ? _privacySection(gutter)
-              : homeAndActivity;
-          final homeSection = _sectionButton(
-            section: 'home',
-            icon: Icons.home_outlined,
-            label: appText('主页与活动'),
-          );
-          final passwordSection = _sectionButton(
-            section: 'passwords',
-            icon: Icons.key_outlined,
-            label: appText('密码管理'),
-          );
-          final privacySection = _sectionButton(
-            section: 'privacy',
-            icon: Icons.shield_outlined,
-            label: appText('隐私与安全'),
-          );
-          final syncSection = _sectionButton(
-            section: 'sync',
-            icon: Icons.sync_outlined,
-            label: appText('同步'),
-          );
-          if (compact) {
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-                  child: Wrap(
-                    spacing: 8,
-                    children: [
-                      homeSection,
-                      passwordSection,
-                      if (widget.onOpenPrivacyPage != null) privacySection,
-                      if (widget.sync != null) syncSection,
-                    ],
-                  ),
-                ),
-                Expanded(child: content),
-              ],
-            );
-          }
-          return Row(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              SizedBox(
-                width: (constraints.maxWidth * .18).clamp(174.0, 224.0),
-                child: SingleChildScrollView(
-                  padding: const EdgeInsets.fromLTRB(18, 28, 18, 18),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Text(
-                        appText('设置'),
-                        style: Theme.of(context).textTheme.titleLarge,
-                      ),
-                      const SizedBox(height: 18),
-                      homeSection,
-                      const SizedBox(height: 4),
-                      passwordSection,
-                      if (widget.onOpenPrivacyPage != null) ...[
-                        const SizedBox(height: 4),
-                        privacySection,
-                      ],
-                      if (widget.sync != null) ...[
-                        const SizedBox(height: 4),
-                        syncSection,
-                      ],
-                    ],
-                  ),
-                ),
-              ),
-              const VerticalDivider(width: 1, color: _line),
-              Expanded(child: content),
-            ],
-          );
-        },
+    final title = switch (_section) {
+      'home' => '主页与活动',
+      'privacy' => '隐私与安全',
+      'passwords' => '密码管理',
+      'sync' => '同步',
+      _ => '浏览器设置',
+    };
+    final content = switch (_section) {
+      'home' => _homeAndActivity(),
+      'privacy' when widget.onOpenPrivacyPage != null => _privacySection(16),
+      'passwords' => ListenableBuilder(
+        listenable: widget.sync ?? const AlwaysStoppedAnimation(0),
+        builder: (context, _) => BrowserPasswordsPage(
+          key: ValueKey((
+            widget.sync?.lastSync,
+            widget.sync?.localDataRevision,
+          )),
+          siteRequest: widget.passwordPageRequest,
+          requestedSite: widget.passwordPageSite,
+        ),
+      ),
+      'sync' when widget.sync != null => BrowserSyncPage(sync: widget.sync!),
+      _ => _settingsList(),
+    };
+    return PopScope(
+      canPop: _section == null,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _section != null) setState(() => _section = null);
+      },
+      child: Scaffold(
+        backgroundColor: Theme.of(context).colorScheme.surfaceContainerLow,
+        appBar: AppBar(
+          centerTitle: true,
+          title: Text(appText(title)),
+          leading: _section == null
+              ? null
+              : BackButton(onPressed: () => setState(() => _section = null)),
+        ),
+        body: SafeArea(top: false, child: content),
       ),
     );
   }

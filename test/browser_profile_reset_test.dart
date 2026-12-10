@@ -47,12 +47,13 @@ void main() {
                 homeUrl: 'https://old.test',
               ),
               onSave: (_) => true,
-              onOpenHistory: () {},
               sync: sync,
             ),
           ),
         ),
       );
+      await tester.tap(find.text('主页与活动'));
+      await tester.pumpAndSettle();
       final input = find.byType(TextField).first;
       await tester.enterText(input, 'https://unsaved.test');
       sync.notifyLocalDataReset();
