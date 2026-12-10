@@ -23,10 +23,14 @@ import 'app_language.dart';
 export 'browser_sync_merge.dart';
 export 'browser_sync_conflicts.dart' show SyncConflictItem, SyncConflictOption;
 
+part 'browser_sync_cloud.dart';
+
 const syncCredentialId = 'ffffffffffffffffffffffffffffffff';
 const syncFileName = 'clear-download-sync-v1.json';
+const syncSharedFileName = 'clear-download-sync-v3.json';
 const syncDevicePrefix = 'clear-download-sync-v2-';
 const maxSyncFileBytes = 900000;
+const _giteeMaxGistFiles = 10;
 const _maxSyncPlainBytes = 64 * 1024 * 1024;
 const _vault = MethodChannel('clear_download/browser_passwords');
 
@@ -136,10 +140,14 @@ class GistSyncApi {
   final String token;
   final String id;
 
+  bool _newFileLimitReached(int fileCount) =>
+      platform == 'gitee' && fileCount >= _giteeMaxGistFiles;
+
   Future<Map<String, dynamic>> request(
     String method, [
     String? content,
     String fileName = syncFileName,
+    List<String> deleteFiles = const [],
   ]) async {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 15);
@@ -159,13 +167,14 @@ class GistSyncApi {
         request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
         request.headers.set('X-GitHub-Api-Version', '2022-11-28');
       }
-      if (content != null) {
+      if (content != null || deleteFiles.isNotEmpty) {
         request.headers.contentType = ContentType.json;
         request.write(
           jsonEncode({
             if (platform == 'gitee') 'access_token': token,
             'files': {
-              fileName: {'content': content},
+              if (content != null) fileName: {'content': content},
+              for (final name in deleteFiles) name: null,
             },
           }),
         );
@@ -308,7 +317,7 @@ class BrowserSync extends ChangeNotifier {
   DateTime? get nextSync => _scheduler.nextAttempt;
   bool get backingOff => _scheduler.backingOff;
   Map<String, dynamic> _base = {};
-  final _remoteCache = <String, SyncState>{};
+  final _remoteCache = <String, _CloudFile>{};
   bool _disposed = false;
   bool _expectsSavedConfig = false;
   String? _configurationId;
@@ -900,11 +909,10 @@ class BrowserSync extends ChangeNotifier {
         );
       }
       final pending = File('${directory.path}/sync-pending.json');
-      if (pending.existsSync()) {
-        final journal = await SyncCipher.decrypt(
-          await pending.readAsString(),
-          password,
-        );
+      final journal = pending.existsSync()
+          ? await SyncCipher.decrypt(await pending.readAsString(), password)
+          : null;
+      if (journal != null) {
         final now = await _snapshot();
         final recovered = mergeSyncRecords(
           Map<String, dynamic>.from(journal['before'] as Map),
@@ -926,74 +934,36 @@ class BrowserSync extends ChangeNotifier {
         _base = Map<String, dynamic>.from(checkpoint['baseline'] as Map);
       }
       final savedStateCanonical = syncCanonical(observed.toJson());
+      var editBase = _base;
       if (_outbox.existsSync()) {
-        observed = observed.merge(
-          SyncState.fromJson(
-            await SyncCipher.decrypt(await _outbox.readAsString(), password),
-          ),
+        final outbox = await SyncCipher.decrypt(
+          await _outbox.readAsString(), password,
         );
+        final sent = SyncState.fromJson((outbox['state'] as Map?) ?? outbox);
+        if (outbox['baseline'] is Map &&
+            savedStateCanonical != syncCanonical(sent.toJson())) {
+          editBase = Map<String, dynamic>.from(
+            (journal?['after'] as Map?) ?? outbox['baseline'] as Map,
+          );
+        }
+        observed = observed.merge(sent);
       }
       final local = await _snapshot();
       _validate(local);
       final device = _deviceId();
-      final fileName = '$syncDevicePrefix$device.json';
       final api = _apiFactory(platform, token, gistId);
-      final gist = await api.request('GET');
-      if (gist['truncated'] == true) {
-        throw SyncFailure(appText('代码片段文件列表不完整，已停止同步'));
+      final cloud = await _readCloud(api);
+      final remote = cloud.state;
+      if (cloud.content == null && cloud.obsolete.isEmpty &&
+          (_base.isNotEmpty || previousCheckpoint != null && observed.records.isNotEmpty)) {
+        throw SyncFailure(appText('远端同步文件被移除，已保留本地数据'));
       }
-      final names =
-          ((gist['files'] as Map?)?.keys.cast<String>() ?? const <String>[])
-              .where(
-                (name) => RegExp(
-                  '^$syncDevicePrefix[a-f0-9]{32}\\.json\$',
-                ).hasMatch(name),
-              )
-              .toList()
-            ..sort();
-      if (names.length > 512) throw SyncFailure(appText('同步设备数量超过限制'));
-      var remote = SyncState();
-      final usedCacheKeys = <String>{};
-      if (names.isEmpty) {
-        if (previousCheckpoint != null && observed.records.isNotEmpty) {
-          throw SyncFailure(appText('远端设备同步文件被移除，已保留本地数据'));
-        }
-        final legacy = api.content(gist);
-        if (legacy != null) {
-          final documents = await SyncCipher.decrypt(legacy, password);
-          _validate(documents);
-          // Detect any pre-upgrade edits before migrating the shared file.
-          // The register layer below reports migration conflicts using the
-          // same display-safe per-item review as native v2 records.
-          remote = SyncState.legacy(documents);
-        } else if (_base.isNotEmpty) {
-          throw SyncFailure(appText('远端同步文件被移除，已保留本地数据'));
-        }
-      }
-      for (final name in names) {
-        final encrypted = api.content(gist, name)!;
-        final cacheKey = '$name:$encrypted';
-        usedCacheKeys.add(cacheKey);
-        var shard = _remoteCache[cacheKey];
-        if (shard == null) {
-          final payload = await SyncCipher.decrypt(encrypted, password);
-          if (payload['device'] !=
-              name.substring(syncDevicePrefix.length, name.length - 5)) {
-            throw const FormatException('Device identity mismatch');
-          }
-          shard = SyncState.fromJson(payload);
-          _validate(expandSyncRecords(shard.values()));
-          _remoteCache[cacheKey] = shard;
-        }
-        remote = remote.merge(shard);
-      }
-      _remoteCache.removeWhere((key, _) => !usedCacheKeys.contains(key));
       final flatLocal = flattenSyncRecords(local);
       // Local edits carry only previously observed clocks: reading the latest
       // remote snapshot must not turn an offline edit into a later causal edit.
       final edited = observed.edit(
         device,
-        flattenSyncRecords(_base),
+        flattenSyncRecords(editBase),
         flatLocal,
         minimumCounter: remote.clock[device] ?? 0,
       );
@@ -1028,34 +998,7 @@ class BrowserSync extends ChangeNotifier {
       if (syncCanonical(local) != syncCanonical(await _snapshot())) {
         throw _LocalSyncChanged();
       }
-      final publish =
-          names.isEmpty && state.records.isNotEmpty ||
-          _outbox.existsSync() ||
-          syncCanonical(edited.toJson()) != syncCanonical(observed.toJson()) ||
-          unresolved.isNotEmpty;
-      if (publish) {
-        final payload = await SyncCipher.encrypt({
-          ...state.toJson(),
-          'device': device,
-        }, password);
-        if (utf8.encode(payload).length > maxSyncFileBytes) {
-          throw SyncFailure(
-            appText('同步数据加密压缩后仍为 {0} KB，超过单文件上限，已保留本地数据', [
-              (utf8.encode(payload).length / 1024).ceil(),
-            ]),
-            retryable: false,
-          );
-        }
-        // PATCH only this device's file. Other devices can upload concurrently
-        // without replacing this file, even when their initial GET was stale.
-        // Persist the exact causal context before the request: the server may
-        // commit successfully even if the client never receives its response.
-        _write(_outbox, payload);
-        await api.request('PATCH', payload, fileName);
-        if (api.content(await api.request('GET'), fileName) != payload) {
-          throw SyncFailure(appText('设备同步文件发生冲突，请检查是否复制了整份用户数据目录'));
-        }
-      }
+      await _writeSharedCloud(api, cloud, state, local);
       final current = await _snapshot();
       if (syncCanonical(current) != syncCanonical(local)) {
         throw _LocalSyncChanged();

@@ -903,8 +903,8 @@ const englishAppMessages = <String, String>{
   '自动同步': 'Auto-sync',
   '启动后同步一次；本地修改约 5 秒后同步，远端每 5 分钟检查一次':
       'Sync on startup and about 5 seconds after local changes. Check the cloud every 5 minutes.',
-  '同步文件加密后上传。Key 和同步密码仅保存在此设备。请将使用同一同步配置的客户端都升级到支持夸克会话同步的版本。':
-      'Sync files are encrypted before upload. The key and sync password stay on this device. Update all linked devices to a version that supports Quark session sync.',
+  '所有设备共用一个加密同步文件。Key 和同步密码仅保存在此设备。请将使用同一同步配置的设备都升级到单文件同步版。':
+      'All devices share one encrypted sync file. The key and sync password stay on this device. Update all linked devices to a version that supports single-file sync.',
   '正在清除…': 'Clearing…',
   '保存配置': 'Save settings',
   '断开同步': 'Disconnect sync',
@@ -1063,9 +1063,18 @@ const englishAppMessages = <String, String>{
   '无法在当前设备应用夸克同步会话': 'Could not apply the synced Quark session to this device',
   '代码片段文件列表不完整，已停止同步': 'The gist file list is incomplete. Sync stopped.',
   '同步设备数量超过限制': 'Too many devices are syncing',
+  '同步文件数量超过限制': 'Too many sync files',
   '远端设备同步文件被移除，已保留本地数据':
       'A remote device’s sync file was removed. Local data was kept.',
   '远端同步文件被移除，已保留本地数据': 'The remote sync file was removed. Local data was kept.',
+  'Gitee 代码片段已满（10 个文件），无法创建共享同步文件':
+      'The Gitee gist has reached its 10-file limit. The shared sync file cannot be created.',
+  '迁移期间旧同步文件有更新，将重新合并后再清理':
+      'An old sync file changed during migration. Sync will merge it again before cleanup.',
+  '云端暂未确认旧同步文件已清理，将稍后重试':
+      'The server has yet to confirm removal of the old sync files. Sync will retry.',
+  '云端暂未确认上传，已保留本机修改，请稍后重试':
+      'The server has yet to confirm the upload. Local changes were kept. Try again later.',
   '同步数据加密压缩后仍为 {0} KB，超过单文件上限，已保留本地数据':
       'Encrypted and compressed sync data is still {0} KB, over the per-file limit. Local data was kept.',
   '设备同步文件发生冲突，请检查是否复制了整份用户数据目录':
@@ -2248,8 +2257,8 @@ const traditionalAppMessages = <String, String>{
   '同步密码至少 8 位': '同步密碼至少 8 位',
   '自动同步': '自動同步',
   '启动后同步一次；本地修改约 5 秒后同步，远端每 5 分钟检查一次': '啟動后同步一次；本地修改約 5 秒后同步，遠端每 5 分鐘檢查一次',
-  '同步文件加密后上传。Key 和同步密码仅保存在此设备。请将使用同一同步配置的客户端都升级到支持夸克会话同步的版本。':
-      '同步檔案加密后上傳。Key 和同步密碼僅保存在此設備。請將使用同一同步設定的客戶端都升級到支持夸克會話同步的版本。',
+  '所有设备共用一个加密同步文件。Key 和同步密码仅保存在此设备。请将使用同一同步配置的设备都升级到单文件同步版。':
+      '所有裝置共用一個加密同步檔案。Key 和同步密碼僅保存在此裝置。請將使用同一同步設定的裝置都升級到單檔同步版。',
   '保存配置': '保存設定',
   '断开同步': '斷開同步',
   '下次自动重试': '下次自動重試',
@@ -2382,8 +2391,15 @@ const traditionalAppMessages = <String, String>{
   '无法在当前设备应用夸克同步会话': '無法在當前設備應用夸克同步會話',
   '代码片段文件列表不完整，已停止同步': '代碼片段檔案列表不完整，已停止同步',
   '同步设备数量超过限制': '同步設備數量超過限制',
+  '同步文件数量超过限制': '同步檔案數量超過限制',
   '远端设备同步文件被移除，已保留本地数据': '遠端設備同步檔案被移除，已保留本地數據',
   '远端同步文件被移除，已保留本地数据': '遠端同步檔案被移除，已保留本地數據',
+  'Gitee 代码片段已满（10 个文件），无法创建共享同步文件':
+      'Gitee 程式碼片段已達 10 個檔案上限，無法建立共用同步檔案',
+  '迁移期间旧同步文件有更新，将重新合并后再清理':
+      '移轉期間舊同步檔案有更新，將重新合併後再清理',
+  '云端暂未确认旧同步文件已清理，将稍后重试': '雲端尚未確認舊同步檔案已清理，將稍後重試',
+  '云端暂未确认上传，已保留本机修改，请稍后重试': '雲端尚未確認上傳，已保留本機修改，請稍後重試',
   '同步数据加密压缩后仍为 {0} KB，超过单文件上限，已保留本地数据': '同步數據加密壓縮后仍為 {0} KB，超過單檔案上限，已保留本地數據',
   '设备同步文件发生冲突，请检查是否复制了整份用户数据目录': '設備同步檔案發生沖突，請檢查是否復制了整份用戶數據目錄',
   '冲突内容已变化，请重新检查并选择': '沖突內容已變化，請重新檢查并選擇',
