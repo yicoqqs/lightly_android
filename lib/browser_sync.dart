@@ -183,6 +183,7 @@ class GistSyncApi {
         const Duration(seconds: 25),
       );
       if (response.statusCode < 200 || response.statusCode >= 300) {
+        debugPrint('Lightly sync HTTP: $platform $method ${response.statusCode}');
         final retryHeader = response.headers.value('retry-after');
         Duration? retryAfter;
         if (retryHeader != null) {
@@ -894,6 +895,7 @@ class BrowserSync extends ChangeNotifier {
     status = appText('正在同步…');
     notifyListeners();
     RandomAccessFile? lock;
+    var stage = 'read-local-state';
     try {
       directory.createSync(recursive: true);
       lock = _lock.openSync(mode: FileMode.append);
@@ -948,16 +950,19 @@ class BrowserSync extends ChangeNotifier {
         }
         observed = observed.merge(sent);
       }
+      stage = 'validate-local-data';
       final local = await _snapshot();
       _validate(local);
       final device = _deviceId();
       final api = _apiFactory(platform, token, gistId);
+      stage = 'read-cloud';
       final cloud = await _readCloud(api);
       final remote = cloud.state;
       if (cloud.content == null && cloud.obsolete.isEmpty &&
           (_base.isNotEmpty || previousCheckpoint != null && observed.records.isNotEmpty)) {
         throw SyncFailure(appText('远端同步文件被移除，已保留本地数据'));
       }
+      stage = 'merge';
       final flatLocal = flattenSyncRecords(local);
       // Local edits carry only previously observed clocks: reading the latest
       // remote snapshot must not turn an offline edit into a later causal edit.
@@ -998,7 +1003,9 @@ class BrowserSync extends ChangeNotifier {
       if (syncCanonical(local) != syncCanonical(await _snapshot())) {
         throw _LocalSyncChanged();
       }
+      stage = 'write-cloud';
       await _writeSharedCloud(api, cloud, state, local);
+      stage = 'apply-local-data';
       final current = await _snapshot();
       if (syncCanonical(current) != syncCanonical(local)) {
         throw _LocalSyncChanged();
@@ -1052,7 +1059,11 @@ class BrowserSync extends ChangeNotifier {
       _lastAttempt = SyncAttempt.retry;
     } on PlatformException {
       status = appText('无法读写本机凭据，请稍后重试');
-    } catch (_) {
+    } catch (error, stack) {
+      final location = RegExp(r'browser_sync(?:_[a-z]+)?\.dart:\d+')
+          .firstMatch(stack.toString())
+          ?.group(0);
+      debugPrint('Lightly sync: $stage / ${error.runtimeType} / $location');
       status = appText('同步失败，请检查远端文件格式和配置');
     } finally {
       lock?.closeSync();
