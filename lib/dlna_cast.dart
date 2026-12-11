@@ -10,6 +10,7 @@ import 'cast_server.dart';
 import 'live_cast_transcoder.dart';
 import 'video_playlist.dart';
 import 'app_language.dart';
+import 'transfer_format.dart';
 
 /// A DLNA MediaRenderer found on the local network.
 class CastDevice {
@@ -865,10 +866,10 @@ class DlnaController {
 
   static String _clock(Duration value) {
     final seconds = value.inSeconds.clamp(0, 24 * 60 * 60);
-    final hours = (seconds ~/ 3600).toString().padLeft(2, '0');
-    final minutes = ((seconds % 3600) ~/ 60).toString().padLeft(2, '0');
-    final rest = (seconds % 60).toString().padLeft(2, '0');
-    return '$hours:$minutes:$rest';
+    return formatMediaClock(
+      Duration(seconds: seconds),
+      MediaClockFormat.paddedHours,
+    );
   }
 
   static Duration? _parseClock(String? value) {

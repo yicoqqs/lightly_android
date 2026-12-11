@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'app_language.dart';
 import 'file_icon.dart';
 import 'video_playlist.dart';
+import 'transfer_format.dart';
 
 enum QuickTransferMedia {
   image(Icons.image_outlined, '查看图片'),
@@ -154,10 +155,6 @@ class _VideoBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final seconds = (durationMs ?? 0) ~/ 1000;
-    final hours = seconds ~/ 3600;
-    final minutes = (seconds ~/ 60 % 60).toString().padLeft(2, '0');
-    final remainder = (seconds % 60).toString().padLeft(2, '0');
     return DecoratedBox(
       decoration: BoxDecoration(
         color: const Color(0xba171517),
@@ -172,9 +169,10 @@ class _VideoBadge extends StatelessWidget {
                 size: 14,
               )
             : Text(
-                hours == 0
-                    ? '$minutes:$remainder'
-                    : '$hours:$minutes:$remainder',
+                formatMediaClock(
+                  Duration(milliseconds: durationMs!),
+                  MediaClockFormat.optionalHours,
+                ),
                 style: const TextStyle(color: Colors.white, fontSize: 10),
               ),
       ),

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'android_storage.dart';
+import 'atomic_file.dart';
 import 'bookmark_store.dart';
 
 bool isValidDownloadDirectory(String path) {
@@ -306,8 +307,6 @@ class DownloadSettingsStore {
   }
 
   void _write(File target, Map<String, dynamic> data) {
-    final temporary = File('${target.path}.tmp');
-    temporary.writeAsStringSync(jsonEncode(data), flush: true);
-    temporary.renameSync(target.path);
+    replaceFileContentsSync(target, jsonEncode(data));
   }
 }

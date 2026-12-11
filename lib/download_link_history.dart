@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 
 import 'bookmark_store.dart' show withProfileFileWriteLock;
+import 'atomic_file.dart';
 
 typedef DownloadLinkEntry = ({String address, String name, int completedAt});
 
@@ -103,8 +104,8 @@ class DownloadLinkHistory extends ChangeNotifier {
       _memory = snapshot;
       return;
     }
-    final temporary = File('${target.path}.tmp');
-    temporary.writeAsStringSync(
+    replaceFileContentsSync(
+      target,
       jsonEncode({
         'entries': [
           for (final entry in snapshot.entries)
@@ -116,9 +117,7 @@ class DownloadLinkHistory extends ChangeNotifier {
         ],
         'recorded': snapshot.recorded.toList(),
       }),
-      flush: true,
     );
-    temporary.renameSync(target.path);
   }
 }
 

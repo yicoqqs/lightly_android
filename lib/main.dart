@@ -46,6 +46,7 @@ import 'xunlei_share.dart';
 import 'task_history.dart';
 import 'task_folder.dart' show createDownloadSubdirectory;
 import 'transfer_format.dart';
+import 'random_id.dart';
 import 'video_download_dialog.dart' show VideoSelection;
 import 'video_playlist.dart';
 import 'video_positions.dart';
@@ -2604,11 +2605,7 @@ class _DownloadHomeState extends State<DownloadHome> {
         }
         if (directVideo) {
           if (!mounted || !tasks.contains(task)) return;
-          final random = Random.secure();
-          final suffix = List.generate(
-            12,
-            (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
-          ).join();
+          final suffix = randomHexId(byteCount: 12);
           setState(() {
             task.gid = '${dash ? 'dash' : 'hls'}-$suffix';
             task.filename ??= source.pathSegments.lastOrNull ?? '网页视频';

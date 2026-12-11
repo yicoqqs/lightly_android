@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'bookmark_store.dart' show withProfileFileWriteLock;
+import 'atomic_file.dart';
 import 'storage_file_operations.dart';
 
 class VideoPositions {
@@ -60,9 +61,7 @@ class VideoPositions {
       update(positions);
       final after = jsonEncode(positions);
       if (file case final file? when before != after) {
-        final temporary = File('${file.path}.tmp');
-        temporary.writeAsStringSync(after, flush: true);
-        temporary.renameSync(file.path);
+        replaceFileContentsSync(file, after);
       }
       _positions = positions;
     });

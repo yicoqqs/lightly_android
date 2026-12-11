@@ -1,6 +1,5 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math' show Random;
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -8,6 +7,7 @@ import 'package:flutter/services.dart';
 
 import 'lightly_palette.dart';
 import 'app_language.dart';
+import 'random_id.dart';
 
 typedef BrowserLogin = ({String id, String site, String username});
 
@@ -35,19 +35,11 @@ Future<void> saveBrowserLogin({
   required String password,
 }) async {
   await _credentials.invokeMethod<void>('save', {
-    'id': _newLoginId(),
+    'id': randomHexId(),
     'site': site,
     'username': username,
     'password': password,
   });
-}
-
-String _newLoginId() {
-  final random = Random.secure();
-  return List.generate(
-    16,
-    (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
-  ).join();
 }
 
 String? _origin(String input) {
@@ -486,7 +478,7 @@ class _LoginDialogState extends State<_LoginDialog> {
       _message = null;
     });
     try {
-      final id = widget.login?.id ?? _newLoginId();
+      final id = widget.login?.id ?? randomHexId();
       await _credentials.invokeMethod<void>('save', {
         'id': id,
         'site': site,

@@ -10,6 +10,7 @@ import 'live_cast_transcoder.dart' show CastVideoFormat;
 import 'video_download_dialog.dart' show VideoSelection;
 import 'video_playlist.dart';
 import 'app_language.dart';
+import 'transfer_format.dart';
 
 typedef CastPlaybackResult = ({Duration position, String media, String title});
 
@@ -926,11 +927,8 @@ class _CastRemotePageState extends State<CastRemotePage> {
     if (mounted && chosen != null) _chooseLiveChannel(chosen);
   }
 
-  String _clock(Duration value) {
-    final minutes = value.inMinutes;
-    final seconds = (value.inSeconds % 60).toString().padLeft(2, '0');
-    return '$minutes:$seconds';
-  }
+  String _clock(Duration value) =>
+      formatMediaClock(value, MediaClockFormat.totalMinutes);
 
   String _formatMetric(double value) =>
       value.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '');

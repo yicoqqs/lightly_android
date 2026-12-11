@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'bookmark_store.dart';
+import 'atomic_file.dart';
 import 'browser_list_search.dart';
 import 'app_language.dart';
 
@@ -126,9 +127,7 @@ class BrowserHistory extends ChangeNotifier {
           'time': visit.time.toUtc().toIso8601String(),
         },
     ]);
-    final temporary = File('${file.path}.tmp');
-    temporary.writeAsStringSync(snapshot, flush: true);
-    temporary.renameSync(file.path);
+    replaceFileContentsSync(file, snapshot);
   }
 }
 

@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
@@ -18,6 +17,7 @@ import 'browser_profile_reset.dart';
 import 'download_settings.dart';
 import 'live_tv_playlist.dart';
 import 'quark_session_sync.dart';
+import 'random_id.dart';
 import 'app_language.dart';
 
 export 'browser_sync_merge.dart';
@@ -524,11 +524,7 @@ class BrowserSync extends ChangeNotifier {
           changed ||
           token != newToken.trim() ||
           automatic != newAutomatic) {
-        final random = Random.secure();
-        _configurationId = List.generate(
-          16,
-          (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
-        ).join();
+        _configurationId = randomHexId();
       }
       platform = newPlatform;
       gistId = newId;
@@ -1084,11 +1080,7 @@ class BrowserSync extends ChangeNotifier {
       }
       return id;
     }
-    final random = Random.secure();
-    final id = List.generate(
-      16,
-      (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
-    ).join();
+    final id = randomHexId();
     _write(file, jsonEncode({'id': id}));
     return id;
   }
