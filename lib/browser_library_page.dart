@@ -31,7 +31,7 @@ Future<({String? folder})?> chooseBookmarkFolder(
   ),
 );
 
-enum _BookmarkAction { edit, move, delete }
+enum _BookmarkAction { edit, move, createFolder, delete }
 
 class BrowserLibraryPage extends StatefulWidget {
   const BrowserLibraryPage({
@@ -65,11 +65,11 @@ class BrowserLibraryPage extends StatefulWidget {
 
 class _BrowserLibraryPageState extends State<BrowserLibraryPage> {
   final _search = TextEditingController();
+  final _expandedFolders = <String>{};
   late AndroidBookmarkLibrary _library = widget.fallback;
   late bool _history = widget.showHistory;
   late int? _appliedRevision;
   late int? _resetRevision;
-  String? _folder;
   bool _editing = false;
   bool _readFailed = false;
   bool _savingHistory = false;
@@ -158,9 +158,8 @@ class _BrowserLibraryPageState extends State<BrowserLibraryPage> {
     try {
       _library = widget.profile?.readLibrary() ?? widget.fallback;
       _readFailed = false;
-      while (_folder != null && !_library.folders.contains(_folder)) {
-        _folder = bookmarkFolderParent(_folder!);
-      }
+      final folders = _library.folders.toSet();
+      _expandedFolders.removeWhere((path) => !folders.contains(path));
     } on Exception {
       _readFailed = true;
     }
@@ -186,11 +185,6 @@ class _BrowserLibraryPageState extends State<BrowserLibraryPage> {
   void _back() {
     if (_editing) {
       setState(() => _editing = false);
-    } else if (!_history && _folder != null) {
-      setState(() {
-        _folder = bookmarkFolderParent(_folder!);
-        _search.clear();
-      });
     } else {
       Navigator.pop(context);
     }
@@ -224,12 +218,11 @@ class _BrowserLibraryPageState extends State<BrowserLibraryPage> {
     }
   }
 
-  Future<void> _editFolder([String? folder]) async {
+  Future<void> _editFolder(String? folder, {String? parent}) async {
     if (!_canEdit) return;
     final profile = widget.profile!;
     var name = folder == null ? '' : bookmarkFolderName(folder);
     String? error;
-    final parent = _folder;
     await showDialog<void>(
       context: context,
       builder: (dialogContext) => StatefulBuilder(
@@ -368,11 +361,17 @@ class _BrowserLibraryPageState extends State<BrowserLibraryPage> {
   }
 
   void _followFolder(String previous, String target) {
-    if (_folder case final open?
-        when open == previous ||
-            open.startsWith('$previous$bookmarkFolderSeparator')) {
-      _folder = '$target${open.substring(previous.length)}';
-    }
+    final open = _expandedFolders
+        .where(
+          (path) =>
+              path == previous ||
+              path.startsWith('$previous$bookmarkFolderSeparator'),
+        )
+        .toList();
+    _expandedFolders.removeAll(open);
+    _expandedFolders.addAll(
+      open.map((path) => '$target${path.substring(previous.length)}'),
+    );
   }
 
   Future<void> _moveToFolder(
@@ -459,6 +458,12 @@ class _BrowserLibraryPageState extends State<BrowserLibraryPage> {
       appText('移动到…'),
       Icons.drive_file_move_outlined,
     ),
+    if (folder)
+      fileActionMenuItem(
+        _BookmarkAction.createFolder,
+        appText('新建文件夹'),
+        Icons.create_new_folder_outlined,
+      ),
     fileActionMenuItem(
       _BookmarkAction.delete,
       appText('删除'),
@@ -502,6 +507,7 @@ class _BrowserLibraryPageState extends State<BrowserLibraryPage> {
           ),
           movingFolder: path,
         ),
+        _BookmarkAction.createFolder => _editFolder(null, parent: path),
         _BookmarkAction.delete => _delete(
           bookmarkFolderName(path),
           () => widget.profile!.deleteFolder(path),
@@ -518,6 +524,7 @@ class _BrowserLibraryPageState extends State<BrowserLibraryPage> {
       item.folder,
       (destination) => widget.profile!.moveBookmark(item.id, destination),
     ),
+    _BookmarkAction.createFolder => _editFolder(null, parent: item.folder),
     _BookmarkAction.delete => _delete(
       item.title,
       () => widget.profile!.deleteBookmark(item.id),
@@ -583,37 +590,20 @@ class _BrowserLibraryPageState extends State<BrowserLibraryPage> {
     );
   }
 
-  Widget _content(ColorScheme colors) {
-    final query = _search.text.trim().toLowerCase();
-    bool matches(String title, String url) =>
-        title.toLowerCase().contains(query) ||
-        url.toLowerCase().contains(query);
-    final folders = _history
-        ? <String>[]
-        : _library.folders
-              .where(
-                (path) => query.isEmpty
-                    ? bookmarkFolderParent(path) == _folder
-                    : bookmarkFolderName(path).toLowerCase().contains(query),
-              )
-              .toList();
-    final entries = _history
-        ? <AndroidSavedBookmark>[
-            for (final item in widget.history.value.where(
-              (page) => matches(page.title, page.url),
-            ))
-              (id: item.url, title: item.title, url: item.url, folder: null),
-          ]
-        : _library.entries
-              .where(
-                (page) => query.isEmpty
-                    ? page.folder == _folder
-                    : matches(page.title, page.url),
-              )
-              .toList();
-    final editable = _canEdit && !_history;
-    final editing = _editing && editable;
-    if (folders.isEmpty && entries.isEmpty) {
+  Widget _rowDivider(ColorScheme colors, {double indent = 0}) => Divider(
+    height: 1,
+    indent: 70 + indent,
+    endIndent: 12,
+    color: colors.outlineVariant,
+  );
+
+  Widget _contentList(
+    ColorScheme colors,
+    String query,
+    int count,
+    IndexedWidgetBuilder itemBuilder,
+  ) {
+    if (count == 0) {
       return Center(
         child: Text(
           _readFailed && !_history
@@ -630,83 +620,183 @@ class _BrowserLibraryPageState extends State<BrowserLibraryPage> {
     return ListView.separated(
       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-      itemCount: folders.length + entries.length,
-      separatorBuilder: (_, _) => Divider(
-        height: 1,
-        indent: 70,
-        endIndent: 12,
-        color: colors.outlineVariant,
+      itemCount: count,
+      separatorBuilder: (_, _) => _rowDivider(colors),
+      itemBuilder: itemBuilder,
+    );
+  }
+
+  Widget _bookmarkRow(AndroidSavedBookmark item, double indent) {
+    final editing = _editing && _canEdit;
+    void onSelected(_BookmarkAction action) => _bookmarkAction(item, action);
+    return Padding(
+      padding: EdgeInsetsDirectional.only(start: indent),
+      child: Builder(
+        builder: (rowContext) => _siteRow(
+          item.url,
+          item.title,
+          edit: editing ? () => _editBookmark(item) : null,
+          trailing: editing
+              ? _editMenu(folder: false, onSelected: onSelected)
+              : null,
+          onLongPress: _canEdit
+              ? () => _openEditMenu(
+                  rowContext,
+                  folder: false,
+                  onSelected: onSelected,
+                )
+              : null,
+        ),
       ),
-      itemBuilder: (_, index) => Builder(
-        builder: (rowContext) {
-          if (index < folders.length) {
-            final path = folders[index];
-            final name = bookmarkFolderName(path);
-            final count = _library.entries
-                .where((item) => item.folder == path)
-                .length;
-            void onSelected(_BookmarkAction action) =>
-                _folderAction(path, action);
-            return ListTile(
-              leading: CircleAvatar(
-                radius: 20,
-                backgroundColor: colors.primaryContainer,
-                foregroundColor: colors.primary,
-                child: const Icon(Icons.folder_rounded, size: 22),
+    );
+  }
+
+  Widget _content(ColorScheme colors) {
+    final query = _search.text.trim().toLowerCase();
+    bool matches(String title, String url) =>
+        title.toLowerCase().contains(query) ||
+        url.toLowerCase().contains(query);
+    if (_history) {
+      final entries = widget.history.value
+          .where((item) => matches(item.title, item.url))
+          .toList();
+      return _contentList(colors, query, entries.length, (_, index) {
+        final item = entries[index];
+        return _siteRow(
+          item.url,
+          item.title,
+          trailing: widget.onDeleteHistory == null
+              ? null
+              : IconButton(
+                  tooltip: appText('删除此记录'),
+                  icon: const Icon(Icons.delete_outline),
+                  onPressed: _canDeleteHistory
+                      ? () => _deleteHistory(url: item.url)
+                      : null,
+                ),
+        );
+      });
+    }
+
+    final foldersByParent = <String?, List<String>>{};
+    for (final path in _library.folders) {
+      foldersByParent
+          .putIfAbsent(bookmarkFolderParent(path), () => [])
+          .add(path);
+    }
+    final entriesByFolder = <String?, List<AndroidSavedBookmark>>{};
+    for (final entry in _library.entries) {
+      entriesByFolder.putIfAbsent(entry.folder, () => []).add(entry);
+    }
+    final editing = _editing && _canEdit;
+
+    Widget folderRow(String path, int depth) {
+      final indent = 12.0 * depth.clamp(0, 4);
+      final name = bookmarkFolderName(path);
+      final children = foldersByParent[path] ?? const <String>[];
+      final entries = entriesByFolder[path] ?? const <AndroidSavedBookmark>[];
+      void onSelected(_BookmarkAction action) => _folderAction(path, action);
+      return _BookmarkFolderRow(
+        key: ValueKey((path, depth)),
+        initiallyExpanded: _expandedFolders.contains(path),
+        onExpansionChanged: (expanded) {
+          if (expanded) {
+            _expandedFolders.add(path);
+          } else {
+            _expandedFolders.remove(path);
+          }
+        },
+        header: (rowContext, expanded, animation, toggle) {
+          final arrow = RotationTransition(
+            turns: animation.drive(Tween<double>(begin: 0, end: 0.5)),
+            child: const Icon(Icons.expand_more_rounded),
+          );
+          return Padding(
+            padding: EdgeInsetsDirectional.only(start: indent),
+            child: Semantics(
+              expanded: expanded,
+              child: ListTile(
+                leading: CircleAvatar(
+                  radius: 20,
+                  backgroundColor: colors.primaryContainer,
+                  foregroundColor: colors.primary,
+                  child: Icon(
+                    expanded ? Icons.folder_open_rounded : Icons.folder_rounded,
+                    size: 22,
+                  ),
+                ),
+                title: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                subtitle: Text(appText('{0} 个书签', [entries.length])),
+                trailing: editing
+                    ? Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          arrow,
+                          _editMenu(folder: true, onSelected: onSelected),
+                        ],
+                      )
+                    : arrow,
+                onTap: toggle,
+                onLongPress: _canEdit
+                    ? () => _openEditMenu(
+                        rowContext,
+                        folder: true,
+                        onSelected: onSelected,
+                      )
+                    : null,
               ),
-              title: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis),
-              subtitle: Text(appText('{0} 个书签', [count])),
-              trailing: editing
-                  ? _editMenu(folder: true, onSelected: onSelected)
-                  : const Icon(Icons.chevron_right_rounded),
-              onTap: () => setState(() {
-                _folder = path;
-                _search.clear();
-              }),
-              onLongPress: editable
-                  ? () => _openEditMenu(
-                      rowContext,
-                      folder: true,
-                      onSelected: onSelected,
-                    )
-                  : null,
-            );
-          }
-          final item = entries[index - folders.length];
-          if (_history) {
-            return _siteRow(
-              item.url,
-              item.title,
-              trailing: widget.onDeleteHistory == null
-                  ? null
-                  : IconButton(
-                      tooltip: appText('删除此记录'),
-                      icon: const Icon(Icons.delete_outline),
-                      onPressed: _canDeleteHistory
-                          ? () => _deleteHistory(url: item.url)
-                          : null,
-                    ),
-            );
-          }
-          void onSelected(_BookmarkAction action) =>
-              _bookmarkAction(item, action);
-          return _siteRow(
-            item.url,
-            item.title,
-            edit: editing ? () => _editBookmark(item) : null,
-            trailing: editing
-                ? _editMenu(folder: false, onSelected: onSelected)
-                : null,
-            onLongPress: editable
-                ? () => _openEditMenu(
-                    rowContext,
-                    folder: false,
-                    onSelected: onSelected,
-                  )
-                : null,
+            ),
           );
         },
-      ),
+        body: (_) {
+          final childIndent = 12.0 * (depth + 1).clamp(0, 4);
+          if (children.isEmpty && entries.isEmpty) {
+            return Padding(
+              padding: EdgeInsetsDirectional.fromSTEB(70 + indent, 4, 16, 12),
+              child: Text(
+                appText('暂无书签'),
+                style: TextStyle(color: colors.onSurfaceVariant),
+              ),
+            );
+          }
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (final child in children) ...[
+                _rowDivider(colors, indent: childIndent),
+                folderRow(child, depth + 1),
+              ],
+              for (final item in entries) ...[
+                _rowDivider(colors, indent: childIndent),
+                _bookmarkRow(item, childIndent),
+              ],
+            ],
+          );
+        },
+      );
+    }
+
+    final folders = query.isEmpty
+        ? foldersByParent[null] ?? const <String>[]
+        : _library.folders
+              .where(
+                (path) =>
+                    bookmarkFolderName(path).toLowerCase().contains(query),
+              )
+              .toList();
+    final entries = query.isEmpty
+        ? entriesByFolder[null] ?? const <AndroidSavedBookmark>[]
+        : _library.entries
+              .where((item) => matches(item.title, item.url))
+              .toList();
+    return _contentList(
+      colors,
+      query,
+      folders.length + entries.length,
+      (_, index) => index < folders.length
+          ? folderRow(folders[index], 0)
+          : _bookmarkRow(entries[index - folders.length], 0),
     );
   }
 
@@ -755,7 +845,10 @@ class _BrowserLibraryPageState extends State<BrowserLibraryPage> {
                 )
               : Row(
                   children: [
-                    action(appText('新建文件夹'), _canEdit ? _editFolder : null),
+                    action(
+                      appText('新建文件夹'),
+                      _canEdit ? () => _editFolder(null) : null,
+                    ),
                     action(
                       sync?.busy == true ? appText('同步中…') : appText('立即同步'),
                       sync == null || sync.busy ? null : _syncNow,
@@ -782,7 +875,7 @@ class _BrowserLibraryPageState extends State<BrowserLibraryPage> {
     final colors = Theme.of(context).colorScheme;
     final saved = _library.entries.any((item) => item.url == widget.currentUrl);
     return PopScope<String>(
-      canPop: !_editing && (_history || _folder == null),
+      canPop: !_editing,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) _back();
       },
@@ -873,22 +966,6 @@ class _BrowserLibraryPageState extends State<BrowserLibraryPage> {
                     onChanged: (_) => setState(() {}),
                   ),
                 ),
-                if (!_history && _folder != null)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(24, 4, 24, 8),
-                    child: Align(
-                      alignment: Alignment.centerLeft,
-                      child: Text(
-                        _folder!,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: colors.primary,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  ),
                 Expanded(child: _content(colors)),
               ],
             ),
@@ -898,6 +975,72 @@ class _BrowserLibraryPageState extends State<BrowserLibraryPage> {
       ),
     );
   }
+}
+
+class _BookmarkFolderRow extends StatefulWidget {
+  const _BookmarkFolderRow({
+    super.key,
+    required this.initiallyExpanded,
+    required this.onExpansionChanged,
+    required this.header,
+    required this.body,
+  });
+
+  final bool initiallyExpanded;
+  final ValueChanged<bool> onExpansionChanged;
+  final Widget Function(
+    BuildContext context,
+    bool expanded,
+    Animation<double> animation,
+    VoidCallback toggle,
+  )
+  header;
+  final WidgetBuilder body;
+
+  @override
+  State<_BookmarkFolderRow> createState() => _BookmarkFolderRowState();
+}
+
+class _BookmarkFolderRowState extends State<_BookmarkFolderRow> {
+  final _controller = ExpansibleController();
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.initiallyExpanded) _controller.expand();
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _toggle() {
+    final expanded = !_controller.isExpanded;
+    widget.onExpansionChanged(expanded);
+    if (expanded) {
+      _controller.expand();
+    } else {
+      _controller.collapse();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Expansible(
+    controller: _controller,
+    maintainState: false,
+    duration: const Duration(milliseconds: 240),
+    curve: Curves.easeInOut,
+    headerBuilder: (_, animation) => Builder(
+      builder: (context) =>
+          widget.header(context, _controller.isExpanded, animation, _toggle),
+    ),
+    bodyBuilder: (_, _) => IgnorePointer(
+      ignoring: !_controller.isExpanded,
+      child: Builder(builder: widget.body),
+    ),
+  );
 }
 
 class _BookmarkFolderPicker extends StatefulWidget {

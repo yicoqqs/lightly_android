@@ -1181,7 +1181,7 @@ void main() {
     },
   );
 
-  testWidgets('bookmark library searches stored pages and opens folders', (
+  testWidgets('bookmark library searches pages and animates inline folders', (
     tester,
   ) async {
     final directory = Directory.systemTemp.createTempSync('lightly-library-');
@@ -1190,12 +1190,13 @@ void main() {
     final file = File('${directory.path}/bookmarks.json');
     file.writeAsStringSync(jsonEncode({'https://example.com/': '示例网页'}));
     final folder = profile.createFolder('资料', null);
+    final child = profile.createFolder('参考', folder);
     profile.toggleBookmark('https://example.org/', '参考网页');
     profile.updateBookmark(
       'https://example.org/',
       '参考网页',
       'https://example.org/',
-      folder,
+      child,
     );
 
     await tester.pumpWidget(
@@ -1209,21 +1210,68 @@ void main() {
     );
     await tester.pumpAndSettle();
     await _openHomeMenuAction(tester, '书签管理');
-    expect(find.text('示例网页'), findsOneWidget);
-    expect(find.text('1 个书签'), findsOneWidget);
-    expect(find.text('参考网页'), findsNothing);
+    final rootBookmark = find.text('示例网页');
+    final folderRow = find.text('资料');
+    final childRow = find.text('参考');
+    final childBookmark = find.text('参考网页');
+    expect(rootBookmark, findsOneWidget);
+    expect(childRow, findsNothing);
+    expect(childBookmark, findsNothing);
     await tester.enterText(find.byType(TextField), 'example.org');
     await tester.pumpAndSettle();
-    expect(find.text('参考网页'), findsOneWidget);
-    expect(find.text('示例网页'), findsNothing);
+    expect(childBookmark, findsOneWidget);
+    expect(rootBookmark, findsNothing);
     await tester.tap(find.byTooltip('清除搜索'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('资料'));
+    final collapsedY = tester.getTopLeft(rootBookmark).dy;
+    await tester.tap(folderRow);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    final openingY = tester.getTopLeft(rootBookmark).dy;
     await tester.pumpAndSettle();
-    expect(find.text('参考网页'), findsOneWidget);
+    final expandedY = tester.getTopLeft(rootBookmark).dy;
+    expect(openingY, greaterThan(collapsedY));
+    expect(openingY, lessThan(expandedY));
+    expect(
+      tester.getTopLeft(childRow).dx,
+      greaterThan(tester.getTopLeft(folderRow).dx),
+    );
+    expect(childBookmark, findsNothing);
+    await tester.tap(childRow);
+    await tester.pumpAndSettle();
+    expect(childBookmark.hitTestable(), findsOneWidget);
+    expect(rootBookmark.hitTestable(), findsOneWidget);
+
+    await tester.tap(folderRow);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(tester.getTopLeft(rootBookmark).dy, greaterThan(collapsedY));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(rootBookmark).dy, collapsedY);
+    expect(childRow, findsNothing);
+    expect(childBookmark, findsNothing);
+    await tester.enterText(find.byType(TextField), '资');
+    await tester.pumpAndSettle();
+    await tester.tap(folderRow);
+    await tester.pumpAndSettle();
+    expect(childBookmark.hitTestable(), findsOneWidget);
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller!.text,
+      '资',
+    );
+    await tester.tap(find.byTooltip('清除搜索'));
+    await tester.pumpAndSettle();
+    expect(rootBookmark.hitTestable(), findsOneWidget);
+
     await tester.tap(find.text('历史'));
     await tester.pumpAndSettle();
     expect(find.text('暂无浏览历史'), findsOneWidget);
+    await tester.tap(find.text('书签'));
+    await tester.pumpAndSettle();
+    expect(childBookmark.hitTestable(), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('搜索书签'), findsNothing);
 
     final renamed = profile.renameFolder(folder, '项目');
     expect(
@@ -1232,7 +1280,7 @@ void main() {
           .entries
           .singleWhere((page) => page.url == 'https://example.org/')
           .folder,
-      renamed,
+      '$renamed ／ 参考',
     );
     profile.deleteFolder(renamed);
     expect(profile.readLibrary().entries.map((page) => page.folder), [
@@ -1338,7 +1386,7 @@ void main() {
         find.descendant(of: row, matching: find.byTooltip('书签操作')),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.text(action));
+      await tester.tap(find.text(action).last);
       await tester.pumpAndSettle();
     }
 
@@ -1409,6 +1457,17 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('参考'));
     await tester.pumpAndSettle();
+    await openMenu('参考', '重命名');
+    await tester.enterText(find.byType(TextFormField), '新参考');
+    await tester.tap(inDialog('保存'));
+    await tester.pumpAndSettle();
+    expect(find.text('新名称').hitTestable(), findsOneWidget);
+    await openMenu('新参考', '新建文件夹');
+    await tester.enterText(find.byType(TextFormField), '子目录');
+    await tester.tap(inDialog('保存'));
+    await tester.pumpAndSettle();
+    expect(find.text('子目录').hitTestable(), findsOneWidget);
+    expect(profile.readLibrary().folders, contains('留档 ／ 工作 ／ 新参考 ／ 子目录'));
     await openMenu('新名称', '移动到…');
     await tester.tap(inDialog('书签顶层'));
     await tester.pump();
