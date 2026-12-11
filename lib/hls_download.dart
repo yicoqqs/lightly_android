@@ -13,6 +13,7 @@ import 'dash_manifest.dart';
 import 'download_rate.dart';
 import 'video_http.dart';
 import 'app_language.dart';
+import 'bounded_response.dart';
 
 typedef _HlsRange = ({int start, int end});
 typedef _HlsSegment = ({
@@ -1863,16 +1864,12 @@ Future<HlsPlaylist> _readHlsPlaylist(
   return _parseHlsPlaylist(lines, playlistUrl);
 }
 
-Future<String> _manifestText(HttpClientResponse response) async {
-  final bytes = <int>[];
-  await for (final chunk in response.timeout(const Duration(seconds: 30))) {
-    if (bytes.length + chunk.length > 1024 * 1024) {
-      throw FormatException(appText('播放列表过大'));
-    }
-    bytes.addAll(chunk);
-  }
-  return utf8.decode(bytes);
-}
+Future<String> _manifestText(HttpClientResponse response) => readBoundedUtf8(
+  response,
+  maxBytes: 1024 * 1024,
+  timeout: const Duration(seconds: 30),
+  limitError: () => FormatException(appText('播放列表过大')),
+);
 
 HlsPlaylist _parseHlsPlaylist(List<String> lines, Uri playlistUrl) {
   final audioGroups = <String, ({int priority, Uri? url})>{};

@@ -19,6 +19,7 @@ import 'live_tv_playlist.dart';
 import 'quark_session_sync.dart';
 import 'random_id.dart';
 import 'app_language.dart';
+import 'bounded_response.dart';
 
 export 'browser_sync_merge.dart';
 export 'browser_sync_conflicts.dart' show SyncConflictItem, SyncConflictOption;
@@ -229,14 +230,13 @@ class GistSyncApi {
           retryAfter: retryAfter,
         );
       }
-      var size = 0;
-      final bytes = <int>[];
-      await for (final chunk in response.timeout(const Duration(seconds: 15))) {
-        size += chunk.length;
-        if (size > 8 * 1024 * 1024) throw SyncFailure(appText('同步内容超过 8 MB'));
-        bytes.addAll(chunk);
-      }
-      return Map<String, dynamic>.from(jsonDecode(utf8.decode(bytes)) as Map);
+      final body = await readBoundedUtf8(
+        response,
+        maxBytes: 8 * 1024 * 1024,
+        timeout: const Duration(seconds: 15),
+        limitError: () => SyncFailure(appText('同步内容超过 8 MB')),
+      );
+      return Map<String, dynamic>.from(jsonDecode(body) as Map);
     } on SocketException {
       throw SyncFailure(appText('无法连接同步服务，请检查网络'));
     } on TimeoutException {

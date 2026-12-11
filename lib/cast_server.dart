@@ -10,6 +10,7 @@ import 'hls_download.dart';
 import 'live_cast_transcoder.dart';
 import 'video_http.dart';
 import 'app_language.dart';
+import 'bounded_response.dart';
 
 typedef _HlsCastClip = ({
   String manifest,
@@ -750,16 +751,13 @@ class CastServer {
     ),
   );
 
-  static Future<String> _readPlaylist(Stream<List<int>> source) async {
-    final bytes = <int>[];
-    await for (final chunk in source.timeout(const Duration(seconds: 15))) {
-      if (bytes.length + chunk.length > 1024 * 1024) {
-        throw FormatException(appText('播放列表过大'));
-      }
-      bytes.addAll(chunk);
-    }
-    return utf8.decode(bytes);
-  }
+  static Future<String> _readPlaylist(Stream<List<int>> source) =>
+      readBoundedUtf8(
+        source,
+        maxBytes: 1024 * 1024,
+        timeout: const Duration(seconds: 15),
+        limitError: () => FormatException(appText('播放列表过大')),
+      );
 
   static Future<void> _sendPlaylist(HttpRequest request, String source) async {
     final body = utf8.encode(source);
