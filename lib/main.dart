@@ -11,13 +11,13 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 
 import 'android_browser_home.dart';
 import 'android_storage.dart';
+import 'android_video_playback.dart';
 import 'bilibili_video.dart';
 import 'bilibili_video_dialog.dart';
 import 'bt_file_dialog.dart';
 import 'browser_navigation.dart';
 import 'browser_profile_reset.dart';
 import 'cast_dialog.dart';
-import 'cast_server.dart';
 import 'cloud_session_page.dart';
 import 'cloud_share.dart';
 import 'native_cloud_share.dart';
@@ -29,6 +29,7 @@ import 'download_link_history.dart';
 import 'download_link_history_page.dart';
 import 'download_rate.dart';
 import 'download_settings.dart';
+import 'download_settings_panel.dart';
 import 'douyin_video.dart';
 import 'douyin_video_dialog.dart';
 import 'file_action_menu.dart';
@@ -3029,28 +3030,7 @@ class _DownloadHomeState extends State<DownloadHome> {
   }) async {
     int? playlistId;
     final initialMedia = media;
-    final localServers = <String, CastServer>{};
-    Future<String?> playbackUrl(String path) async {
-      final file = File(path);
-      if (!file.isAbsolute || !file.path.toLowerCase().endsWith('.m3u8')) {
-        return null;
-      }
-      if (localServers[path] case final existing?) return existing.playUrl;
-      if (await OfflineHlsVideo.open(file) == null) {
-        throw PlatformException(
-          code: 'file_unavailable',
-          message: appText('找不到本地播放清单或视频分片'),
-        );
-      }
-      final server = await CastServer.start(
-        media: path,
-        page: '',
-        title: file.uri.pathSegments.last,
-        host: '127.0.0.1',
-      );
-      localServers[path] = server;
-      return server.playUrl;
-    }
+    final player = AndroidVideoPlayback();
 
     var playing = true;
     try {
@@ -3061,26 +3041,18 @@ class _DownloadHomeState extends State<DownloadHome> {
           playlistId = _nextVideoPlaylist++;
           _videoPlaylists[playlistId] = _newVideoPlaylist(
             documents: documents,
-            playbackUrl: playbackUrl,
+            playbackUrl: player.playbackUrl,
           );
         }
-        final url = await playbackUrl(media);
-        final playlistDirectory =
-            url != null && playlistId != null && documents == null
-            ? await VideoPlaylist.directoryFor(File(media))
-            : null;
-        if (!canContinue()) break;
-        final playback = await androidDownloads
-            .invokeMapMethod<String, Object>('playMedia', {
-              'source': media,
-              if (url != null) 'playbackUrl': url,
-              'title': title,
-              'positionMs': position,
-              'playing': playing,
-              if (playlistId != null) 'playlistId': playlistId,
-              if (playlistDirectory != null)
-                'playlistDirectory': playlistDirectory.path,
-            });
+        final playback = await player.open(
+          media: media,
+          title: title,
+          position: position,
+          playing: playing,
+          playlistId: playlistId,
+          hasDocumentPlaylist: documents != null,
+          canContinue: canContinue,
+        );
         if (playback == null || !canContinue()) break;
         final source = playback['source'];
         if (playlistId != null && source is String) {
@@ -3144,7 +3116,7 @@ class _DownloadHomeState extends State<DownloadHome> {
       return null;
     } finally {
       if (playlistId != null) _videoPlaylists.remove(playlistId);
-      await Future.wait(localServers.values.map((server) => server.close()));
+      await player.close();
     }
   }
 
@@ -3431,240 +3403,25 @@ class _DownloadHomeState extends State<DownloadHome> {
     );
   }
 
-  Future<int?> _chooseDownloadCount(String title, int value, List<int> choices) =>
-      showModalBottomSheet<int>(
-        context: context,
-        showDragHandle: true,
-        isScrollControlled: true,
-        useSafeArea: true,
-        builder: (sheet) => FractionallySizedBox(
-          heightFactor: .66,
-          child: Column(
-            children: [
-              Padding(
-                padding: const EdgeInsets.only(bottom: 10),
-                child: Text(
-                  title,
-                  style: Theme.of(sheet).textTheme.titleMedium,
-                ),
-              ),
-              Expanded(
-                child: ListView.builder(
-                  itemCount: choices.length,
-                  itemBuilder: (context, index) {
-                    final count = choices[index];
-                    return ListTile(
-                      title: Text(count.toString()),
-                      selected: count == value,
-                      trailing: count == value
-                          ? const Icon(Icons.check_rounded)
-                          : null,
-                      onTap: () => Navigator.pop(sheet, count),
-                    );
-                  },
-                ),
-              ),
-            ],
-          ),
-        ),
-      );
-
-  Future<void> _editHttpLimit() async {
-    var input = settings.httpLimitKiB.toString();
-    String? error;
-    final limit = await showDialog<int>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (context, update) => AlertDialog(
-          title: Text(appText('全局 HTTP 限速')),
-          content: TextFormField(
-            initialValue: input,
-            keyboardType: TextInputType.number,
-            inputFormatters: [
-              FilteringTextInputFormatter.digitsOnly,
-              LengthLimitingTextInputFormatter(7),
-            ],
-            onChanged: (value) => input = value,
-            decoration: InputDecoration(
-              suffixText: 'KiB/s',
-              helperText: appText('所有 HTTP 任务共享，0 表示不限速'),
-              helperMaxLines: 2,
-              errorText: error,
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: Text(appText('取消')),
-            ),
-            FilledButton(
-              onPressed: () {
-                final value = int.tryParse(input);
-                if (value != null && value >= 0 && value <= 1048576) {
-                  Navigator.pop(dialogContext, value);
-                } else {
-                  update(() => error = appText('请输入 0 到 1048576 之间的整数'));
-                }
-              },
-              child: Text(appText('保存')),
-            ),
-          ],
-        ),
+  Widget buildSettingsPanel() => DownloadSettingsPanel(
+    settings: settings,
+    saving: _savingDownloadSettings,
+    directoryLabel: _displayDownloadDirectory,
+    showPublicFolderOption:
+        AndroidStorage.publicDownloads != null &&
+        AndroidStorage.directPublicDownloads == null,
+    onOpenDirectory: _showDownloadDirectory,
+    onOpenCloudSessions: () => Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => CloudSessionPage(quark: QuarkLoginPlatform(engine)),
       ),
-    );
-    if (mounted && limit != null) {
-      await _saveDownloadSettings(settings.copyWith(httpLimitKiB: limit));
-    }
-  }
-
-  Widget buildSettingsPanel() {
-    final colors = Theme.of(context).colorScheme;
-    Widget separator() => Divider(height: 1, color: colors.outlineVariant);
-    Widget option(
-      String label,
-      String value,
-      VoidCallback onTap, {
-      String? detail,
-    }) => ListTile(
-      minVerticalPadding: 16,
-      title: Text(label),
-      subtitle: detail == null ? null : Text(detail),
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(value, style: TextStyle(color: colors.onSurfaceVariant)),
-          const SizedBox(width: 8),
-          const Icon(Icons.chevron_right_rounded),
-        ],
-      ),
-      onTap: _savingDownloadSettings ? null : onTap,
-    );
-    Widget toggle(
-      String label,
-      bool value,
-      ValueChanged<bool> onChanged, {
-      String? detail,
-    }) => SwitchListTile(
-      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-      title: Text(label),
-      subtitle: detail == null ? null : Text(detail),
-      value: value,
-      onChanged: _savingDownloadSettings ? null : onChanged,
-    );
-
-    return ListView(
-      padding: const EdgeInsets.only(bottom: 24),
-      children: [
-        ListTile(
-          minVerticalPadding: 16,
-          title: Text(appText('网盘登录会话')),
-          subtitle: Text(appText('管理夸克和 UC 网盘的登录会话')),
-          trailing: const Icon(Icons.chevron_right_rounded),
-          onTap: () => Navigator.of(context).push<void>(
-            MaterialPageRoute(
-              builder: (_) =>
-                  CloudSessionPage(quark: QuarkLoginPlatform(engine)),
-            ),
-          ),
-        ),
-        separator(),
-        ListTile(
-          minVerticalPadding: 16,
-          title: Text(appText('下载目录')),
-          subtitle: Text(
-            _displayDownloadDirectory,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-          ),
-          trailing: const Icon(Icons.chevron_right_rounded),
-          onTap: _showDownloadDirectory,
-        ),
-        separator(),
-        if (AndroidStorage.publicDownloads != null &&
-            AndroidStorage.directPublicDownloads == null) ...[
-          toggle(
-            settings.folder.treeUri == null
-                ? appText('保存到手机 Download')
-                : appText('保存到所选手机文件夹'),
-            settings.saveToPublicDownloads,
-            (value) => _saveDownloadSettings(
-              settings.copyWith(
-                saveToPublicDownloads: value,
-                folder: const DownloadFolder(),
-              ),
-            ),
-            detail: appText('新下载完成后可在系统文件管理器中查看'),
-          ),
-          separator(),
-        ],
-        toggle(
-          appText('仅 Wi-Fi 下载'),
-          settings.wifiOnly,
-          (value) => _saveDownloadSettings(settings.copyWith(wifiOnly: value)),
-        ),
-        separator(),
-        option(appText('下载线程数'), settings.connections.toString(), () async {
-          final count = await _chooseDownloadCount(
-            appText('下载线程数'),
-            settings.connections,
-            DownloadSettings.connectionChoices(settings.connections),
-          );
-          if (mounted && count != null) {
-            await _saveDownloadSettings(settings.copyWith(connections: count));
-          }
-        }),
-        separator(),
-        toggle(
-          appText('下载完成提示'),
-          settings.notifyOnCompletion,
-          (value) => _saveDownloadSettings(
-            settings.copyWith(notifyOnCompletion: value),
-          ),
-        ),
-        separator(),
-        ExpansionTile(
-          title: Text(appText('高级下载设置')),
-          shape: const Border(),
-          collapsedShape: const Border(),
-          children: [
-            option(
-              appText('全局 HTTP 限速'),
-              settings.httpLimitKiB == 0
-                  ? appText('不限速')
-                  : '${settings.httpLimitKiB} KiB/s',
-              _editHttpLimit,
-            ),
-            option(
-              appText('最大同时下载任务数'),
-              settings.taskLimit.toString(),
-              () async {
-                final count = await _chooseDownloadCount(
-                  appText('最大同时下载任务数'),
-                  settings.taskLimit,
-                  List.generate(DownloadSettings.maxTaskLimit, (index) => index + 1),
-                );
-                if (mounted && count != null) {
-                  await _saveDownloadSettings(
-                    settings.copyWith(taskLimit: count),
-                  );
-                }
-              },
-              detail: appText('普通下载和分片视频队列各自使用此上限'),
-            ),
-          ],
-        ),
-        if (appVersion case final version?) ...[
-          separator(),
-          ListTile(title: Text(appText('版本')), subtitle: Text(version)),
-        ],
-        if (settingsError case final message?)
-          Padding(
-            padding: const EdgeInsets.all(16),
-            child: Text(message, style: TextStyle(color: colors.error)),
-          ),
-      ],
-    );
-  }
+    ),
+    onUpdate: (update) async {
+      if (mounted) await _saveDownloadSettings(update(settings));
+    },
+    appVersion: appVersion,
+    errorMessage: settingsError,
+  );
 
   Future<void> pickTorrent() async {
     if (!await _requireDownloadNetwork() || !mounted) return;
