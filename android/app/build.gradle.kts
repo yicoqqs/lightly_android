@@ -36,6 +36,8 @@ android {
         ndk.abiFilters.add("arm64-v8a")
     }
 
+    buildTypes.getByName("debug").applicationIdSuffix = ".playlisttest"
+
     if (releaseSigning != null) {
         signingConfigs.create("release") {
             storeFile = rootProject.file(requireNotNull(releaseSigning.getProperty("storeFile")))

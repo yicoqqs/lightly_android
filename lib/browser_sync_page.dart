@@ -31,9 +31,11 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
   late final _token = TextEditingController(text: widget.sync.token);
   late final _password = TextEditingController(text: widget.sync.password);
   var _form = GlobalKey<FormState>();
+  final _statusKey = GlobalKey();
   bool _saving = false;
   bool _showKey = false;
   String? _error;
+  String? _connectionFeedback;
   late bool _hydrated = widget.sync.loaded;
   final _selections = <String, String>{};
   int _seenConflictRevision = -1;
@@ -53,6 +55,7 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
       _hydrated = false;
       _form = GlobalKey<FormState>();
       _error = null;
+      _connectionFeedback = null;
     }
     if (_seenConflictRevision != widget.sync.conflictRevision) {
       _seenConflictRevision = widget.sync.conflictRevision;
@@ -77,10 +80,18 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
   }
 
   Future<void> _save({bool run = false}) async {
-    if (!_form.currentState!.validate()) return;
+    final invalidFields = _form.currentState!.validateGranularly();
+    if (invalidFields.isNotEmpty) {
+      await Scrollable.ensureVisible(
+        invalidFields.first.context,
+        duration: const Duration(milliseconds: 200),
+      );
+      return;
+    }
     setState(() {
       _saving = true;
       _error = null;
+      _connectionFeedback = null;
     });
     try {
       await widget.sync.configure(
@@ -90,13 +101,56 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
         newPassword: _password.text,
         newAutomatic: _automatic,
       );
-      if (run && !_automatic) await widget.sync.synchronize();
+      if (run) await widget.sync.synchronize();
     } on SyncFailure catch (error) {
       if (mounted) setState(() => _error = error.message);
     } catch (_) {
       if (mounted) setState(() => _error = appText('无法保存同步配置，请重试'));
     } finally {
-      if (mounted) setState(() => _saving = false);
+      if (mounted) {
+        setState(() => _saving = false);
+        if (run && _error == null) await _revealStatus();
+      }
+    }
+  }
+
+  Future<void> _revealStatus() async {
+    if (_statusKey.currentContext case final statusContext?) {
+      await Scrollable.ensureVisible(
+        statusContext,
+        duration: const Duration(milliseconds: 200),
+      );
+    }
+  }
+
+  Future<void> _checkConnection() async {
+    setState(() {
+      _saving = true;
+      _error = null;
+      _connectionFeedback = null;
+    });
+    try {
+      await widget.sync.checkConnection(
+        newPlatform: _platform,
+        newId: _id.text,
+        newToken: _token.text,
+      );
+      if (mounted) {
+        setState(() {
+          _connectionFeedback = appText('可以读取代码片段，请继续同步以验证写入和密码');
+        });
+      }
+    } on SyncFailure catch (error) {
+      if (mounted) setState(() => _connectionFeedback = error.message);
+    } catch (_) {
+      if (mounted) {
+        setState(() => _connectionFeedback = appText('无法检查同步连接，请重试'));
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _saving = false);
+        await _revealStatus();
+      }
     }
   }
 
@@ -215,6 +269,11 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
               constraints: const BoxConstraints(maxWidth: 760),
               child: Form(
                 key: _form,
+                onChanged: () {
+                  if (_connectionFeedback != null) {
+                    setState(() => _connectionFeedback = null);
+                  }
+                },
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
@@ -230,6 +289,54 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
                       style: theme.textTheme.bodyMedium,
                     ),
                     const SizedBox(height: 20),
+                    Card(
+                      key: _statusKey,
+                      child: Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Semantics(
+                              liveRegion: true,
+                              child: Text(sync.status),
+                            ),
+                            if (sync.configured)
+                              Text(
+                                sync.platform == 'github'
+                                    ? 'GitHub Gist'
+                                    : appText('Gitee 代码片段'),
+                              ),
+                            if (_connectionFeedback case final feedback?)
+                              Semantics(
+                                liveRegion: true,
+                                child: Text(feedback),
+                              ),
+                            if (sync.lastSync case final time?)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 8),
+                                child: Text(
+                                  appText('上次同步：{0}', [formatSyncTime(time)]),
+                                ),
+                              ),
+                            if (sync.nextSync case final time?)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 8),
+                                child: Text(
+                                  '${sync.backingOff ? appText('下次自动重试') : appText('下次自动同步')}：${formatSyncTime(time)}',
+                                ),
+                              ),
+                            if (sync.autoPaused)
+                              Padding(
+                                padding: EdgeInsets.only(top: 8),
+                                child: Text(
+                                  appText('自动同步已暂停。请处理冲突或检查配置后手动重试。'),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
                     Card(
                       color: Colors.white,
                       child: Padding(
@@ -255,8 +362,10 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
                               ],
                               onChanged: disabled
                                   ? null
-                                  : (value) =>
-                                        setState(() => _platform = value!),
+                                  : (value) => setState(() {
+                                      _platform = value!;
+                                      _connectionFeedback = null;
+                                    }),
                             ),
                             const SizedBox(height: 18),
                             TextFormField(
@@ -364,6 +473,10 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
                                   onPressed: disabled ? null : _save,
                                   child: Text(appText('保存配置')),
                                 ),
+                                OutlinedButton(
+                                  onPressed: disabled ? null : _checkConnection,
+                                  child: Text(appText('检查连接')),
+                                ),
                                 OutlinedButton.icon(
                                   onPressed: disabled ? null : _disconnect,
                                   style: OutlinedButton.styleFrom(
@@ -404,39 +517,14 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
                       ),
                     ),
                     const SizedBox(height: 16),
-                    Card(
-                      color: Colors.white,
-                      child: Padding(
-                        padding: const EdgeInsets.all(20),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Semantics(
-                              liveRegion: true,
-                              child: Text(sync.status),
-                            ),
-                            if (sync.lastSync case final time?)
-                              Padding(
-                                padding: const EdgeInsets.only(top: 8),
-                                child: Text(
-                                  appText('上次同步：{0}', [formatSyncTime(time)]),
-                                ),
-                              ),
-                            if (sync.nextSync case final time?)
-                              Padding(
-                                padding: const EdgeInsets.only(top: 8),
-                                child: Text(
-                                  '${sync.backingOff ? appText('下次自动重试') : appText('下次自动同步')}：${formatSyncTime(time)}',
-                                ),
-                              ),
-                            if (sync.autoPaused)
-                              Padding(
-                                padding: EdgeInsets.only(top: 8),
-                                child: Text(
-                                  appText('自动同步已暂停。请处理冲突或检查配置后手动重试。'),
-                                ),
-                              ),
-                            if (sync.conflicts.isNotEmpty) ...[
+                    if (sync.conflicts.isNotEmpty)
+                      Card(
+                        color: Colors.white,
+                        child: Padding(
+                          padding: const EdgeInsets.all(20),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
                               const SizedBox(height: 12),
                               Text(
                                 appText(
@@ -537,10 +625,9 @@ class _BrowserSyncPageState extends State<BrowserSyncPage> {
                                   ],
                                 ),
                             ],
-                          ],
+                          ),
                         ),
                       ),
-                    ),
                   ],
                 ),
               ),

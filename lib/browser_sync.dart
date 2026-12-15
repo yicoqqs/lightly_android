@@ -221,7 +221,10 @@ class GistSyncApi {
           limited
               ? appText('请求过于频繁，将稍后重试')
               : switch (response.statusCode) {
-                  401 || 403 => appText('Key 无效或没有读写代码片段的权限'),
+                  401 => appText('同步服务拒绝了访问 Key，请核对服务平台并重新粘贴有效的 Key'),
+                  403 when method == 'GET' =>
+                    appText('访问 Key 没有读取此代码片段的权限'),
+                  403 => appText('访问 Key 没有写入此代码片段的权限'),
                   404 => appText('找不到代码片段，请检查平台、ID 和访问权限'),
                   429 => appText('请求过于频繁，请稍后重试'),
                   _ => appText('服务返回错误（{0}）', [response.statusCode]),
@@ -473,6 +476,21 @@ class BrowserSync extends ChangeNotifier {
     }
     await synchronize(automaticRun: true);
     return _lastAttempt;
+  }
+
+  Future<void> checkConnection({
+    required String newPlatform,
+    required String newId,
+    required String newToken,
+  }) async {
+    final id = newId.trim();
+    final key = newToken.trim();
+    if (!['github', 'gitee'].contains(newPlatform) ||
+        !RegExp(r'^[a-zA-Z0-9_-]{1,128}$').hasMatch(id) ||
+        key.isEmpty) {
+      throw SyncFailure(appText('请填写有效的代码片段 ID 和访问 Key'));
+    }
+    await _apiFactory(newPlatform, key, id).request('GET');
   }
 
   Future<void> configure({

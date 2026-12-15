@@ -222,6 +222,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text(version), findsOneWidget);
+      expect(find.text('测试版'), findsOneWidget);
       final search = find.byType(TextField);
       await tester.enterText(search, version);
       await tester.pumpAndSettle();

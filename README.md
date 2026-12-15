@@ -28,8 +28,11 @@ Windows 构建需 Flutter、JDK 17、Android SDK 36、NDK 28.2.13676358、CMake 
 
 # 配置发布签名后生成 ARM64 Android App Bundle
 .\scripts\build.ps1 -Release
+
+# 生成并验签 ARM64 正式 APK
+.\scripts\build.ps1 -ReleaseApk
 ```
 
-发布签名配置按 `android/key.properties.example` 在本机填写 `android/key.properties`。`storeFile` 可用绝对路径或相对于 `android` 目录的路径。版本名称和版本号统一在 `pubspec.yaml` 更新。调试 APK 可用于覆盖安装本项目以往的调试版本，正式分发使用发布密钥签名的产物。
+发布签名配置按 `android/key.properties.example` 在本机填写 `android/key.properties`。`storeFile` 可用绝对路径或相对于 `android` 目录的路径，建议用正斜杠，例如 `C:/keys/lightly-release.p12`。版本名称和版本号统一在 `pubspec.yaml` 更新。调试 APK 的包名为 `io.lightlyapp.browser.playlisttest`，中文桌面名称为「轻（测试版）」，可与正式版同时安装。`-ReleaseApk` 会核对包名、版本、架构及 Lightly Android 正式证书，并验证 APK 含有 Rust 下载引擎、FFmpeg 二进制及其许可证。
 
 运行 `flutter test` 可验证页面、下载设置、网盘解析和同步。同步文件兼容性见 [同步协议](docs/sync-protocol.md)。

@@ -8,6 +8,7 @@ import 'package:lightly_android/android_browser_home.dart';
 import 'package:lightly_android/android_storage.dart';
 import 'package:lightly_android/download_engine.dart';
 import 'package:lightly_android/download_settings.dart';
+import 'package:lightly_android/download_settings_panel.dart';
 import 'package:lightly_android/file_action_menu.dart';
 import 'package:lightly_android/main.dart';
 import 'package:lightly_android/quick_transfer_page.dart';
@@ -81,6 +82,26 @@ class _PageEngine extends DownloadEngine {
 }
 
 class _PageHttpOverrides extends HttpOverrides {}
+
+class _GatedSettingsEngine extends _PageEngine {
+  final taskLimitStarted = Completer<void>();
+  final releaseTaskLimit = Completer<void>();
+  int? configuredHttpLimit;
+
+  @override
+  Future<void> setDownloadTaskLimit(int value) async {
+    if (value == 5 && !taskLimitStarted.isCompleted) {
+      taskLimitStarted.complete();
+      await releaseTaskLimit.future;
+    }
+    await super.setDownloadTaskLimit(value);
+  }
+
+  @override
+  Future<void> setHttpDownloadLimit(int value) async {
+    configuredHttpLimit = value;
+  }
+}
 
 class _BatchRemoveEngine extends _PageEngine {
   final waitingRemovals = <String, Completer<void>>{};
@@ -221,6 +242,77 @@ Future<void> _openTaskMenu(WidgetTester tester, Finder menu) async {
 }
 
 void main() {
+  testWidgets('local settings edits preserve a sync write during an engine update', (
+    tester,
+  ) async {
+    final directory = Directory.systemTemp.createTempSync('download-sync-race-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final file = File.fromUri(directory.uri.resolve('settings.json'));
+    final store = DownloadSettingsStore(file);
+    final engine = _GatedSettingsEngine();
+    store.save(DownloadSettings(directory: directory.path, connections: 8));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: DownloadHome(
+          downloadEngine: engine,
+          historyStore: TaskHistoryStore.memory(),
+          settingsStore: store,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('下载设置'));
+    await tester.pumpAndSettle();
+    final panel = tester.widget<DownloadSettingsPanel>(
+      find.byType(DownloadSettingsPanel),
+    );
+    final pending = panel.onUpdate((settings) => settings.copyWith(taskLimit: 5));
+    await engine.taskLimitStarted.future;
+    final syncStore = DownloadSettingsStore(file);
+    syncStore.save(syncStore.load().copyWith(connections: 16, httpLimitKiB: 128));
+    engine.releaseTaskLimit.complete();
+    await pending;
+    await tester.pumpAndSettle();
+    final saved = store.load();
+    expect(saved.taskLimit, 5);
+    expect(saved.connections, 16);
+    expect(saved.httpLimitKiB, 128);
+    expect(engine.configuredTaskLimit, 5);
+    expect(engine.configuredHttpLimit, 128);
+    expect(find.text('16'), findsOneWidget);
+  });
+
+  testWidgets('download empty states offer adding links and clearing search', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: DownloadHome(
+          downloadEngine: _PageEngine(),
+          historyStore: TaskHistoryStore.memory(),
+          settingsStore: DownloadSettingsStore.memory(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('暂无下载任务'), findsOneWidget);
+    await tester.tap(find.widgetWithText(FilledButton, '添加下载链接'));
+    await tester.pumpAndSettle();
+    expect(find.byType(Dialog), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('搜索下载任务'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'missing');
+    await tester.pumpAndSettle();
+    expect(find.text('没有匹配的下载任务'), findsOneWidget);
+    await tester.tap(find.text('清除搜索和筛选'));
+    await tester.pumpAndSettle();
+    expect(find.text('missing'), findsNothing);
+    expect(find.text('暂无下载任务'), findsOneWidget);
+  });
+
   testWidgets(
     'download history replays successful input and keeps tasks on clear',
     (tester) async {

@@ -703,6 +703,10 @@ class DownloadHome extends StatefulWidget {
 
 enum _DownloadPage { tasks, settings }
 
+class _DownloadSettingsChanged implements Exception {
+  const _DownloadSettingsChanged();
+}
+
 class _HlsDownloadJob {
   final transfer = HlsTransfer();
   Future<void>? running;
@@ -1603,47 +1607,86 @@ class _DownloadHomeState extends State<DownloadHome> {
       return;
     }
     final updated = DownloadSettings.defaults();
+    _downloadSettingsResetRevision++;
     setState(() {
       settings = updated;
       settingsError = null;
     });
-    _startQueuedHlsDownloads();
     unawaited(
-      engine.resetConfiguredLimits().catchError((Object _) {
-        if (mounted)
-          setState(() => settingsError = appText('设置已恢复默认，下载引擎限制将在下次启动时重置'));
+      _queueDownloadSettingsUpdate(() async {
+        try {
+          await engine.resetConfiguredLimits();
+          if (mounted) _startQueuedHlsDownloads();
+        } catch (_) {
+          if (mounted) {
+            setState(() => settingsError = appText('设置已恢复默认，下载引擎限制将在下次启动时重置'));
+          }
+        }
       }),
     );
   }
 
-  Future<void> reloadSyncedSettings() async {
+  Future<void> _downloadSettingsUpdates = Future<void>.value();
+  int _downloadSettingsResetRevision = 0;
+
+  Future<void> _queueDownloadSettingsUpdate(Future<void> Function() update) {
+    final pending = _downloadSettingsUpdates.then((_) => update());
+    _downloadSettingsUpdates = pending.then<void>((_) {}, onError: (Object _) {});
+    return pending;
+  }
+
+  Future<void> _updateEngineSettings(
+    DownloadSettings before,
+    DownloadSettings updated, {
+    void Function()? persist,
+  }) async {
+    var httpAttempted = false;
+    var taskLimitAttempted = false;
+    try {
+      if (before.httpLimitKiB != updated.httpLimitKiB) {
+        httpAttempted = true;
+        await engine.setHttpDownloadLimit(updated.httpLimitKiB);
+      }
+      if (before.taskLimit != updated.taskLimit) {
+        taskLimitAttempted = true;
+        await engine.setDownloadTaskLimit(updated.taskLimit);
+      }
+      persist?.call();
+    } catch (_) {
+      if (taskLimitAttempted) {
+        try {
+          await engine.setDownloadTaskLimit(before.taskLimit);
+        } catch (_) {
+          // Keep the original failure for the settings page.
+        }
+      }
+      if (httpAttempted) {
+        try {
+          await engine.setHttpDownloadLimit(before.httpLimitKiB);
+        } catch (_) {
+          // Keep the original failure for the settings page.
+        }
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> reloadSyncedSettings() =>
+      _queueDownloadSettingsUpdate(_reloadSyncedSettings);
+
+  Future<void> _reloadSyncedSettings() async {
     if (!mounted) return;
     try {
       final updated = settingsStore.load();
       final before = settings;
-      if (updated.directory == before.directory &&
-          updated.connections == before.connections &&
-          updated.taskLimit == before.taskLimit &&
-          updated.httpLimitKiB == before.httpLimitKiB &&
-          updated.wifiOnly == before.wifiOnly &&
-          updated.saveToPublicDownloads == before.saveToPublicDownloads &&
-          updated.folder.relative == before.folder.relative &&
-          updated.folder.treeUri == before.folder.treeUri &&
-          updated.folder.label == before.folder.label &&
-          updated.notifyOnCompletion == before.notifyOnCompletion) {
-        return;
-      }
+      if (updated.hasSameValues(before)) return;
+      await _updateEngineSettings(before, updated);
+      if (!mounted || !identical(settings, before)) return;
       setState(() {
         settings = updated;
         settingsError = null;
       });
       if (before.taskLimit != updated.taskLimit) _startQueuedHlsDownloads();
-      if (before.httpLimitKiB != updated.httpLimitKiB) {
-        await engine.setHttpDownloadLimit(updated.httpLimitKiB);
-      }
-      if (before.taskLimit != updated.taskLimit) {
-        await engine.setDownloadTaskLimit(updated.taskLimit);
-      }
     } catch (_) {
       if (mounted) {
         setState(() => settingsError = appText('无法应用同步的下载设置，请重新保存设置'));
@@ -3225,7 +3268,7 @@ class _DownloadHomeState extends State<DownloadHome> {
           onBrowseOtherVideos: _browseOtherVideos,
           onVideoFolderChanged: (selection) => unawaited(
             _saveDownloadSettings(
-              settings.copyWith(localVideoFolder: selection),
+              (current) => current.copyWith(localVideoFolder: selection),
             ),
           ),
         ),
@@ -3320,28 +3363,52 @@ class _DownloadHomeState extends State<DownloadHome> {
     }
   }
 
-  Future<void> _saveDownloadSettings(DownloadSettings updated) async {
+  Future<void> _saveDownloadSettings(
+    DownloadSettings Function(DownloadSettings) update,
+  ) {
+    final revision = _downloadSettingsResetRevision;
+    return _queueDownloadSettingsUpdate(() async {
+      if (mounted && revision == _downloadSettingsResetRevision) {
+        await _persistDownloadSettings(update);
+      }
+    });
+  }
+
+  Future<void> _persistDownloadSettings(
+    DownloadSettings Function(DownloadSettings) update,
+  ) async {
+    if (!mounted) return;
     if (_savingDownloadSettings) return;
     final before = settings;
     setState(() => _savingDownloadSettings = true);
     try {
-      if (updated.httpLimitKiB != before.httpLimitKiB) {
-        await engine.setHttpDownloadLimit(updated.httpLimitKiB);
+      for (var attempt = 0; attempt < 3; attempt++) {
+        final stored = settingsStore.readForUpdate(before);
+        final updated = update(stored.settings);
+        try {
+          await _updateEngineSettings(before, updated, persist: () {
+            if (!mounted || !identical(settings, before)) return;
+            if (!settingsStore.saveIfUnchanged(stored, updated)) {
+              throw const _DownloadSettingsChanged();
+            }
+          });
+        } on _DownloadSettingsChanged {
+          if (!mounted || !identical(settings, before)) return;
+          continue;
+        }
+        if (!mounted || !identical(settings, before)) return;
+        setState(() {
+          settings = updated;
+          settingsError = null;
+        });
+        if (before.taskLimit != updated.taskLimit) _startQueuedHlsDownloads();
+        if (updated.notifyOnCompletion && !before.notifyOnCompletion) {
+          unawaited(_requestDownloadNotifications(explicit: true));
+        }
+        if (updated.wifiOnly != before.wifiOnly) unawaited(refresh());
+        return;
       }
-      if (updated.taskLimit != before.taskLimit) {
-        await engine.setDownloadTaskLimit(updated.taskLimit);
-      }
-      if (!mounted || !identical(settings, before)) return;
-      settingsStore.save(updated);
-      setState(() {
-        settings = updated;
-        settingsError = null;
-      });
-      if (before.taskLimit != updated.taskLimit) _startQueuedHlsDownloads();
-      if (updated.notifyOnCompletion && !before.notifyOnCompletion) {
-        unawaited(_requestDownloadNotifications(explicit: true));
-      }
-      if (updated.wifiOnly != before.wifiOnly) unawaited(refresh());
+      throw const _DownloadSettingsChanged();
     } catch (_) {
       if (mounted) setState(() => settingsError = appText('无法保存下载设置，请重试'));
     } finally {
@@ -3396,7 +3463,7 @@ class _DownloadHomeState extends State<DownloadHome> {
         );
     if (!mounted || selection == null) return;
     await _saveDownloadSettings(
-      settings.copyWith(
+      (current) => current.copyWith(
         folder: selection.folder,
         saveToPublicDownloads: selection.publicStorage,
       ),
@@ -3416,9 +3483,7 @@ class _DownloadHomeState extends State<DownloadHome> {
         builder: (_) => CloudSessionPage(quark: QuarkLoginPlatform(engine)),
       ),
     ),
-    onUpdate: (update) async {
-      if (mounted) await _saveDownloadSettings(update(settings));
-    },
+    onUpdate: _saveDownloadSettings,
     appVersion: appVersion,
     errorMessage: settingsError,
   );
@@ -5823,6 +5888,10 @@ class _DownloadHomeState extends State<DownloadHome> {
     batchMode = false;
     batchSelection.clear();
     _showTaskSearch = false;
+    _clearTaskFilters();
+  }
+
+  void _clearTaskFilters() {
     _taskFormat = null;
     _taskSource = null;
     _taskStatus = null;
@@ -6341,6 +6410,17 @@ class _DownloadHomeState extends State<DownloadHome> {
                 filtered ? appText('没有匹配的下载任务') : appText('暂无下载任务'),
                 style: theme.textTheme.titleMedium,
               ),
+              const SizedBox(height: 12),
+              if (filtered)
+                OutlinedButton(
+                  onPressed: () => setState(_clearTaskFilters),
+                  child: Text(appText('清除搜索和筛选')),
+                )
+              else
+                FilledButton(
+                  onPressed: newTask,
+                  child: Text(appText('添加下载链接')),
+                ),
             ],
           ),
         ),

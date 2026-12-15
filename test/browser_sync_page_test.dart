@@ -56,7 +56,117 @@ class _ConflictSync extends BrowserSync {
   }
 }
 
+class _ConnectionProbe extends GistSyncApi {
+  _ConnectionProbe(super.platform, super.token, super.id);
+
+  final methods = <String>[];
+
+  @override
+  Future<Map<String, dynamic>> request(
+    String method, [
+    String? content,
+    String fileName = syncFileName,
+    List<String> deleteFiles = const [],
+  ]) async {
+    methods.add(method);
+    return {'files': {}};
+  }
+}
+
+class _ManualSync extends BrowserSync {
+  _ManualSync(super.directory) {
+    loaded = true;
+    gistId = 'fixture-id';
+    token = 'fixture-key';
+    password = 'fixture-password';
+  }
+
+  final completed = Completer<void>();
+  final attempts = <bool>[];
+
+  @override
+  Future<void> configure({
+    required String newPlatform,
+    required String newId,
+    required String newToken,
+    required String newPassword,
+    required bool newAutomatic,
+  }) async {
+    expect(newAutomatic, isTrue);
+  }
+
+  @override
+  Future<void> synchronize({
+    bool? preferLocal,
+    bool automaticRun = false,
+    Map<String, String>? resolutions,
+  }) async {
+    attempts.add(automaticRun);
+    await completed.future;
+    status = '同步测试已完成';
+    notifyListeners();
+  }
+}
+
 void main() {
+  testWidgets('manual sync reveals its completed status on a narrow screen', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(360, 600));
+    final directory = Directory.systemTemp.createTempSync('manual-sync-status-');
+    final sync = _ManualSync(directory);
+    addTearDown(() async {
+      await tester.binding.setSurfaceSize(null);
+      sync.dispose();
+      directory.deleteSync(recursive: true);
+    });
+    await tester.pumpWidget(
+      MaterialApp(home: Scaffold(body: BrowserSyncPage(sync: sync))),
+    );
+    final run = find.text('立即同步');
+    await tester.ensureVisible(run);
+    await tester.tap(run);
+    await tester.pump();
+    expect(sync.attempts, [false]);
+    expect(find.text('同步测试已完成'), findsNothing);
+
+    sync.completed.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('同步测试已完成').hitTestable(), findsOneWidget);
+    expect(run.hitTestable(), findsNothing);
+  });
+
+  testWidgets('connection check reads without saving or requiring a password', (
+    tester,
+  ) async {
+    final directory = Directory.systemTemp.createTempSync('sync-probe-');
+    final probe = _ConnectionProbe('github', 'fixture-key', 'fixture-id');
+    final sync = BrowserSync(
+      directory,
+      apiFactory: (platform, token, id) {
+        expect((platform, token, id), ('github', 'fixture-key', 'fixture-id'));
+        return probe;
+      },
+    )..loaded = true;
+    addTearDown(() {
+      sync.dispose();
+      directory.deleteSync(recursive: true);
+    });
+    await tester.pumpWidget(
+      MaterialApp(home: Scaffold(body: BrowserSyncPage(sync: sync))),
+    );
+    final fields = find.byType(TextFormField);
+    await tester.enterText(fields.at(0), ' fixture-key ');
+    await tester.enterText(fields.at(1), ' fixture-id ');
+    final check = find.text('检查连接');
+    await tester.ensureVisible(check);
+    await tester.tap(check);
+    await tester.pumpAndSettle();
+    expect(probe.methods, ['GET']);
+    expect(find.textContaining('可以读取代码片段'), findsOneWidget);
+    expect(sync.configured, isFalse);
+    expect(directory.listSync(), isEmpty);
+  });
   testWidgets(
     'Disconnect confirms deletion and keeps rendering progress while clearing in the background',
     (tester) async {

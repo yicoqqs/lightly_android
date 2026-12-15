@@ -12,12 +12,22 @@ import 'package:flutter_test/flutter_test.dart';
 
 class _IdleEngine extends DownloadEngine {
   int resets = 0;
+  int? rejectedTaskLimit;
+  int? httpLimit;
+  int? taskLimit;
   @override
   Future<void> ensureReady() async {}
   @override
-  Future<void> setDownloadTaskLimit(int value) async {}
+  Future<void> setDownloadTaskLimit(int value) async {
+    taskLimit = value;
+    if (value == rejectedTaskLimit) throw StateError('Fixture failure');
+  }
+
   @override
-  Future<void> setHttpDownloadLimit(int value) async {}
+  Future<void> setHttpDownloadLimit(int value) async {
+    httpLimit = value;
+  }
+
   @override
   Future<List<Map<String, dynamic>>> pending() async => [];
   @override
@@ -30,6 +40,39 @@ class _IdleEngine extends DownloadEngine {
 }
 
 void main() {
+  testWidgets(
+    'a failed sync settings update restores engine limits and can retry',
+    (tester) async {
+      final store = DownloadSettingsStore.memory();
+      final engine = _IdleEngine();
+      final initial = DownloadSettings.defaults();
+      final updated = initial.copyWith(
+        httpLimitKiB: initial.httpLimitKiB + 64,
+        taskLimit: initial.taskLimit + 1,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DownloadHome(
+            downloadEngine: engine,
+            settingsStore: store,
+            historyStore: TaskHistoryStore.memory(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final dynamic page = tester.state(find.byType(DownloadHome));
+      engine.rejectedTaskLimit = updated.taskLimit;
+      store.save(updated);
+      await page.reloadSyncedSettings();
+      expect(engine.httpLimit, initial.httpLimitKiB);
+      expect(engine.taskLimit, initial.taskLimit);
+      engine.rejectedTaskLimit = null;
+      await page.reloadSyncedSettings();
+      expect(engine.httpLimit, updated.httpLimitKiB);
+      expect(engine.taskLimit, updated.taskLimit);
+    },
+  );
+
   testWidgets(
     'A local clear discards an unsaved homepage draft without changing settings section',
     (tester) async {

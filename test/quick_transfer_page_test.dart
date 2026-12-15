@@ -465,9 +465,12 @@ void main() {
     await focusSender(tester);
     await tester.tap(find.text('选择文件'));
     await tester.pumpAndSettle();
+    expect(find.text('尚未打开文件夹'), findsOneWidget);
+    expect(find.textContaining('在 Android 系统界面授权后'), findsOneWidget);
     expect(find.text('从系统文件选择'), findsNothing);
     await tester.tap(find.text('打开文件夹'));
     await tester.pumpAndSettle();
+    expect(find.text('尚未打开文件夹'), findsNothing);
     expect(
       calls.lastWhere((call) => call.method == 'listSendFolder').arguments,
       {'uri': parent},

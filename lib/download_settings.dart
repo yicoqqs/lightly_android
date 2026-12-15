@@ -161,15 +161,14 @@ class DownloadSettings {
           !Platform.isAndroid && directory is String && directory.isNotEmpty
           ? directory
           : defaults.directory,
-      connections: connections is int &&
+      connections:
+          connections is int &&
               connections >= 1 &&
               connections <= maxDefaultConnections
           ? connections
           : defaults.connections,
       httpLimitKiB: limit is int && limit >= 0 && limit <= 1048576 ? limit : 0,
-      taskLimit: taskLimit is int &&
-              taskLimit >= 1 &&
-              taskLimit <= maxTaskLimit
+      taskLimit: taskLimit is int && taskLimit >= 1 && taskLimit <= maxTaskLimit
           ? taskLimit
           : defaults.taskLimit,
       wifiOnly: data['wifiOnly'] == true,
@@ -200,7 +199,24 @@ class DownloadSettings {
         'publicStorage': localVideo.publicStorage,
       },
   };
+
+  bool hasSameValues(DownloadSettings other) =>
+      jsonEncode(toJson()) == jsonEncode(other.toJson());
 }
+
+class DownloadSettingsSnapshot {
+  const DownloadSettingsSnapshot._(
+    this.settings,
+    this._revision, {
+    bool needsRepair = false,
+  }) : _needsRepair = needsRepair;
+
+  final DownloadSettings settings;
+  final Object? _revision;
+  final bool _needsRepair;
+}
+
+typedef _SettingsFiles = ({String? shared, String? local});
 
 class DownloadSettingsStore {
   DownloadSettingsStore(this.file);
@@ -228,13 +244,25 @@ class DownloadSettingsStore {
   DownloadSettings load() {
     final target = file;
     if (target == null) return _memory ?? DownloadSettings.defaults();
-    final decoded = target.existsSync()
-        ? jsonDecode(target.readAsStringSync())
-        : <String, dynamic>{};
+    return _decodeFiles(_readFiles(target));
+  }
+
+  _SettingsFiles _readFiles(File target) => (
+    shared: _readText(target),
+    local: Platform.isAndroid ? _readText(_androidOptions(target)) : null,
+  );
+
+  String? _readText(File target) =>
+      target.existsSync() ? target.readAsStringSync() : null;
+
+  DownloadSettings _decodeFiles(_SettingsFiles files) {
+    final decoded = files.shared == null
+        ? <String, dynamic>{}
+        : jsonDecode(files.shared!);
     if (decoded is! Map) throw const FormatException('Invalid settings');
     final data = Map<String, dynamic>.from(decoded);
     if (Platform.isAndroid) {
-      final options = _readForSync(_androidOptions(target));
+      final options = _decodeForSync(files.local);
       for (final key in DownloadSettings.androidOptionKeys) {
         data.remove(key);
         if (options.containsKey(key)) data[key] = options[key];
@@ -243,34 +271,104 @@ class DownloadSettingsStore {
     return DownloadSettings.fromJson(data);
   }
 
-  void save(DownloadSettings settings) {
+  void save(DownloadSettings settings) =>
+      withProfileFileWriteLock(file, () => _saveLocked(settings));
+
+  DownloadSettingsSnapshot readForUpdate(DownloadSettings fallback) =>
+      withProfileFileWriteLock(file, () {
+        final target = file;
+        if (target == null) {
+          return DownloadSettingsSnapshot._(load(), _memory);
+        }
+        final files = _readFiles(target);
+        try {
+          return DownloadSettingsSnapshot._(_decodeFiles(files), files);
+        } on FormatException {
+          // An explicit save can repair malformed settings if sync has not
+          // already replaced them by the time the engine update finishes.
+          return DownloadSettingsSnapshot._(fallback, files, needsRepair: true);
+        }
+      });
+
+  /// Prevents a UI edit from replacing settings changed by sync during an
+  /// asynchronous update to the download engine.
+  bool saveIfUnchanged(
+    DownloadSettingsSnapshot expected,
+    DownloadSettings settings,
+  ) => withProfileFileWriteLock(file, () {
+    final target = file;
+    final revision = target == null ? _memory : _readFiles(target);
+    if (revision != expected._revision) return false;
+    if (target == null || expected._needsRepair) {
+      _saveLocked(settings);
+    } else {
+      _saveChangedFieldsLocked(target, expected.settings, settings);
+    }
+    return true;
+  });
+
+  void _saveChangedFieldsLocked(
+    File target,
+    DownloadSettings before,
+    DownloadSettings updated,
+  ) {
+    final previous = before.toJson();
+    final values = updated.toJson();
+    final changed = {...previous.keys, ...values.keys}
+        .where((key) => jsonEncode(previous[key]) != jsonEncode(values[key]))
+        .toList();
+
+    void patch(File file, Iterable<String> keys) {
+      if (keys.isEmpty) return;
+      final saved = _readForSync(file);
+      for (final key in keys) {
+        if (values.containsKey(key)) {
+          saved[key] = values[key];
+        } else {
+          saved.remove(key);
+        }
+      }
+      _write(file, saved);
+    }
+
+    if (Platform.isAndroid) {
+      const options = DownloadSettings.androidOptionKeys;
+      patch(
+        target,
+        changed.where((key) => key != 'directory' && !options.contains(key)),
+      );
+      patch(_androidOptions(target), changed.where(options.contains));
+    } else {
+      patch(target, changed);
+    }
+  }
+
+  void _saveLocked(DownloadSettings settings) {
     final target = file;
     if (target == null) {
       _memory = settings;
       return;
     }
-    withProfileFileWriteLock(target, () {
-      final data = settings.toJson();
-      if (!Platform.isAndroid) {
-        _write(target, data);
-        return;
-      }
-      // Preserve the other platform's path and any settings this version does
-      // not edit. Android keeps its download destination in local options.
-      final saved = _readForSync(target);
-      final optionsFile = _androidOptions(target);
-      final options = {
-        for (final key in DownloadSettings.androidOptionKeys)
-          key: data.remove(key),
-      };
-      data.remove('directory');
-      final updated = {...saved, ...data};
-      _removeAndroidPath(updated);
-      if (jsonEncode(updated) != jsonEncode(saved)) _write(target, updated);
-      if (jsonEncode(options) != jsonEncode(_readForSync(optionsFile))) {
-        _write(optionsFile, options);
-      }
-    });
+    final data = settings.toJson();
+    if (!Platform.isAndroid) {
+      _write(target, data);
+      return;
+    }
+    // Preserve the other platform's path and any settings this version does
+    // not edit. Android keeps its download destination in local options.
+    final saved = _readForSync(target);
+    final optionsFile = _androidOptions(target);
+    final options = {
+      for (final key in DownloadSettings.androidOptionKeys)
+        key: data.remove(key),
+    };
+    data.remove('directory');
+    final updated = {...saved, ...data};
+    _removeAndroidPath(updated);
+    if (jsonEncode(updated) != jsonEncode(saved)) _write(target, updated);
+    if (jsonEncode(options) != jsonEncode(_readForSync(optionsFile))) {
+      _write(optionsFile, options);
+    }
   }
 
   File _androidOptions(File target) =>
@@ -289,10 +387,13 @@ class DownloadSettingsStore {
     });
   }
 
-  Map<String, dynamic> _readForSync(File target) {
-    if (!target.existsSync()) return {};
+  Map<String, dynamic> _readForSync(File target) =>
+      _decodeForSync(_readText(target));
+
+  Map<String, dynamic> _decodeForSync(String? text) {
+    if (text == null) return {};
     try {
-      final data = jsonDecode(target.readAsStringSync());
+      final data = jsonDecode(text);
       return data is Map<String, dynamic> ? data : {};
     } on FormatException {
       return {};

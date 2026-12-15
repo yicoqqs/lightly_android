@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show kReleaseMode;
 import 'package:flutter/material.dart';
 
 import 'bookmark_store.dart';
@@ -489,6 +490,7 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
     return FutureBuilder<String?>(
       future: _version,
       builder: (context, snapshot) {
+        final buildType = appText(kReleaseMode ? '发布版' : '测试版');
         final version =
             snapshot.data ??
             (snapshot.connectionState == ConnectionState.done
@@ -506,6 +508,7 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
                   item.label,
                   appText(item.label),
                   if (item.id == 'version' && version != null) version,
+                  if (item.id == 'version') buildType,
                 ];
                 return terms.any((term) => term.toLowerCase().contains(query));
               }).toList(),
@@ -583,8 +586,14 @@ class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
                               size: 21,
                             ),
                             title: Text(appText(item.label)),
-                            subtitle: item.id == 'version' && version != null
-                                ? Text(version)
+                            subtitle: item.id == 'version'
+                                ? Wrap(
+                                    spacing: 8,
+                                    children: [
+                                      if (version != null) Text(version),
+                                      Text(buildType),
+                                    ],
+                                  )
                                 : null,
                             trailing: item.id == 'version'
                                 ? null

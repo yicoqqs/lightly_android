@@ -215,6 +215,7 @@ class _QuickTransferFilePickerState extends State<QuickTransferFilePicker> {
       },
       child: Scaffold(
         appBar: AppBar(
+          centerTitle: true,
           title: Text(appText('选择文件或文件夹')),
           leading: BackButton(onPressed: _back),
           actions: [
@@ -243,11 +244,22 @@ class _QuickTransferFilePickerState extends State<QuickTransferFilePicker> {
                     : _entries.isEmpty && !_busy
                     ? folder == null
                           ? _emptyLocation()
-                          : Center(child: Text(appText('此目录为空')))
+                          : _folderMessage(
+                              icon: Icons.folder_outlined,
+                              title: '此目录为空',
+                            )
                     : ListView.separated(
+                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
                         itemCount: _entries.length,
-                        separatorBuilder: (_, _) =>
-                            const Divider(height: 1, indent: 68),
+                        separatorBuilder: (_, _) => ColoredBox(
+                          color: colors.surface,
+                          child: Divider(
+                            height: 1,
+                            indent: 68,
+                            endIndent: 16,
+                            color: colors.outlineVariant,
+                          ),
+                        ),
                         itemBuilder: (context, index) {
                           final entry = _entries[index];
                           final name = _name(entry);
@@ -262,54 +274,72 @@ class _QuickTransferFilePickerState extends State<QuickTransferFilePicker> {
                                   media.values,
                                   item,
                                 );
-                          return ListTile(
-                            leading: item == null
-                                ? fileIconTile(
-                                    colors,
-                                    directory
-                                        ? 'folder'
-                                        : fileIconForName(name),
-                                    warm: directory,
-                                  )
-                                : QuickTransferThumbnail(
-                                    item: item,
-                                    thumbnails: _thumbnails,
-                                    size: 46,
-                                  ),
-                            title: Text(name),
-                            subtitle: directory || size == null
-                                ? null
-                                : Text(formatTransferBytes(size)),
-                            trailing: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                if (directory)
-                                  const Icon(Icons.chevron_right_rounded),
-                                Checkbox(
-                                  semanticLabel: name,
-                                  value:
-                                      covered ||
-                                      _selected.containsKey(_uri(entry)),
-                                  onChanged: _busy || covered
-                                      ? null
-                                      : (_) => _toggle(entry, parents),
-                                ),
-                              ],
+                          final selected =
+                              covered || _selected.containsKey(_uri(entry));
+                          const corner = Radius.circular(16);
+                          return Material(
+                            color: colors.surface,
+                            borderRadius: BorderRadius.vertical(
+                              top: index == 0 ? corner : Radius.zero,
+                              bottom: index == _entries.length - 1
+                                  ? corner
+                                  : Radius.zero,
                             ),
-                            onTap: _busy
-                                ? null
-                                : directory
-                                ? () {
-                                    _folders.add(entry);
-                                    _loadFolder();
-                                  }
-                                : preview ??
-                                      (covered
-                                          ? null
-                                          : () => _toggle(entry, parents)),
-                            onLongPress: _busy || covered
-                                ? null
-                                : () => _toggle(entry, parents),
+                            clipBehavior: Clip.antiAlias,
+                            child: ListTile(
+                              contentPadding: const EdgeInsetsDirectional.only(
+                                start: 16,
+                                end: 8,
+                              ),
+                              minTileHeight: 64,
+                              selected: selected,
+                              selectedTileColor: colors.primaryContainer,
+                              leading: item == null
+                                  ? fileIconTile(
+                                      colors,
+                                      directory
+                                          ? 'folder'
+                                          : fileIconForName(name),
+                                      warm: directory,
+                                    )
+                                  : QuickTransferThumbnail(
+                                      item: item,
+                                      thumbnails: _thumbnails,
+                                      size: 46,
+                                    ),
+                              title: Text(name),
+                              subtitle: directory || size == null
+                                  ? null
+                                  : Text(formatTransferBytes(size)),
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (directory)
+                                    const Icon(Icons.chevron_right_rounded),
+                                  Checkbox(
+                                    semanticLabel: name,
+                                    value: selected,
+                                    onChanged: _busy || covered
+                                        ? null
+                                        : (_) => _toggle(entry, parents),
+                                  ),
+                                ],
+                              ),
+                              onTap: _busy
+                                  ? null
+                                  : directory
+                                  ? () {
+                                      _folders.add(entry);
+                                      _loadFolder();
+                                    }
+                                  : preview ??
+                                        (covered
+                                            ? null
+                                            : () => _toggle(entry, parents)),
+                              onLongPress: _busy || covered
+                                  ? null
+                                  : () => _toggle(entry, parents),
+                            ),
                           );
                         },
                       ),
@@ -317,46 +347,96 @@ class _QuickTransferFilePickerState extends State<QuickTransferFilePicker> {
             ],
           ),
         ),
-        bottomNavigationBar: SafeArea(
-          top: false,
-          minimum: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-          child: Row(
-            children: [
-              Expanded(child: Text(appText('已选 {0} 项', [_selected.length]))),
-              if (_selected.isNotEmpty)
-                IconButton(
-                  tooltip: appText('取消全选'),
-                  onPressed: _busy ? null : () => setState(_selected.clear),
-                  icon: const Icon(Icons.clear_all_rounded),
+        bottomNavigationBar: folder == null && _selected.isEmpty
+            ? null
+            : Material(
+                color: colors.surface,
+                child: SafeArea(
+                  top: false,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(appText('已选 {0} 项', [_selected.length])),
+                        ),
+                        if (_selected.isNotEmpty)
+                          IconButton(
+                            tooltip: appText('取消全选'),
+                            onPressed: _busy
+                                ? null
+                                : () => setState(_selected.clear),
+                            icon: const Icon(Icons.clear_all_rounded),
+                          ),
+                        FilledButton(
+                          onPressed: _busy || _selected.isEmpty
+                              ? null
+                              : _addSelection,
+                          child: Text(appText('添加所选项目')),
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
-              FilledButton(
-                onPressed: _busy || _selected.isEmpty ? null : _addSelection,
-                child: Text(appText('添加所选项目')),
               ),
-            ],
+      ),
+    );
+  }
+
+  Widget _emptyLocation() => _folderMessage(
+    icon: Icons.folder_open_outlined,
+    title: '尚未打开文件夹',
+    detail: '在 Android 系统界面授权后，即可在「轻」里浏览并选择文件。',
+    action: FilledButton.icon(
+      onPressed: _pickFolder,
+      icon: const Icon(Icons.folder_open_outlined),
+      label: Text(appText('打开文件夹')),
+    ),
+  );
+
+  Widget _folderMessage({
+    required IconData icon,
+    required String title,
+    String? detail,
+    Widget? action,
+  }) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(24),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 400),
+          child: Card(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(icon, size: 36, color: colors.primary),
+                  const SizedBox(height: 12),
+                  Text(
+                    appText(title),
+                    textAlign: TextAlign.center,
+                    style: theme.textTheme.titleMedium,
+                  ),
+                  if (detail != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      appText(detail),
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: colors.onSurfaceVariant),
+                    ),
+                  ],
+                  if (action != null) ...[const SizedBox(height: 16), action],
+                ],
+              ),
+            ),
           ),
         ),
       ),
     );
   }
-
-  Widget _emptyLocation() => Center(
-    child: Padding(
-      padding: const EdgeInsets.all(24),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(appText('打开文件夹后，可在同一列表里勾选文件和文件夹。'), textAlign: TextAlign.center),
-          const SizedBox(height: 16),
-          FilledButton.icon(
-            onPressed: _pickFolder,
-            icon: const Icon(Icons.folder_open_outlined),
-            label: Text(appText('打开文件夹')),
-          ),
-        ],
-      ),
-    ),
-  );
 }
 
 class _FolderAddressBar extends StatelessWidget {
