@@ -9,12 +9,14 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
+import android.util.Log
 import androidx.core.content.ContextCompat
 
 internal class CastForegroundService : Service() {
@@ -61,7 +63,11 @@ internal class CastForegroundService : Service() {
 
     private fun recordPower(event: String) {
         if (powerEvents.size >= 8) powerEvents.removeFirst()
-        powerEvents.addLast(powerState(this, event))
+        val state = powerState(this, event)
+        powerEvents.addLast(state)
+        if ((applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            Log.d("CastPower", "$state wakeLockHeld=${wakeLock?.isHeld == true}")
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

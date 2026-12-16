@@ -9,21 +9,17 @@ import 'app_language.dart';
 import 'browser_sync.dart';
 import 'cast_dialog.dart';
 import 'dlna_cast.dart';
+import 'live_tv_checks.dart';
 import 'live_tv_playlist.dart';
 
 const liveTvPlaylistChannel = MethodChannel('clear_download/live_tv_playlist');
 
-enum _ScanState { idle, pending, completed }
-
-enum _CheckResult { playable, missing, decoderBusy, unverified }
-
-const _checkLimit = 4;
-
 class LiveTvPage extends StatefulWidget {
-  const LiveTvPage({super.key, this.file, this.sync});
+  const LiveTvPage({super.key, this.file, this.sync, this.checks});
 
   final File? file;
   final BrowserSync? sync;
+  final LiveTvChecks? checks;
 
   @override
   State<LiveTvPage> createState() => _LiveTvPageState();
@@ -34,6 +30,9 @@ class _LiveTvPageState extends State<LiveTvPage> {
   late final _profile = widget.sync == null
       ? null
       : LiveTvProfile(widget.sync!.directory);
+  late final _liveChecks =
+      widget.checks ?? LiveTvChecks(file: widget.file, profile: _profile);
+  LiveTvCheckCompletion? _seenCompletion;
   (int, int)? _syncRevision;
   var _reloadAfterPlayback = false;
   LiveTvPlaylist get _playlist => _library.current;
@@ -44,19 +43,14 @@ class _LiveTvPageState extends State<LiveTvPage> {
   var _playing = false;
   List<int> _playerChannels = const [];
   var _loadFailed = false;
-  final _checks = <Uri, LiveTvCheck>{};
-  final _rechecks = <Uri, _CheckResult>{};
-  var _extendedChecks = false;
-  var _scanState = _ScanState.idle;
-  var _checking = false;
-  var _scan = 0;
+  LiveTvCheckBatch? get _batch => _liveChecks.batchFor(_playlist.sourceId);
+  bool get _checking => _batch != null;
 
   @override
   void initState() {
     super.initState();
     try {
-      _library = _profile?.read() ?? LiveTvLibrary.read(widget.file);
-      _loadChecks(_playlist.checks);
+      _library = _liveChecks.read();
     } on Exception {
       _loadFailed = true;
     }
@@ -64,13 +58,20 @@ class _LiveTvPageState extends State<LiveTvPage> {
       _syncRevision = (sync.appliedDataRevision, sync.localDataRevision);
       sync.addListener(_syncChanged);
     }
+    _seenCompletion = _liveChecks.completion;
+    _liveChecks.addListener(_checksChanged);
     liveTvPlaylistChannel.setMethodCallHandler(_handlePlayer);
   }
 
   @override
   void dispose() {
     widget.sync?.removeListener(_syncChanged);
-    if (_checking) unawaited(_cancelPlatformChecks());
+    _liveChecks.removeListener(_checksChanged);
+    if (widget.checks == null) {
+      _liveChecks.dispose();
+    } else if (_checked != null) {
+      _liveChecks.releaseResults();
+    }
     liveTvPlaylistChannel.setMethodCallHandler(null);
     super.dispose();
   }
@@ -91,7 +92,6 @@ class _LiveTvPageState extends State<LiveTvPage> {
     try {
       final updated = _profile?.read();
       if (updated == null || updated.sameData(_library)) return;
-      _pauseChecks();
       _applyLibrary(updated);
     } on Exception {
       _message(appText('无法读取保存的直播清单'));
@@ -105,6 +105,7 @@ class _LiveTvPageState extends State<LiveTvPage> {
       } else {
         updated.save(widget.file);
       }
+      _liveChecks.remember(updated);
       return true;
     } on LiveTvSourcesChanged {
       _reloadProfile();
@@ -115,160 +116,53 @@ class _LiveTvPageState extends State<LiveTvPage> {
     return false;
   }
 
-  void _loadChecks(Map<Uri, LiveTvCheck> checks) {
-    _checks
-      ..clear()
-      ..addAll(checks);
-    _rechecks.clear();
-    _scanState = checks.isEmpty ? _ScanState.idle : _ScanState.completed;
-  }
-
-  Future<_CheckResult> _check(Uri url, {required bool quick}) async {
-    try {
-      final status = await androidDownloads.invokeMethod<String>(
-        'checkLiveTv',
-        {'source': url.toString(), 'quick': quick},
-      );
-      return switch (status) {
-        'playable' => _CheckResult.playable,
-        'missing' => _CheckResult.missing,
-        'decoderBusy' => _CheckResult.decoderBusy,
-        _ => _CheckResult.unverified,
-      };
-    } on PlatformException {
-      return _CheckResult.unverified;
-    } on MissingPluginException {
-      return _CheckResult.unverified;
-    }
-  }
-
-  Future<void> _cancelPlatformChecks() async {
-    try {
-      await androidDownloads.invokeMethod<void>('cancelLiveTvChecks');
-    } on PlatformException {
-      // The player also has a timeout for abandoned checks.
-    } on MissingPluginException {
-      // No native player is running.
-    }
-  }
-
-  void _pauseChecks() {
-    if (!_checking) return;
+  void _checksChanged() {
+    final completion = _liveChecks.completion;
+    final changed = completion != _seenCompletion;
+    _seenCompletion = completion;
     setState(() {
-      _scan++;
-      _checking = false;
+      if (changed && completion?.library != null) {
+        _library = completion!.library!;
+        if (!_playlist.channels.any(
+          (channel) => _showsChannel(channel) && channel.displayGroup == _group,
+        )) {
+          _group = null;
+        }
+      }
     });
-    unawaited(_cancelPlatformChecks());
+    if (changed &&
+        completion != null &&
+        ModalRoute.of(context)?.isCurrent == true) {
+      if (completion.library == null) {
+        _message(appText('无法保存直播清单'));
+      } else if (completion.removed > 0) {
+        _message(appText('已删除 {0} 个失效频道', [completion.removed]));
+      }
+    }
   }
 
   void _startChecks({bool retry = false}) {
-    if (_checking || _playing || _checked != null) return;
-    setState(() {
-      _scanState = _ScanState.pending;
-      _extendedChecks = retry;
-      _rechecks.clear();
-      if (retry) {
-        _checks.removeWhere((_, status) => status == LiveTvCheck.unverified);
-      } else {
-        _checks.clear();
-        _group = null;
-      }
-    });
-    unawaited(_checkChannels());
+    if (_liveChecks.running || _playing || _checked != null) return;
+    if (!retry) _group = null;
+    _liveChecks.start(_library, retry: retry);
   }
 
-  Future<void> _checkChannels() async {
-    final playlist = _playlist;
-    if (_scanState != _ScanState.pending ||
-        _checking ||
-        _playing ||
-        _checked != null) {
-      return;
-    }
-    final urls = {for (final channel in playlist.channels) channel.url};
-    final pending = urls
-        .where(
-          (url) => !_checks.containsKey(url) && !_rechecks.containsKey(url),
-        )
-        .toList();
-    final scan = ++_scan;
-    bool current() => mounted && scan == _scan;
-    if (pending.isNotEmpty || urls.any(_rechecks.containsKey)) {
-      setState(() => _checking = true);
-      Future<void> runChecks(
-        List<Uri> addresses,
-        int limit, {
-        _CheckResult? confirming,
-      }) async {
-        final queue = addresses.iterator;
-        Future<void> worker() async {
-          while (current() && queue.moveNext()) {
-            final url = queue.current;
-            final status = await _check(
-              url,
-              quick: !_extendedChecks && confirming != _CheckResult.decoderBusy,
-            );
-            if (!current()) return;
-            setState(() {
-              if (confirming == null &&
-                  (status == _CheckResult.missing ||
-                      status == _CheckResult.decoderBusy)) {
-                _rechecks[url] = status;
-                return;
-              }
-              _rechecks.remove(url);
-              _checks[url] = switch (status) {
-                _CheckResult.playable => LiveTvCheck.playable,
-                _CheckResult.missing when confirming == _CheckResult.missing =>
-                  LiveTvCheck.unavailable,
-                _ => LiveTvCheck.unverified,
-              };
-            });
-          }
-        }
-
-        await Future.wait([
-          for (var slot = 0; slot < limit && slot < addresses.length; slot++)
-            worker(),
-        ]);
-      }
-
-      await runChecks(pending, _checkLimit);
-      await runChecks(
-        urls.where((url) => _rechecks[url] == _CheckResult.missing).toList(),
-        _checkLimit,
-        confirming: _CheckResult.missing,
-      );
-      await runChecks(
-        urls
-            .where((url) => _rechecks[url] == _CheckResult.decoderBusy)
-            .toList(),
-        1,
-        confirming: _CheckResult.decoderBusy,
-      );
-      if (!current()) return;
-    }
-    setState(() {
-      _checking = false;
-      _scanState = _ScanState.completed;
-    });
-    final invalid = {
-      for (final (index, channel) in playlist.channels.indexed)
-        if (_checks[channel.url] == LiveTvCheck.unavailable) index,
-    };
-    final checked = _playlist.withChecks(_checks);
-    final saved = _savePlaylist(
-      invalid.isEmpty ? checked : checked.removeChannels(invalid),
-    );
-    if (saved && invalid.isNotEmpty) {
-      _message(appText('已删除 {0} 个失效频道', [invalid.length]));
-    }
+  LiveTvCheck? _status(Uri url) {
+    final saved = _playlist.checks[url];
+    final batch = _batch;
+    return batch == null ? saved : batch.status(url, saved);
   }
 
-  bool _showsChannel(LiveTvChannel channel) =>
-      _scanState == _ScanState.idle ||
-      _checks[channel.url] == LiveTvCheck.playable ||
-      (_scanState == _ScanState.completed && !_checks.containsKey(channel.url));
+  bool _showsChannel(LiveTvChannel channel) {
+    final status = _status(channel.url);
+    return status == LiveTvCheck.playable ||
+        status == null && _batch?.includes(channel.url) != true;
+  }
+
+  List<int> _playablePositions(LiveTvPlaylist playlist) => [
+    for (final (index, channel) in playlist.channels.indexed)
+      if (index == playlist.selected || _showsChannel(channel)) index,
+  ];
 
   void _selectChannel(LiveTvChannel channel) {
     final playlist = _playlist;
@@ -279,7 +173,7 @@ class _LiveTvPageState extends State<LiveTvPage> {
   }
 
   Future<void> _editChannel(LiveTvChannel channel) async {
-    _pauseChecks();
+    _liveChecks.holdResults();
     try {
       final edited = await showDialog<LiveTvChannel>(
         context: context,
@@ -294,10 +188,6 @@ class _LiveTvPageState extends State<LiveTvPage> {
       if (!_persist(library)) return;
       setState(() {
         _library = library;
-        if (edited.url != channel.url) {
-          _checks.remove(edited.url);
-          _rechecks.remove(edited.url);
-        }
         if (_group != null &&
             !updated.channels.any(
               (item) => _showsChannel(item) && item.displayGroup == _group,
@@ -309,7 +199,7 @@ class _LiveTvPageState extends State<LiveTvPage> {
     } on FileSystemException {
       if (mounted) _message(appText('无法保存直播清单'));
     } finally {
-      if (mounted) unawaited(_checkChannels());
+      _liveChecks.releaseResults();
     }
   }
 
@@ -324,11 +214,6 @@ class _LiveTvPageState extends State<LiveTvPage> {
         final updated = playlist.withChecks({
           ...playlist.checks,
           channel.url: LiveTvCheck.unverified,
-        });
-        setState(() {
-          _checks[channel.url] = LiveTvCheck.unverified;
-          _rechecks.remove(channel.url);
-          if (_scanState == _ScanState.idle) _scanState = _ScanState.completed;
         });
         _savePlaylist(updated);
       }
@@ -374,12 +259,8 @@ class _LiveTvPageState extends State<LiveTvPage> {
     setState(() {
       _playing = true;
       _library = _library.updateCurrent(playlist.select(index));
-      _playerChannels = [
-        for (final (position, channel) in playlist.channels.indexed)
-          if (position == index || _showsChannel(channel)) position,
-      ];
+      _playerChannels = _playablePositions(_playlist);
     });
-    _pauseChecks();
     try {
       if (cast) {
         if (!_persist(_library)) return;
@@ -388,22 +269,32 @@ class _LiveTvPageState extends State<LiveTvPage> {
       }
       var playing = true;
       while (mounted) {
-        final current = _playlist;
-        final channel = current.channels[current.selected];
-        final playback = await androidDownloads
-            .invokeMapMethod<String, Object?>('playLiveTv', {
-              'source': channel.url.toString(),
-              'title': channel.name,
-              if (!playing) 'playing': false,
-            });
-        if (!mounted) return;
-        final updated = _playlist;
-        if (!_persist(_library)) return;
-        if (playback?['cast'] != true ||
-            await _castChannel(updated.channels[updated.selected])) {
-          return;
+        Future<bool>? casting;
+        _liveChecks.holdResults();
+        try {
+          await _liveChecks.pauseForLocalPlayback();
+          if (!mounted) return;
+          final current = _playlist;
+          final selected = current.channels.elementAtOrNull(current.selected);
+          if (selected == null) return;
+          _playerChannels = _playablePositions(current);
+          final playback = await androidDownloads
+              .invokeMapMethod<String, Object?>('playLiveTv', {
+                'source': selected.url.toString(),
+                'title': selected.name,
+                if (!playing) 'playing': false,
+              });
+          if (!mounted || !_persist(_library)) return;
+          if (playback?['cast'] == true) {
+            final updated = _playlist;
+            casting = _castChannel(updated.channels[updated.selected]);
+          }
+          playing = playback?['playing'] != false;
+        } finally {
+          _liveChecks.resumeAfterLocalPlayback();
+          _liveChecks.releaseResults();
         }
-        playing = playback?['playing'] != false;
+        if (casting == null || await casting) return;
       }
     } on PlatformException {
       if (mounted) _message(appText('无法打开此频道'));
@@ -418,7 +309,6 @@ class _LiveTvPageState extends State<LiveTvPage> {
           _reloadAfterPlayback = false;
           _reloadProfile();
         }
-        unawaited(_checkChannels());
       }
     }
   }
@@ -450,44 +340,55 @@ class _LiveTvPageState extends State<LiveTvPage> {
     final selected = started?.liveChannelIndex;
     if (mounted &&
         selected != null &&
-        positions[selected] != _playlist.selected) {
-      _savePlaylist(_playlist.select(positions[selected]));
+        _playlist.sourceId == playlist.sourceId) {
+      final selectedChannel = playlist.channels[positions[selected]];
+      final index = _playlist.channels.indexWhere(
+        (channel) =>
+            channel.url == selectedChannel.url &&
+            channel.name == selectedChannel.name &&
+            channel.group == selectedChannel.group,
+      );
+      if (index >= 0 && index != _playlist.selected)
+        _savePlaylist(_playlist.select(index));
     }
     return started?.active == true;
   }
 
   Future<void> _openSettings() async {
     if (_playing) return;
-    _pauseChecks();
-    final play = await Navigator.of(context).push<bool>(
-      MaterialPageRoute(
-        builder: (_) => _LiveTvSettings(
-          initialLibrary: _library,
-          file: widget.file,
-          sync: widget.sync,
-          profile: _profile,
-          onSaved: (updated) {
-            if (mounted) _applyLibrary(updated);
-          },
+    _liveChecks.holdResults();
+    final bool? play;
+    try {
+      play = await Navigator.of(context).push<bool>(
+        MaterialPageRoute(
+          builder: (_) => _LiveTvSettings(
+            initialLibrary: _library,
+            file: widget.file,
+            sync: widget.sync,
+            profile: _profile,
+            onSaved: (updated) {
+              if (mounted) _applyLibrary(updated);
+            },
+          ),
         ),
-      ),
-    );
+      );
+    } finally {
+      _liveChecks.releaseResults();
+    }
     if (!mounted) return;
     final channel = _playlist.channels.elementAtOrNull(_playlist.selected);
     if (play == true && channel != null) {
       await _play(channel);
-    } else {
-      unawaited(_checkChannels());
     }
   }
 
   void _applyLibrary(LiveTvLibrary library) {
     final changed = !identical(_playlist, library.current);
+    _liveChecks.remember(library);
     setState(() {
       _library = library;
       _loadFailed = false;
       if (changed) {
-        _loadChecks(_playlist.checks);
         _group = null;
         _query = '';
         _searchReset++;
@@ -538,7 +439,6 @@ class _LiveTvPageState extends State<LiveTvPage> {
     if (id != null && index < 0) return;
     final updated = _library.selectSource(id == null ? null : index);
     if (!_persist(updated)) return;
-    _pauseChecks();
     _applyLibrary(updated);
   }
 
@@ -569,13 +469,13 @@ class _LiveTvPageState extends State<LiveTvPage> {
   }
 
   void _startSelecting() {
-    _pauseChecks();
+    _liveChecks.holdResults();
     setState(() => _checked = {});
   }
 
   void _stopSelecting() {
     setState(() => _checked = null);
-    unawaited(_checkChannels());
+    _liveChecks.releaseResults();
   }
 
   Future<void> _deleteChecked() async {
@@ -606,7 +506,6 @@ class _LiveTvPageState extends State<LiveTvPage> {
     }
     if (_removeChannels(checked)) {
       _message(appText('已删除 {0} 个频道', [checked.length]));
-      unawaited(_checkChannels());
     }
   }
 
@@ -616,6 +515,7 @@ class _LiveTvPageState extends State<LiveTvPage> {
   bool _savePlaylist(LiveTvPlaylist updated) {
     final library = _library.updateCurrent(updated);
     if (!_persist(library)) return false;
+    final wasSelecting = _checked != null;
     setState(() {
       _library = library;
       _checked = null;
@@ -625,6 +525,7 @@ class _LiveTvPageState extends State<LiveTvPage> {
         _group = null;
       }
     });
+    if (wasSelecting) _liveChecks.releaseResults();
     return true;
   }
 
@@ -662,7 +563,9 @@ class _LiveTvPageState extends State<LiveTvPage> {
               if (playlist.channels.isNotEmpty)
                 IconButton(
                   tooltip: appText('检测频道'),
-                  onPressed: _playing || _checking ? null : _startChecks,
+                  onPressed: _playing || _liveChecks.running
+                      ? null
+                      : _startChecks,
                   icon: const Icon(Icons.fact_check_outlined),
                 ),
               if (hasVisibleChannels)
@@ -768,14 +671,14 @@ class _LiveTvPageState extends State<LiveTvPage> {
     bool hasVisibleChannels,
   ) {
     final finished = playlist.channels
-        .where((channel) => _checks.containsKey(channel.url))
+        .where((channel) => _status(channel.url) != null)
         .length;
     final retrying = playlist.channels
-        .where((channel) => _rechecks.containsKey(channel.url))
+        .where((channel) => _batch?.isRechecking(channel.url) == true)
         .length;
     final total = playlist.channels.length;
     final unverified = playlist.channels
-        .where((channel) => _checks[channel.url] == LiveTvCheck.unverified)
+        .where((channel) => _status(channel.url) == LiveTvCheck.unverified)
         .length;
     return Column(
       children: [
@@ -798,7 +701,9 @@ class _LiveTvPageState extends State<LiveTvPage> {
               children: [
                 Expanded(child: Text(appText('{0} 个频道暂未验证', [unverified]))),
                 TextButton(
-                  onPressed: _playing ? null : () => _startChecks(retry: true),
+                  onPressed: _playing || _liveChecks.running
+                      ? null
+                      : () => _startChecks(retry: true),
                   child: Text(appText('重新检测')),
                 ),
               ],

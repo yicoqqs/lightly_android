@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightly_android/android_storage.dart';
 import 'package:lightly_android/browser_sync.dart';
+import 'package:lightly_android/live_tv_checks.dart';
 import 'package:lightly_android/live_tv_page.dart';
 import 'package:lightly_android/live_tv_playlist.dart';
 
@@ -533,6 +534,171 @@ void main() {
         attempts.where((attempt) => attempt.$1 == '/0.m3u8'),
         hasLength(1),
       );
+    },
+  );
+
+  testWidgets(
+    'keeps one recheck batch running off-route and while opening casting',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(393, 852));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final directory = Directory.systemTemp.createTempSync(
+        'lightly-tv-background-',
+      );
+      addTearDown(() => directory.deleteSync(recursive: true));
+      final file = File('${directory.path}/live-tv.json');
+      final source = LiveTvPlaylist.parse(
+        List.generate(10, (i) => '频道 $i,http://tv.example/$i.m3u8').join('\n'),
+        name: 'Background',
+      );
+      source
+          .withChecks({
+            for (final (index, channel) in source.channels.indexed)
+              channel.url: index == 0
+                  ? LiveTvCheck.playable
+                  : LiveTvCheck.unverified,
+          })
+          .save(file);
+      final controller = LiveTvChecks(file: file);
+      addTearDown(controller.dispose);
+      final replies = <String, Completer<Object?>>{};
+      final discovery = Completer<Object?>();
+      var cancellations = 0;
+      messenger.setMockMethodCallHandler(androidDownloads, (call) async {
+        if (call.method == 'cancelLiveTvChecks') cancellations++;
+        if (call.method == 'checkLiveTv') {
+          final args = call.arguments as Map;
+          final address = args['source'] as String;
+          expect(replies, isNot(contains(address)));
+          expect(args['quick'], isFalse);
+          final reply = replies[address] = Completer<Object?>();
+          return reply.future;
+        }
+        if (call.method == 'setCastDiscoveryEnabled' &&
+            (call.arguments as Map)['enabled'] == true) {
+          return discovery.future;
+        }
+        return null;
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: TextButton(
+                onPressed: () => Navigator.of(context).push<void>(
+                  MaterialPageRoute(
+                    builder: (_) => LiveTvPage(file: file, checks: controller),
+                  ),
+                ),
+                child: const Text('进入直播'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('进入直播'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('重新检测'));
+      await tester.pump();
+      expect(replies, hasLength(4));
+
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.text('进入直播'), findsOneWidget);
+      for (final reply in replies.values.toList()) {
+        reply.complete('playable');
+      }
+      await tester.pump();
+      expect(replies, hasLength(8));
+
+      await tester.tap(find.text('进入直播'));
+      await tester.pumpAndSettle();
+      expect(find.text('正在检测频道 5/10'), findsOneWidget);
+      await tester.tap(find.byTooltip('投屏 频道 0'));
+      await tester.pumpAndSettle();
+      final picker = find.widgetWithText(AlertDialog, '投屏到电视');
+      expect(picker, findsOneWidget);
+      for (final reply in replies.values.skip(4).toList()) {
+        reply.complete('playable');
+      }
+      await tester.pump();
+      expect(replies, hasLength(9));
+      replies.values.last.complete('playable');
+      await tester.pumpAndSettle();
+      expect(picker, findsOneWidget);
+      expect(
+        LiveTvLibrary.read(file).current.checks.values,
+        everyElement(LiveTvCheck.playable),
+      );
+      expect(LiveTvLibrary.read(file).current.checks, hasLength(10));
+      expect(cancellations, 0);
+      await tester.tap(find.widgetWithText(TextButton, '关闭'));
+      await tester.pumpAndSettle();
+      discovery.complete(null);
+      await tester.pump();
+      expect(find.text('重新检测'), findsNothing);
+    },
+  );
+
+  test(
+    'keeps source switches and edits made during a background scan',
+    () async {
+      final directory = Directory.systemTemp.createTempSync(
+        'lightly-tv-scan-edit-',
+      );
+      addTearDown(() => directory.deleteSync(recursive: true));
+      final file = File('${directory.path}/live-tv.json');
+      final library = LiveTvLibrary()
+          .importSource(LiveTvPlaylist.parse(_playlist, name: '检测中的源'))
+          .importSource(
+            LiveTvPlaylist.parse(
+              '电影台,http://tv.example/movie.m3u8',
+              name: '另一来源',
+            ),
+          )
+          .selectSource(0);
+      library.save(file);
+      final old = library.current.channels.last;
+      final edited = LiveTvChannel(
+        '新体育台',
+        Uri.parse('http://tv.example/new.m3u8'),
+        old.group,
+      );
+      final release = Completer<void>();
+      messenger.setMockMethodCallHandler(androidDownloads, (call) async {
+        if (call.method != 'checkLiveTv') return null;
+        await release.future;
+        return (call.arguments as Map)['source'] == old.url.toString()
+            ? 'missing'
+            : 'playable';
+      });
+      final controller = LiveTvChecks(file: file);
+      addTearDown(controller.dispose);
+      final finished = Completer<void>();
+      controller.addListener(() {
+        if (controller.completion != null && !finished.isCompleted) {
+          finished.complete();
+        }
+      });
+      controller.start(library, retry: false);
+      library
+          .updateCurrent(library.current.updateChannel(1, edited))
+          .selectSource(1)
+          .save(file);
+      release.complete();
+      await finished.future.timeout(const Duration(seconds: 5));
+      final saved = LiveTvLibrary.read(file);
+      expect(saved.activeSource, 1);
+      expect(saved.current.checks, isEmpty);
+      expect(saved.sources[0].channels.map((channel) => channel.url), [
+        library.current.channels.first.url,
+        edited.url,
+      ]);
+      expect(saved.sources[0].checks, {
+        library.current.channels.first.url: LiveTvCheck.playable,
+      });
+      expect(controller.completion?.removed, 0);
     },
   );
 

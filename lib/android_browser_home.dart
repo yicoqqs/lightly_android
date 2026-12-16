@@ -27,7 +27,9 @@ import 'douyin_video.dart';
 import 'douyin_video_dialog.dart';
 import 'download_settings.dart';
 import 'app_language.dart';
+import 'live_tv_checks.dart';
 import 'live_tv_page.dart';
+import 'live_tv_playlist.dart';
 import 'quick_transfer_page.dart';
 import 'video_download_dialog.dart' show VideoSelection;
 
@@ -126,6 +128,11 @@ class _AndroidBrowserHomeState extends State<AndroidBrowserHome>
   final _savingImages = <String>{};
   AndroidBrowserProfile? _profile;
   BrowserSync? _sync;
+  late final _liveTvChecks = LiveTvChecks(
+    profile: widget.profileDirectory == null
+        ? null
+        : LiveTvProfile(widget.profileDirectory!),
+  );
   BrowserPreferences _preferences = const BrowserPreferences();
   Set<String> _desktopSites = {};
   BrowserSearchEngine _searchEngine = BrowserSearchEngine.bing;
@@ -210,6 +217,7 @@ class _AndroidBrowserHomeState extends State<AndroidBrowserHome>
     _downloadsTransition.dispose();
     _history.dispose();
     androidDownloads.setMethodCallHandler(null);
+    _liveTvChecks.dispose();
     _sync?.dispose();
     _web?.setMethodCallHandler(null);
     _address.dispose();
@@ -1835,9 +1843,11 @@ class _AndroidBrowserHomeState extends State<AndroidBrowserHome>
   }
 
   void _openLiveTv() {
-    Navigator.of(
-      context,
-    ).push<void>(MaterialPageRoute(builder: (_) => LiveTvPage(sync: _sync)));
+    Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => LiveTvPage(sync: _sync, checks: _liveTvChecks),
+      ),
+    );
   }
 
   Future<void> _openPageMenu() async {

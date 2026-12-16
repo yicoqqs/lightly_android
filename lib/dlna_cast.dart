@@ -1156,6 +1156,9 @@ class CastSession extends ChangeNotifier {
         if (!server.isHls || await _confirmsHlsSeek(controller, relative)) {
           if (active && !switching && identical(server, _server)) {
             _lastPosition = position;
+            if (_playlist != null && _playbackWatch?.isActive == true) {
+              CastManager.instance._watch(this);
+            }
           }
           return position;
         }
@@ -1316,9 +1319,9 @@ class CastSession extends ChangeNotifier {
 
   void _recordPlayback(String event) {
     if (_transportEvents.length >= 8) _transportEvents.removeAt(0);
-    _transportEvents.add(
-      appText('{0} 秒 {1}', [_elapsed.elapsed.inSeconds, event]),
-    );
+    final entry = appText('{0} 秒 {1}', [_elapsed.elapsed.inSeconds, event]);
+    _transportEvents.add(entry);
+    if (kDebugMode && _playlist != null) debugPrint('Cast playback: $entry');
   }
 
   Future<Duration?> position() async => (await positionInfo()).position;
@@ -1350,11 +1353,20 @@ class CastSession extends ChangeNotifier {
     var endedChecks = 0;
     var unreachable = 0;
     ({Duration position, Duration observedAt})? playingClock;
-    Duration? firstEndedAt;
+    Duration? playbackInterruptedAt;
+    var lastCheck = _elapsed.elapsed;
     final interval = Duration(seconds: _playlist == null ? 10 : 2);
     _playbackWatch = Timer.periodic(interval, (timer) async {
       if (checking || switching || _changingPlaybackSpeed || !active) return;
       checking = true;
+      final now = _elapsed.elapsed;
+      final pollGap = now - lastCheck;
+      lastCheck = now;
+      if (kDebugMode &&
+          _playlist != null &&
+          pollGap > const Duration(seconds: 15)) {
+        debugPrint('Cast playback: poll gap ${pollGap.inSeconds}s');
+      }
       try {
         final state = await transportState();
         if (!identical(_playbackWatch, timer) ||
@@ -1370,14 +1382,19 @@ class CastSession extends ChangeNotifier {
         final watchingPlaylist = _playlist != null && _rendererReportedPlayback;
         final playing = state == 'PLAYING';
         if (playing || state == 'PAUSED_PLAYBACK') _paused = !playing;
-        if (!playing && !ended) playingClock = null;
         final observedAt = _elapsed.elapsed;
-        firstEndedAt = ended ? firstEndedAt ?? observedAt : null;
+        if (ended || state == 'TRANSITIONING') {
+          playbackInterruptedAt ??= observedAt;
+        } else {
+          playbackInterruptedAt = null;
+          if (!playing) playingClock = null;
+        }
         if (watchingPlaylist &&
             (playing || (ended && !_paused && !_nearEnd(_lastPosition)))) {
           try {
             final info = await positionInfo();
-            if (info.position case final position? when playing) {
+            if (info.position case final position?
+                when playing && position > Duration.zero) {
               playingClock = (position: position, observedAt: observedAt);
             }
           } catch (_) {
@@ -1389,13 +1406,13 @@ class CastSession extends ChangeNotifier {
             _changingPlaybackSpeed ||
             !active)
           return;
-        // Bound the estimate to the first stop report. Some TVs clear their
-        // clocks at EOF, and waiting for another report can't add play time.
+        // Some TVs transition before stopping and clear their clocks at EOF.
+        // Only estimate playback up to the first interruption.
         final clock = playingClock;
-        final endedAt = firstEndedAt;
-        final gap = clock == null || endedAt == null
+        final interruptedAt = playbackInterruptedAt;
+        final gap = clock == null || interruptedAt == null
             ? Duration.zero
-            : endedAt - clock.observedAt;
+            : interruptedAt - clock.observedAt;
         final nearEnd =
             _nearEnd(_lastPosition) ||
             (clock != null &&
@@ -1424,7 +1441,7 @@ class CastSession extends ChangeNotifier {
         }
       } catch (error) {
         endedChecks = 0;
-        firstEndedAt = null;
+        playbackInterruptedAt = null;
         if (!identical(_playbackWatch, timer) ||
             switching ||
             _changingPlaybackSpeed ||

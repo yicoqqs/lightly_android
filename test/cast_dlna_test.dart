@@ -856,6 +856,8 @@ void main() {
     var failedPlays = 0;
     var rejectNextPlay = false;
     final sampledNearEnd = Completer<void>();
+    final sampledResetClock = Completer<void>();
+    final sampledTransition = Completer<void>();
     renderer.listen((request) async {
       if (request.method == 'GET') {
         request.response.statusCode = HttpStatus.notFound;
@@ -904,6 +906,12 @@ void main() {
           action == 'GetPositionInfo' &&
           state == 'PLAYING' &&
           clock == '00:00:54';
+      final observeResetClock =
+          action == 'GetPositionInfo' &&
+          state == 'PLAYING' &&
+          clock == '00:00:00';
+      final observeTransition =
+          action == 'GetTransportInfo' && state == 'TRANSITIONING';
       request.response.write(
         '<response><CurrentTransportState>$state</CurrentTransportState>'
         '<CurrentSpeed>$reportedSpeed</CurrentSpeed>'
@@ -914,6 +922,12 @@ void main() {
       await request.response.close();
       if (observeNearEnd && !sampledNearEnd.isCompleted) {
         sampledNearEnd.complete();
+      }
+      if (observeResetClock && !sampledResetClock.isCompleted) {
+        sampledResetClock.complete();
+      }
+      if (observeTransition && !sampledTransition.isCompleted) {
+        sampledTransition.complete();
       }
     });
     final device = parseDeviceDescription(
@@ -1018,8 +1032,8 @@ void main() {
     session.setPlaylistMode(VideoPlaylistMode.repeat);
     expect(playlist.adjacent(forward: true), 0);
 
-    // The TV misses the last clock sample, clears its clocks, and keeps the
-    // old media request open. It rejects the first attempt to play the next.
+    // The TV clears its clock before reporting a transition, keeps the
+    // old media request open, and rejects the first attempt to play the next.
     final video = await files[2].open(mode: FileMode.write);
     await video.truncate(32 * 1024 * 1024);
     await video.close();
@@ -1031,9 +1045,12 @@ void main() {
     expect(response.statusCode, HttpStatus.ok);
     clock = '00:00:54';
     await sampledNearEnd.future.timeout(const Duration(seconds: 12));
+    clock = '00:00:00';
+    await sampledResetClock.future.timeout(const Duration(seconds: 12));
+    state = 'TRANSITIONING';
+    await sampledTransition.future.timeout(const Duration(seconds: 12));
     rejectNextPlay = true;
     state = 'NO_MEDIA_PRESENT';
-    clock = '00:00:00';
     await waitForEpisode(files[0]);
     expect(manager.activeSession.value, same(session));
     expect(failedPlays, 1);
