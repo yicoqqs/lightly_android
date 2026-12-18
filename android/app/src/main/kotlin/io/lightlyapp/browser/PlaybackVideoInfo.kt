@@ -9,7 +9,9 @@ import android.media.MediaFormat
 import android.net.Uri
 import android.os.Build
 import android.view.Gravity
+import android.view.View
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import java.text.NumberFormat
 import kotlin.math.roundToInt
@@ -23,6 +25,7 @@ internal data class PlaybackVideoFormat(
     val fieldsPerSecond: Double? = null,
     val samplesPerSecond: Double? = null,
     val declaredFps: Boolean = false,
+    val color: PlaybackColor? = null,
 )
 
 internal fun videoDimensions(width: Int, height: Int) =
@@ -32,6 +35,7 @@ internal fun MediaFormat.playbackVideoFormat() = PlaybackVideoFormat(
     size = videoDimensions(number(MediaFormat.KEY_WIDTH)?.toInt() ?: 0, number(MediaFormat.KEY_HEIGHT)?.toInt() ?: 0),
     fps = number(MediaFormat.KEY_FRAME_RATE)?.takeIf { it > 0 && it.isFinite() },
     bitrate = number(MediaFormat.KEY_BIT_RATE)?.toLong()?.takeIf { it > 0 },
+    color = runCatching { playbackColor() }.getOrNull(),
 )
 
 private fun MediaFormat.number(key: String): Double? =
@@ -92,7 +96,11 @@ internal fun probePlaybackFormat(
     }
 }.getOrNull()
 
-internal class PlaybackVideoInfo(context: Context, accent: Int) : LinearLayout(context) {
+internal class PlaybackVideoInfo(context: Context, accent: Int) : ScrollView(context) {
+    private val panel = LinearLayout(context)
+    private val sourceSection = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+    private val outputSection = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+    private val divider = View(context).apply { setBackgroundColor(0x32FFFFFF) }
     private val metricFormat = NumberFormat.getNumberInstance().apply {
         maximumFractionDigits = 2
         isGroupingUsed = false
@@ -101,7 +109,7 @@ internal class PlaybackVideoInfo(context: Context, accent: Int) : LinearLayout(c
     private val output: List<TextView>
 
     init {
-        orientation = VERTICAL
+        addView(panel, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         visibility = GONE
         isClickable = true
         setPadding(dp(14), dp(10), dp(14), dp(10))
@@ -110,16 +118,31 @@ internal class PlaybackVideoInfo(context: Context, accent: Int) : LinearLayout(c
             setColor(0xEB17191B.toInt())
             setStroke(dp(1), 0x36FFFFFF)
         }
-        source = addSection(R.string.playback_video_source, accent)
-        addView(android.view.View(context).apply { setBackgroundColor(0x32FFFFFF) },
-            LayoutParams(LayoutParams.MATCH_PARENT, dp(1)).apply {
-                topMargin = dp(7)
-                bottomMargin = dp(7)
-            })
-        output = addSection(R.string.playback_video_output, accent)
+        source = sourceSection.addSection(R.string.playback_video_source, accent, R.string.playback_codec,
+            R.string.playback_depth, R.string.playback_color_space, R.string.playback_range)
+        output = outputSection.addSection(R.string.playback_video_output, accent, R.string.playback_decoder, R.string.hdr_mode)
+        panel.addView(sourceSection)
+        panel.addView(divider)
+        panel.addView(outputSection)
+        setWide(false)
     }
 
-    fun showValues(format: PlaybackVideoFormat, outputSize: Pair<Int, Int>?, outputFps: Double?, sampling: Boolean) {
+    fun setWide(wide: Boolean) {
+        panel.orientation = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+        for (section in listOf(sourceSection, outputSection)) {
+            section.layoutParams = if (wide) LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+                else LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+        }
+        divider.layoutParams = if (wide) LinearLayout.LayoutParams(dp(1), LayoutParams.MATCH_PARENT).apply {
+            setMargins(dp(12), 0, dp(12), 0)
+        } else LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(1)).apply {
+            setMargins(0, dp(7), 0, dp(7))
+        }
+        scrollTo(0, 0)
+    }
+
+    fun showValues(format: PlaybackVideoFormat, outputSize: Pair<Int, Int>?, outputFps: Double?,
+                   sampling: Boolean, decoder: String? = null, mode: String? = null) {
         val missingSourceMetric = if (sampling) context.getString(R.string.playback_video_metric_sampling) else unknown()
         val bitrate = format.bitrate?.let { bits ->
             val rate = if (bits >= 1_000_000) "${number(bits / 1_000_000.0)} Mbps"
@@ -136,12 +159,15 @@ internal class PlaybackVideoInfo(context: Context, accent: Int) : LinearLayout(c
         val fieldRate = format.fieldsPerSecond?.let {
             estimate(context.getString(R.string.playback_video_fields_per_second, number(it)), true)
         }
-        update(source, resolution(format.size), if (fieldRate == null) sourceFps else "$sourceFps\n$fieldRate", bitrate)
+        val color = format.color
+        val depth = color?.info?.lumaBitdepth?.takeIf { it > 0 }?.let { "$it bit" }
+        update(source, resolution(format.size), if (fieldRate == null) sourceFps else "$sourceFps\n$fieldRate", bitrate,
+            color?.codec, depth, color?.gamut, color?.dynamicRange)
         update(output, resolution(outputSize), outputFps?.let { "${number(it)} fps" } ?: unknown(),
-            context.getString(R.string.playback_original_stream_bitrate, bitrate))
+            context.getString(R.string.playback_original_stream_bitrate, bitrate), decoder, mode)
     }
 
-    private fun addSection(title: Int, accent: Int): List<TextView> {
+    private fun LinearLayout.addSection(title: Int, accent: Int, vararg extra: Int): List<TextView> {
         addView(TextView(context).apply {
             setText(title)
             setTextColor(accent)
@@ -149,7 +175,7 @@ internal class PlaybackVideoInfo(context: Context, accent: Int) : LinearLayout(c
             textSize = 13f
             setPadding(0, 0, 0, dp(3))
         })
-        return listOf(R.string.playback_video_resolution, R.string.playback_video_fps, R.string.playback_video_bitrate)
+        return intArrayOf(R.string.playback_video_resolution, R.string.playback_video_fps, R.string.playback_video_bitrate, *extra)
             .map { label ->
                 val value = TextView(context).apply {
                     textSize = 12f
@@ -164,15 +190,18 @@ internal class PlaybackVideoInfo(context: Context, accent: Int) : LinearLayout(c
                         textSize = 12f
                         setTextColor(0xFFC0C5C8.toInt())
                         setPadding(0, 0, dp(14), 0)
-                    }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-                    addView(value, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-                }, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+                    }, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+                    addView(value, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+                }, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
                 value
             }
     }
 
-    private fun update(rows: List<TextView>, size: String, fps: String, bitrate: String) {
-        for ((view, value) in rows.zip(listOf(size, fps, bitrate))) {
+    private fun update(rows: List<TextView>, vararg values: String?) {
+        for ((index, view) in rows.withIndex()) {
+            (view.parent as View).visibility =
+                if (index >= 3 && values[index] == null) GONE else VISIBLE
+            val value = values[index] ?: unknown()
             if (view.text != value) view.text = value
         }
     }

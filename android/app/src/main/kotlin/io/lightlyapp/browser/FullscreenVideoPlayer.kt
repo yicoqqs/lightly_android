@@ -153,6 +153,19 @@ internal class FullscreenVideoPlayer(
     private val rotateButton = iconButton(R.drawable.player_rotate, activity.getString(R.string.play_in_landscape)) { rotate() }
     private val castButton = iconButton(R.drawable.player_cast, activity.getString(R.string.cast_to_tv), onCast)
     private val speedButton = label(14f)
+    private val hdrButton = label(13f).apply {
+        gravity = Gravity.CENTER
+        typeface = Typeface.DEFAULT_BOLD
+        background = buttonRipple()
+        isFocusable = true
+        visibility = View.GONE
+        setOnClickListener { chooseHdrMode() }
+    }
+    private var hdrMode = HdrMode.entries.find { it.name == state?.getString("hdrMode") } ?: HdrMode.AUTO
+    private var toneMapper: VideoToneMapper? = null
+    private var mappingFailed = false
+    private var decoderName: String? = null
+    private var decoderType: Int? = null
     private val loading = ProgressBar(activity).apply {
         contentDescription = activity.getString(R.string.loading_video)
         indeterminateTintList = ColorStateList.valueOf(accent)
@@ -177,7 +190,7 @@ internal class FullscreenVideoPlayer(
     private var orientationChosen = state?.getBoolean("orientationChosen") ?: false
     private var scrubbing = false
     private var controlsVisible = true
-    private var speedMenu: PopupMenu? = null
+    private var controlMenu: PopupMenu? = null
     private var errorDialog: AlertDialog? = null
     @Volatile private var lastLiveFrameAt = 0L
     private var liveWaitStartedAt = 0L
@@ -195,7 +208,7 @@ internal class FullscreenVideoPlayer(
     }
 
     private val hideControls = Runnable {
-        if (isPlaying && !scrubbing && speedMenu == null && videoInfo.visibility != View.VISIBLE &&
+        if (isPlaying && !scrubbing && controlMenu == null && videoInfo.visibility != View.VISIBLE &&
             playlistPanel?.visibility != View.VISIBLE && accessibility?.isTouchExplorationEnabled != true) {
             showControls(false)
         }
@@ -232,7 +245,7 @@ internal class FullscreenVideoPlayer(
         root.addView(gestures, FrameLayout.LayoutParams(-1, -1))
         buildControls()
         root.addView(chrome, FrameLayout.LayoutParams(-1, -1))
-        root.addView(videoInfo, FrameLayout.LayoutParams(dp(216), -2, Gravity.LEFT or Gravity.CENTER_VERTICAL).apply {
+        root.addView(videoInfo, FrameLayout.LayoutParams(dp(244), -2, Gravity.LEFT or Gravity.CENTER_VERTICAL).apply {
             leftMargin = dp(64)
             rightMargin = dp(12)
         })
@@ -268,10 +281,13 @@ internal class FullscreenVideoPlayer(
     private fun configureLocalVideo(video: VideoView) {
         video.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) = Unit
-            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                if (sourceVideoFormat?.color?.canMap == true) applyHdrMode()
+            }
 
             // VideoView recreates its player when Android replaces its rendering surface.
             override fun surfaceDestroyed(holder: SurfaceHolder) {
+                releaseToneMapper()
                 player = null
                 gestures.cancelGesture()
                 pendingSeek = false
@@ -288,6 +304,12 @@ internal class FullscreenVideoPlayer(
                 updateTimeline()
             }
             applyVolume()
+            // Probe local tracks even with the information panel closed. Never fetch an extra
+            // network stream just to decide whether to show the HDR control.
+            if (streamUri != null || currentUri.scheme == "file" || currentUri.scheme == "content") {
+                requestVideoSourceInfo()
+                applyHdrMode()
+            }
             loading.visibility = View.GONE
             if (positionMs > 0 && !ended && durationMs > 0) seek(positionMs, precise = true)
             if (resumed && wantsPlayback) startPlayback()
@@ -300,6 +322,7 @@ internal class FullscreenVideoPlayer(
         }
         video.setOnCompletionListener { playbackEnded() }
         video.setOnErrorListener { _, _, _ ->
+            releaseToneMapper()
             player = null
             showPlaybackError()
             true
@@ -367,6 +390,10 @@ internal class FullscreenVideoPlayer(
         videoInfoRequest?.cancel(true)
         sourceInfoRequested = false
         sourceVideoFormat = null
+        hdrButton.visibility = View.GONE
+        mappingFailed = false
+        decoderName = null
+        decoderType = null
         resetVideoFrameSample()
         val source = streamUri ?: currentUri
         if (livePlayer != null) {
@@ -420,6 +447,7 @@ internal class FullscreenVideoPlayer(
             background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0xD9000000.toInt(), Color.TRANSPARENT))
             addView(iconButton(R.drawable.player_back, activity.getString(R.string.back)) { activity.finish() }, LinearLayout.LayoutParams(dp(48), dp(48)))
             addView(title, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(6) })
+            if (!live) addView(hdrButton, LinearLayout.LayoutParams(dp(56), dp(48)))
             playlistButton?.let { addView(it, LinearLayout.LayoutParams(dp(48), dp(48))) }
             addView(rotateButton, LinearLayout.LayoutParams(dp(48), dp(48)))
             addView(castButton, LinearLayout.LayoutParams(dp(48), dp(48)))
@@ -628,6 +656,8 @@ internal class FullscreenVideoPlayer(
         errorDialog?.dismiss()
         livePlayer?.stop()
         video?.stopPlayback()
+        releaseToneMapper()
+        hdrMode = HdrMode.AUTO
         currentUri = uri
         streamUri = localHlsUri(url, uri)
         title.text = name
@@ -675,6 +705,16 @@ internal class FullscreenVideoPlayer(
     fun updateOrientation() {
         rotateButton.contentDescription = if (isLandscape) activity.getString(R.string.play_in_portrait) else activity.getString(R.string.play_in_landscape)
         if (Build.VERSION.SDK_INT >= 26) rotateButton.tooltipText = rotateButton.contentDescription
+        // Keep the information panel between the toolbar and the transport controls.
+        val config = activity.resources.configuration
+        val wide = isLandscape && config.screenWidthDp >= 600
+        videoInfo.setWide(wide)
+        videoInfo.layoutParams = (videoInfo.layoutParams as FrameLayout.LayoutParams).apply {
+            width = dp(if (wide) 452 else 244)
+            gravity = Gravity.LEFT or if (isLandscape) Gravity.TOP else Gravity.CENTER_VERTICAL
+            topMargin = if (isLandscape) dp(56) else 0
+            bottomMargin = if (isLandscape) dp(if (live) 104 else 136) else 0
+        }
         hideSystemBars()
     }
 
@@ -707,7 +747,7 @@ internal class FullscreenVideoPlayer(
         }
         if (show) {
             if (playlistPanel?.visibility != View.VISIBLE) updateTimeline()
-            if (wantsPlayback && resumed && !scrubbing && speedMenu == null && videoInfo.visibility != View.VISIBLE) {
+            if (wantsPlayback && resumed && !scrubbing && controlMenu == null && videoInfo.visibility != View.VISIBLE) {
                 handler.postDelayed(hideControls, 3_500)
             }
         }
@@ -719,6 +759,7 @@ internal class FullscreenVideoPlayer(
             closeVideoInfo()
         } else {
             videoInfo.visibility = View.VISIBLE
+            videoInfo.scrollTo(0, 0)
             infoSamplingStartedAt = SystemClock.elapsedRealtime()
             gestures.showInfoSelected(true)
             resetVideoFrameSample()
@@ -762,7 +803,9 @@ internal class FullscreenVideoPlayer(
                 bitrate = current?.bitrate ?: format.bitrate,
                 estimatedFps = current?.fps == null && format.estimatedFps,
                 estimatedBitrate = current?.bitrate == null && format.estimatedBitrate,
+                color = format.color?.takeIf { it.dynamicRange != null } ?: current?.color ?: format.color,
             )
+            applyHdrMode()
             if (videoInfo.visibility == View.VISIBLE) updateVideoInfo(sampleFrames = false)
         }
         val hls = streamUri != null || uri.lastPathSegment?.endsWith(".m3u8", ignoreCase = true) == true
@@ -806,6 +849,7 @@ internal class FullscreenVideoPlayer(
                 fieldsPerSecond = sample?.fieldsPerSecond,
                 samplesPerSecond = sample?.samplesPerSecond,
                 declaredFps = sample?.fps == null && fps != null,
+                color = PlaybackColor(liveFormat.sampleMimeType, liveFormat.colorInfo),
             )
         }
         val surface = liveView?.videoSurfaceView ?: video
@@ -813,7 +857,15 @@ internal class FullscreenVideoPlayer(
         if (sampleFrames) sampleVideoFrames()
         val sampling = liveFormat != null && sample == null && isPlaying &&
             SystemClock.elapsedRealtime() - infoSamplingStartedAt < 6_000
-        videoInfo.showValues(format.copy(size = format.size ?: decodedSize), outputSize, outputFps, sampling)
+        val name = if (Build.VERSION.SDK_INT >= 26) {
+            runCatching { player?.metrics?.getString(MediaPlayer.MetricsConstants.CODEC_VIDEO) }.getOrNull()
+        } else null
+        if (decoderName != name) {
+            decoderName = name
+            decoderType = decoderLabel(name)
+        }
+        videoInfo.showValues(format.copy(size = format.size ?: decodedSize), outputSize, outputFps, sampling,
+            decoderType?.let { activity.getString(it) } ?: name, hdrModeLabel(format.color))
     }
 
     private fun resetVideoFrameSample() {
@@ -913,7 +965,7 @@ internal class FullscreenVideoPlayer(
     }
 
     private fun chooseSpeed() {
-        speedMenu = PopupMenu(ContextThemeWrapper(activity, android.R.style.Theme_Material), speedButton).apply {
+        controlMenu = PopupMenu(ContextThemeWrapper(activity, android.R.style.Theme_Material), speedButton).apply {
             speeds.forEachIndexed { index, value ->
                 menu.add(0, index, index, speedLabel(value))
             }
@@ -926,12 +978,108 @@ internal class FullscreenVideoPlayer(
                 true
             }
             setOnDismissListener {
-                speedMenu = null
+                controlMenu = null
                 showControls(true)
             }
         }
         handler.removeCallbacks(hideControls)
-        speedMenu?.show()
+        controlMenu?.show()
+    }
+
+    private fun supportsNative(color: PlaybackColor) =
+        activity.window.decorView.display?.let { color.supportsNative(it.hdrTypes()) } ?: true
+
+    private fun hdrModeLabel(color: PlaybackColor?): String? {
+        if (color?.canMap != true || live) return color?.dynamicRange?.let { activity.getString(R.string.hdr_system) }
+        if (mappingFailed) return activity.getString(R.string.hdr_system)
+        if (toneMapper?.connected == false) return activity.getString(R.string.hdr_converting)
+        return if (hdrMode == HdrMode.AUTO) {
+            activity.getString(R.string.hdr_auto_output, if (toneMapper != null) "SDR" else "HDR")
+        } else activity.getString(hdrMode.label)
+    }
+
+    private fun chooseHdrMode() {
+        val color = sourceVideoFormat?.color ?: return
+        if (!color.canMap || player == null) return
+        controlMenu = PopupMenu(ContextThemeWrapper(activity, android.R.style.Theme_Material), hdrButton).apply {
+            for (mode in HdrMode.entries) {
+                menu.add(0, mode.ordinal, mode.ordinal, mode.label).isEnabled =
+                    mode != HdrMode.NATIVE || supportsNative(color)
+            }
+            menu.setGroupCheckable(0, true, true)
+            menu.findItem(hdrMode.ordinal)?.isChecked = true
+            setOnMenuItemClickListener { item ->
+                hdrMode = HdrMode.entries[item.itemId]
+                mappingFailed = false
+                applyHdrMode()
+                true
+            }
+            setOnDismissListener {
+                controlMenu = null
+                showControls(true)
+            }
+        }
+        handler.removeCallbacks(hideControls)
+        controlMenu?.show()
+    }
+
+    private fun applyHdrMode() {
+        val current = player ?: return
+        val color = sourceVideoFormat?.color
+        val available = color?.canMap == true && current.videoWidth > 0 && current.videoHeight > 0
+        hdrButton.visibility = if (available) View.VISIBLE else View.GONE
+        val native = available && supportsNative(color)
+        if (available && !native && hdrMode == HdrMode.NATIVE) hdrMode = HdrMode.AUTO
+        val map = available && !mappingFailed &&
+            (hdrMode == HdrMode.SDR || (hdrMode == HdrMode.AUTO && !native))
+        if (map && toneMapper == null) {
+            val mapper = VideoToneMapper(current, requireNotNull(video).holder, onReady = ::refreshOutput, onFailure = {
+                mappingFailed = true
+                hdrMode = HdrMode.AUTO
+                releaseToneMapper(restore = true)
+                Toast.makeText(activity, R.string.hdr_unavailable, Toast.LENGTH_SHORT).show()
+                refreshOutput()
+            })
+            toneMapper = mapper
+            mapper.start(activity, requireNotNull(color.info))
+        } else if (!map && toneMapper != null) {
+            releaseToneMapper(restore = true)
+            refreshOutput()
+        }
+        updateHdrButton()
+    }
+
+    private fun refreshOutput() {
+        // A paused decoder needs to render the current frame again after switching surfaces.
+        if (resumed && !wantsPlayback && !ended && !pendingSeek) seek(positionMs, precise = true)
+        updateHdrButton()
+        resetVideoFrameSample()
+    }
+
+    private fun updateHdrButton() {
+        val mode = hdrModeLabel(sourceVideoFormat?.color) ?: return
+        hdrButton.text = when {
+            mappingFailed -> "HDR"
+            toneMapper?.connected == false -> "…"
+            toneMapper != null -> "SDR"
+            else -> "HDR"
+        }
+        hdrButton.setTextColor(if (hdrMode == HdrMode.AUTO) Color.WHITE else accent)
+        hdrButton.contentDescription = activity.getString(R.string.hdr_action, mode)
+        if (videoInfo.visibility == View.VISIBLE) updateVideoInfo(sampleFrames = false)
+    }
+
+    private fun releaseToneMapper(restore: Boolean = false) {
+        val previous = toneMapper ?: return
+        toneMapper = null
+        if (!previous.release(restore) && restore && !released) {
+            // Some decoders cannot change their output surface while running.
+            // Reopen the current item at the saved position without resetting the playlist.
+            player = null
+            pendingSeek = false
+            loading.visibility = View.VISIBLE
+            video?.setVideoURI(streamUri ?: currentUri)
+        }
     }
 
     private fun setTemporaryPlaybackRate(rate: Float?): Boolean {
@@ -1048,7 +1196,7 @@ internal class FullscreenVideoPlayer(
         livePlayer?.pause()
         if (player != null) video?.pause()
         activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        speedMenu?.dismiss()
+        controlMenu?.dismiss()
         handler.removeCallbacksAndMessages(null)
     }
 
@@ -1063,6 +1211,7 @@ internal class FullscreenVideoPlayer(
         capturePosition()
         state.putInt("positionMs", positionMs)
         state.putFloat("speed", speed)
+        state.putString("hdrMode", hdrMode.name)
         state.putBoolean("muted", muted)
         state.putBoolean("playing", wantsPlayback)
         state.putBoolean("ended", ended)
@@ -1094,13 +1243,14 @@ internal class FullscreenVideoPlayer(
         removePlaylistBack?.invoke()
         removePlaylistBack = null
         gestures.release()
-        speedMenu?.dismiss()
+        controlMenu?.dismiss()
         errorDialog?.dismiss()
         handler.removeCallbacksAndMessages(null)
         chrome.animate().cancel()
         liveView?.player = null
         livePlayer?.release()
         video?.stopPlayback()
+        releaseToneMapper()
     }
 
     private fun speedLabel(value: Float) = "${value.toString().removeSuffix(".0")}×"
