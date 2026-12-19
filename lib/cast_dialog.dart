@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import 'android_storage.dart';
 import 'cast_shortcut_button.dart';
+import 'cast_sdr.dart';
 import 'dlna_cast.dart';
 import 'live_cast_transcoder.dart' show CastVideoFormat;
 import 'video_download_dialog.dart' show VideoSelection;
@@ -788,6 +789,8 @@ class _CastRemotePageState extends State<CastRemotePage> {
     });
     try {
       await action();
+    } on CastSdrFailure {
+      if (mounted) setState(() => _error = appText('无法转换为 SDR，已保留原播放模式'));
     } catch (_) {
       if (mounted) setState(() => _error = appText('电视未响应，请重试'));
     } finally {
@@ -1107,6 +1110,51 @@ class _CastRemotePageState extends State<CastRemotePage> {
                         final loading =
                             _formatDelay?.isActive == true ||
                             snapshot.connectionState == ConnectionState.waiting;
+                        final color = session.live
+                            ? CastColor.unknown
+                            : session.sourceColor;
+                        if (!loading &&
+                            (color == CastColor.pq || color == CastColor.hlg)) {
+                          final hdr = color == CastColor.hlg
+                              ? 'HDR (HLG)'
+                              : 'HDR (PQ)';
+                          return Column(
+                            children: [
+                              if (!session.sdrOutput)
+                                _videoFormatSummary(
+                                  snapshot.data,
+                                  loading: false,
+                                ),
+                              const SizedBox(height: 8),
+                              Text(
+                                session.sdrOutput ? '$hdr → SDR · H.264' : hdr,
+                              ),
+                              const SizedBox(height: 8),
+                              SegmentedButton<bool>(
+                                showSelectedIcon: false,
+                                segments: [
+                                  ButtonSegment(
+                                    value: false,
+                                    label: Text(appText('原画')),
+                                  ),
+                                  ButtonSegment(
+                                    value: true,
+                                    label: Text(appText('SDR 兼容')),
+                                  ),
+                                ],
+                                selected: {session.sdrOutput},
+                                onSelectionChanged: busy
+                                    ? null
+                                    : (choice) => _run(
+                                        () =>
+                                            session.setSdrOutput(choice.single),
+                                      ),
+                              ),
+                              if (session.switching)
+                                const LinearProgressIndicator(),
+                            ],
+                          );
+                        }
                         return _videoFormatSummary(
                           loading ? null : snapshot.data,
                           loading: loading,

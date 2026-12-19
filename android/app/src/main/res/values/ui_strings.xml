@@ -26,7 +26,8 @@
     <string name="authorized_folder">Authorized folder</string>
     <string name="download_task">Download task</string>
     <string name="quick_transfer_notification">File transfer</string>
-    <string name="quick_transfer_select_destination">File transfer · Choosing a save folder</string>
+    <string name="quick_transfer_send_active">File transfer · Sending</string>
+    <string name="quick_transfer_receive_active">File transfer · Receiving</string>
     <string name="downloading_app_title">lightly · Downloading</string>
     <string name="tap_to_view_downloads">Tap to view downloads</string>
     <string name="lock_playback_controls">Lock playback controls</string>

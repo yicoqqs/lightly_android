@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightly_android/cast_dialog.dart';
+import 'package:lightly_android/cast_sdr.dart';
 import 'package:lightly_android/dlna_cast.dart';
 import 'package:lightly_android/live_cast_transcoder.dart';
 import 'package:lightly_android/video_playlist.dart';
@@ -22,6 +23,15 @@ class _RemoteSession extends Fake implements CastSession {
       );
 
   final seeks = <Duration>[];
+  @override
+  CastColor sourceColor = CastColor.unknown;
+  @override
+  bool sdrOutput = false;
+  @override
+  Future<void> setSdrOutput(bool enabled) async {
+    sdrOutput = enabled;
+  }
+
   final volumeChanges = <int>[];
   Duration reported = const Duration(seconds: 25);
   int reportedVolume = 23;
@@ -509,6 +519,46 @@ void main() {
     expect(value(), session.reported.inMilliseconds);
     expect(find.text('电视未能跳转到所选进度'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('HDR remote switches to SDR and back', (tester) async {
+    final session = _RemoteSession()..sourceColor = CastColor.pq;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: CastRemotePage(session: session, onStop: () async {}),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('HDR (PQ)'), findsOneWidget);
+    await tester.tap(find.text('SDR 兼容'));
+    await tester.pumpAndSettle();
+    expect(find.text('HDR (PQ) → SDR · H.264'), findsOneWidget);
+    await tester.tap(find.text('原画'));
+    await tester.pumpAndSettle();
+    expect(session.sdrOutput, isFalse);
+  });
+
+  testWidgets('SDR and Dolby Vision do not offer unsupported mapping', (
+    tester,
+  ) async {
+    for (final color in [CastColor.sdr, CastColor.dolbyVision]) {
+      final session = _RemoteSession()..sourceColor = color;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: CastRemotePage(
+              key: ValueKey(color),
+              session: session,
+              onStop: () async {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('SDR 兼容'), findsNothing);
+    }
   });
 
   testWidgets('the remote displays resolution, bitrate and frame rate', (

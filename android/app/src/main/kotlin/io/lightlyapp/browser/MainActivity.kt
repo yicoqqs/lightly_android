@@ -46,11 +46,13 @@ class MainActivity : FlutterActivity() {
     private val webFullscreen = WebFullscreen(this)
     private var downloadFilePicker: MethodChannel.Result? = null
     private var pendingPhotoSave: Pair<() -> Unit, MethodChannel.Result>? = null
+    private var pendingVideoAccess: MethodChannel.Result? = null
     private var scanResult: MethodChannel.Result? = null
     private var mediaResult: MethodChannel.Result? = null
     private var localVideoPicker: MethodChannel.Result? = null
     private val liveTvChecks = LiveTvPlaybackChecks(this)
     private val castDocuments = lazy { CastDocuments(this, ::verifiedVideoDocument) }
+    private val castSdr by lazy { CastSdr(applicationContext) }
     private val directPublicDownloadRoot: File? by lazy {
         if (Build.VERSION.SDK_INT < 30) null
         else File(publicDownloadPath()).takeIf(PublicDownloads::supportsDirectWrites)
@@ -177,6 +179,11 @@ class MainActivity : FlutterActivity() {
 
     private fun verifiedVideoDocument(uri: Uri): Uri {
         require(uri.scheme == "content")
+        // MediaStore enforces the user's video permission (including partial access).
+        if (Build.VERSION.SDK_INT >= 29 && PublicDownloads.isVideoUri(uri)) {
+            requireNotNull(contentResolver.openFileDescriptor(uri, "r")).close()
+            return uri
+        }
         // Our FileProvider restricts access to its configured download roots.
         if (uri.authority == "$packageName.download_files") return uri
         if (checkUriPermission(uri, android.os.Process.myPid(), android.os.Process.myUid(),
@@ -374,6 +381,21 @@ class MainActivity : FlutterActivity() {
                         },
                     )
                     saveBrowserPhoto(result) { BrowserPhotoAlbum.save(applicationContext, request, it) }
+                } else if (call.method == "requestLocalVideoAccess") {
+                    val permission = if (Build.VERSION.SDK_INT >= 33)
+                        Manifest.permission.READ_MEDIA_VIDEO else Manifest.permission.READ_EXTERNAL_STORAGE
+                    val selected = Build.VERSION.SDK_INT >= 34 &&
+                        checkSelfPermission(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
+                    if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED || selected) {
+                        result.success(null)
+                    } else if (pendingVideoAccess != null) {
+                        result.success(null)
+                    } else {
+                        pendingVideoAccess = result
+                        requestPermissions(if (Build.VERSION.SDK_INT >= 34)
+                            arrayOf(permission, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+                            else arrayOf(permission), 4124)
+                    }
                 } else if (call.method == "listDownloadFolders" || call.method == "createDownloadFolder") {
                     Thread {
                         try {
@@ -384,7 +406,8 @@ class MainActivity : FlutterActivity() {
                             } else if (tree != null) {
                                 DownloadDocuments.entries(contentResolver, tree)
                             } else if (Build.VERSION.SDK_INT >= 29) {
-                                PublicDownloads.entries(applicationContext, call.argument<String>("relative").orEmpty())
+                                PublicDownloads.entries(applicationContext, call.argument<String>("relative").orEmpty(),
+                                    call.argument<Boolean>("includeVideos") == true)
                             } else emptyList<Map<String, Any>>()
                             runOnUiThread { result.success(data) }
                         } catch (_: Exception) {
@@ -667,6 +690,8 @@ class MainActivity : FlutterActivity() {
                     }
                 } else if (call.method in CastDocuments.methods) {
                     castDocuments.value.handle(call, result)
+                } else if (call.method in CastSdr.methods) {
+                    castSdr.handle(call, result)
                 } else if (call.method == "readCastVideoFormat") {
                     val uri = webAddress(call.argument<String>("source"))
                     if (uri == null) {
@@ -845,6 +870,10 @@ class MainActivity : FlutterActivity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         quickTransfer?.permissionResult(requestCode)
+        if (requestCode == 4124) {
+            pendingVideoAccess?.success(null)
+            pendingVideoAccess = null
+        }
         if (requestCode == SAVE_PHOTO_PERMISSION) {
             val (write, result) = pendingPhotoSave ?: return
             pendingPhotoSave = null
@@ -882,6 +911,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        pendingVideoAccess?.success(null)
+        pendingVideoAccess = null
         liveTvChecks.cancel()
         searchKeyboardMotion?.close()
         searchKeyboardMotion = null
@@ -890,6 +921,7 @@ class MainActivity : FlutterActivity() {
         quickTransfer?.close()
         quickTransfer = null
         if (castDocuments.isInitialized()) castDocuments.value.close()
+        castSdr.close()
         MobileMediaActivity.playlistChannel?.setMethodCallHandler(null)
         MobileMediaActivity.playlistChannel = null
         MobileMediaActivity.livePlaylistChannel = null

@@ -891,6 +891,7 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
           if (receiving) ...[
             const SizedBox(height: 4),
             LinearProgressIndicator(value: fraction),
+            _transferStats(device, total),
           ],
         ],
       ),
@@ -1312,28 +1313,52 @@ class _QuickTransferPageState extends State<QuickTransferPage> {
         ],
       );
 
+  Widget _transferStats(Map data, int? total) {
+    final sent = formatTransferBytes(data['transferred'] as int? ?? 0);
+    final speed = formatTransferBytes(data['speed'] as int? ?? 0);
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        spacing: 12,
+        runSpacing: 4,
+        children: [
+          Text(
+            total == null ? sent : '$sent / ${formatTransferBytes(total)}',
+            style: theme.textTheme.bodyMedium,
+          ),
+          Text(
+            '$speed/s',
+            style: theme.textTheme.labelLarge?.copyWith(
+              color: theme.colorScheme.primary,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _progress(String title) {
     final bytes = _state['transferred'] as int? ?? 0;
     final total = _state['bytes'] as int?;
-    final speed = _state['speed'] as int? ?? 0;
+    final fraction = total != null && total > 0
+        ? (bytes / total).clamp(0.0, 1.0).toDouble()
+        : null;
     return _TransferCard(
       icon: Icons.swap_vert_rounded,
       title: appText(title),
       subtitle: _state['file'] as String?,
       children: [
-        LinearProgressIndicator(
-          value: total != null && total > 0
-              ? (bytes / total).clamp(0.0, 1.0).toDouble()
-              : null,
-        ),
+        LinearProgressIndicator(value: fraction),
+        _transferStats(_state, total),
         _note(
           [
             appText('{0}/{1} 个文件', [
               _state['completed'] ?? 0,
               _state['files'] ?? 0,
             ]),
-            formatTransferBytes(bytes),
-            if (speed > 0) formatTransferBytes(speed) + '/s',
+            if (fraction != null) '${(fraction * 100).floor()}%',
           ].join(' · '),
         ),
         _cancel('取消传输'),

@@ -60,27 +60,40 @@ internal object PublicDownloads {
         }
     }
 
-    fun entries(context: Context, relative: String): List<Map<String, Any>> {
+    fun entries(context: Context, relative: String, includeVideos: Boolean = false): List<Map<String, Any>> {
         val parent = publicPath(relative)
         val folders = mutableMapOf<String, Long>()
         val files = mutableListOf<Map<String, Any>>()
+        val fileNames = mutableSetOf<String>()
         val columns = arrayOf(MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.DATE_MODIFIED,
             MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns._ID)
         val pathColumn = MediaStore.MediaColumns.RELATIVE_PATH
-        requireNotNull(context.contentResolver.query(collection, columns,
-            "($pathColumn = ? OR $pathColumn LIKE ?) AND $pending = 0", arrayOf(parent, "$parent%"), null)).use { cursor ->
-            while (cursor.moveToNext()) {
-                val path = cursor.getString(0) ?: continue
-                val modified = cursor.getLong(1) * 1000L
-                if (path == parent) {
-                    val name = cursor.getString(2) ?: continue
-                    files.add(mapOf("name" to name, "modified" to modified, "folder" to false,
-                        "size" to cursor.getLong(3),
-                        "uri" to ContentUris.withAppendedId(collection, cursor.getLong(4)).toString()))
-                } else if (path.startsWith(parent)) {
-                    val child = path.removePrefix(parent).substringBefore('/')
-                    if (child.isNotEmpty()) folders[child] = maxOf(folders[child] ?: 0L, modified)
+        fun read(source: Uri, readOnly: Boolean) {
+            context.contentResolver.query(source, columns,
+                "($pathColumn = ? OR $pathColumn LIKE ?) AND $pending = 0", arrayOf(parent, "$parent%"), null)?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val path = cursor.getString(0) ?: continue
+                    val modified = cursor.getLong(1) * 1000L
+                    if (path == parent) {
+                        val name = cursor.getString(2) ?: continue
+                        if (!fileNames.add(name)) continue
+                        files.add(mapOf("name" to name, "modified" to modified, "folder" to false,
+                            "readOnly" to readOnly,
+                            "size" to cursor.getLong(3),
+                            "uri" to ContentUris.withAppendedId(source, cursor.getLong(4)).toString()))
+                    } else if (path.startsWith(parent)) {
+                        val child = path.removePrefix(parent).substringBefore('/')
+                        if (child.isNotEmpty()) folders[child] = maxOf(folders[child] ?: 0L, modified)
+                    }
                 }
+            }
+        }
+        read(collection, false)
+        if (includeVideos) {
+            try {
+                read(MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), true)
+            } catch (_: SecurityException) {
+                // The user may have declined or revoked video access.
             }
         }
         return folders.map { (name, modified) -> mapOf("name" to name, "modified" to modified, "folder" to true) } + files
@@ -147,6 +160,13 @@ internal object PublicDownloads {
         uri.scheme == collection.scheme && uri.authority == collection.authority &&
             uri.pathSegments.dropLast(1) == collection.pathSegments &&
             uri.pathSegments.lastOrNull()?.toLongOrNull() != null
+
+    fun isVideoUri(uri: Uri): Boolean {
+        val videos = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        return uri.scheme == videos.scheme && uri.authority == videos.authority &&
+            uri.pathSegments.dropLast(1) == videos.pathSegments &&
+            uri.pathSegments.lastOrNull()?.toLongOrNull() != null
+    }
 
     fun save(context: Context, task: String, files: List<File>, roots: List<File>, relative: String, tree: Uri?) {
         val journal = context.getSharedPreferences("public-downloads", Context.MODE_PRIVATE)

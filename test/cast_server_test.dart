@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:lightly_android/android_storage.dart';
 import 'package:lightly_android/cast_server.dart';
+import 'package:lightly_android/cast_sdr.dart';
 import 'package:lightly_android/dlna_cast.dart';
 import 'package:lightly_android/live_cast_transcoder.dart';
 import 'package:lightly_android/video_playlist.dart';
@@ -48,6 +49,58 @@ final class _CastTestFiles extends IOOverrides {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   HttpOverrides.global = _CastTestHttpOverrides();
+
+  test(
+    'SDR output follows appended fragments and releases the exporter',
+    () async {
+      final dir = await Directory.systemTemp.createTemp('sdr-test');
+      addTearDown(() => dir.delete(recursive: true));
+      final file = File('${dir.path}/stream.mp4');
+      final initial = Uint8List(65536)..[0] = 17;
+      await file.writeAsBytes(initial);
+      var polls = 0;
+      var stops = 0;
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(androidDownloads, (call) async {
+        switch (call.method) {
+          case 'startCastSdr':
+            expect(call.arguments['offset'], 3000);
+            return file.path;
+          case 'pollCastSdr':
+            if (++polls < 4) return 'running';
+            await file.writeAsBytes([31, 32], mode: FileMode.append);
+            return 'done';
+          case 'stopCastSdr':
+            stops++;
+            return null;
+          default:
+            throw MissingPluginException();
+        }
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(androidDownloads, null),
+      );
+      final stream = CastSdrStream('test', const Duration(seconds: 3));
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      server.listen((request) => stream.serve(request, 'DLNA.ORG_OP=00'));
+      final uri = Uri.parse('http://127.0.0.1:${server.port}/test.mp4');
+      await stream.start(uri, false);
+      final client = HttpClient();
+      addTearDown(() => client.close(force: true));
+      final response = await (await client.getUrl(uri)).close();
+      expect(response.headers.contentType?.mimeType, 'video/mp4');
+      expect(await response.expand((chunk) => chunk).toList(), [
+        ...initial,
+        31,
+        32,
+      ]);
+      await stream.close();
+      await stream.close();
+      expect(stops, 1);
+    },
+  );
   test(
     'advertises a live MPEG stream before the TV requests its media',
     () async {

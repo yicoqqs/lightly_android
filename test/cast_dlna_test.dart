@@ -16,6 +16,7 @@ void main() {
   <device>
     <deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>
     <friendlyName>&#23458;&#21381;&#30005;&#35270;</friendlyName>
+    <UDN>uuid:living-room-tv</UDN>
     <manufacturer>Xiaomi</manufacturer>
     <modelName>Mi TV 4A</modelName>
     <serviceList>
@@ -351,6 +352,7 @@ void main() {
     final restored = CastDevice.fromJson(device.toJson());
     expect(restored, isNotNull);
     expect(restored!.controlUrl, device.controlUrl);
+    expect(restored.udn, 'uuid:living-room-tv');
     expect(restored.name, device.name);
     expect(restored.transportDescriptionUrl, device.transportDescriptionUrl);
     expect(restored.renderingControlUrl, device.renderingControlUrl);

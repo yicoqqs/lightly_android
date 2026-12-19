@@ -102,7 +102,8 @@ class _DirectoryEntry {
     : modified = stat.modified,
       size = stat.size,
       folder = stat.type == FileSystemEntityType.directory,
-      treeUri = null;
+      treeUri = null,
+      readOnly = false;
 
   _DirectoryEntry.shared(
     this.name,
@@ -110,6 +111,7 @@ class _DirectoryEntry {
     this.treeUri, {
     required this.folder,
     required this.size,
+    this.readOnly = false,
   }) : entity = null;
 
   final FileSystemEntity? entity;
@@ -118,9 +120,10 @@ class _DirectoryEntry {
   final int size;
   final bool folder;
   final String? treeUri;
+  final bool readOnly;
   String? get source => entity?.path ?? treeUri;
   String get key => entity?.path ?? treeUri ?? name;
-  bool get canManage => entity != null || treeUri != null;
+  bool get canManage => !readOnly && source != null;
   Future<int?>? _childCount;
 
   Future<int?> get childCount => _childCount ??= _count();
@@ -178,6 +181,7 @@ class _DownloadDirectoryPageState extends State<DownloadDirectoryPage> {
   String? get _tree => _treeTrail.lastOrNull;
   bool get _busy => _creating || _managing;
   bool get _pickingVideo => widget.videoOnly;
+  Future<void>? _videoAccess;
   bool get _isPublic => _location == _StorageLocation.phone;
   bool get _readsPublicFiles =>
       _isPublic && AndroidStorage.directPublicDownloads == _root.path;
@@ -277,12 +281,22 @@ class _DownloadDirectoryPageState extends State<DownloadDirectoryPage> {
     String? treeUri,
   }) async {
     final tree = treeUri ?? _tree;
-    if (tree != null || (_isPublic && !_readsPublicFiles)) {
-      final rows = await androidDownloads
-          .invokeListMethod<Map<Object?, Object?>>('listDownloadFolders', {
-            'relative': parts.join('/'),
-            'treeUri': tree,
-          });
+    if (tree != null || (_isPublic && (!_readsPublicFiles || _pickingVideo))) {
+      if (tree == null && _pickingVideo) {
+        await (_videoAccess ??= _requestVideoAccess());
+      }
+      final List<Map<Object?, Object?>>? rows;
+      try {
+        rows = await androidDownloads
+            .invokeListMethod<Map<Object?, Object?>>('listDownloadFolders', {
+              'relative': parts.join('/'),
+              'treeUri': tree,
+              if (tree == null && _pickingVideo) 'includeVideos': true,
+            });
+      } on PlatformException {
+        if (tree == null && _readsPublicFiles) return _readFiles(parts);
+        rethrow;
+      }
       DateTime? modified(Object? value) => value is int && value > 0
           ? DateTime.fromMillisecondsSinceEpoch(value)
           : null;
@@ -298,9 +312,20 @@ class _DownloadDirectoryPageState extends State<DownloadDirectoryPage> {
               row['uri'] as String?,
               folder: row['folder'] != false,
               size: row['size'] as int? ?? 0,
+              readOnly: row['readOnly'] == true,
             ),
       ];
       if (tree == null) {
+        if (_readsPublicFiles) {
+          try {
+            final local = await _readFiles(parts);
+            final names = local.map((entry) => entry.name).toSet();
+            entries.removeWhere((entry) => names.contains(entry.name));
+            entries.addAll(local);
+          } on FileSystemException {
+            // The MediaStore entries remain available if direct access fails.
+          }
+        }
         final existing = entries.map((entry) => entry.name).toSet();
         for (final name in _draftPublicFolders[parts.join('/')] ?? <String>{}) {
           if (!existing.contains(name)) {
@@ -312,6 +337,20 @@ class _DownloadDirectoryPageState extends State<DownloadDirectoryPage> {
       }
       return entries;
     }
+    return _readFiles(parts);
+  }
+
+  Future<void> _requestVideoAccess() async {
+    try {
+      await androidDownloads.invokeMethod<void>('requestLocalVideoAccess');
+    } on PlatformException {
+      // Keep the app's own downloads available.
+    } on MissingPluginException {
+      // The platform may not provide a media permission picker.
+    }
+  }
+
+  Future<List<_DirectoryEntry>> _readFiles(List<String> parts) async {
     if (parts.isEmpty && !await _root.exists()) return [];
     final directory = await _validatedDirectory(parts);
     final entries = <_DirectoryEntry>[];
@@ -943,7 +982,7 @@ class _DownloadDirectoryPageState extends State<DownloadDirectoryPage> {
         widget.onCastVideo != null &&
         single != null &&
         !single.folder &&
-        single.canManage &&
+        single.source != null &&
         isPlaylistVideo(single.name);
     final canQuickTransfer =
         widget.onAddToQuickTransfer != null &&
@@ -1029,7 +1068,7 @@ class _DownloadDirectoryPageState extends State<DownloadDirectoryPage> {
           ? () => _toggleSelection(entry)
           : entry.folder
           ? () => _navigate([..._parts, entry.name], treeUri: entry.treeUri)
-          : entry.canManage
+          : entry.source != null
           ? () => _openEntry(entry)
           : null,
     );

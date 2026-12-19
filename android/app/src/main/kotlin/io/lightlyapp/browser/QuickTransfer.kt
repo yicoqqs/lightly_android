@@ -107,7 +107,6 @@ internal class QuickTransfer(
     private data class ReceiptFile(val id: Long, val path: List<String>, val write: Boolean = false)
     private val archiveExtractionLock = Any()
     private var pendingPicker: Picker? = null
-    private var receiveFolderServiceFor: ReceiveChoice? = null
     private var pendingAlbumPermission: PendingAlbum? = null
     private var selectedReceiveFolder: ReceiveTarget.Folder? = null
     @Volatile private var sendFolder = preferences.getString(lastSendFolder, null)?.let(Uri::parse)
@@ -425,7 +424,6 @@ internal class QuickTransfer(
         pendingPicker = null
         if (request == RECEIVE_FOLDER) {
             val choice = picker.receiveChoice
-            stopReceiveFolderService(choice)
             if (choice != null && activeDestination() === choice) {
                 val uri = data?.data?.takeIf { result == Activity.RESULT_OK }
                 if (uri == null) publishReceiveFolder()
@@ -563,34 +561,15 @@ internal class QuickTransfer(
     }
 
     private fun chooseReceiveFolder(choice: ReceiveChoice) {
-        if (current["receiveFolderBusy"] == true || pendingPicker != null || receiveFolderServiceFor != null) return
-        receiveFolderServiceFor = choice
+        if (current["receiveFolderBusy"] == true || pendingPicker != null ||
+            activeDestination() !== choice || activity.isFinishing || activity.isDestroyed) return
         publishReceiveFolder(busy = true)
-        val openPicker = {
-            if (activeDestination() !== choice || activity.isFinishing || activity.isDestroyed) {
-                stopReceiveFolderService(choice)
-            } else {
-                try {
-                    pick(RECEIVE_FOLDER, receiveChoice = choice)
-                } catch (error: Exception) {
-                    Log.w("LightlyTransfer", "Could not open the receive folder picker: ${error.javaClass.simpleName}")
-                    stopReceiveFolderService(choice)
-                    publishReceiveFolder(pickerUnavailable = true)
-                }
-            }
-        }
         try {
-            QuickTransferFolderService.start(activity, main, openPicker)
+            pick(RECEIVE_FOLDER, receiveChoice = choice)
         } catch (error: Exception) {
-            Log.w("LightlyTransfer", "Could not start protection for the receive folder picker: ${error.javaClass.simpleName}")
-            openPicker()
+            Log.w("LightlyTransfer", "Could not open the receive folder picker: ${error.javaClass.simpleName}")
+            publishReceiveFolder(pickerUnavailable = true)
         }
-    }
-
-    private fun stopReceiveFolderService(choice: ReceiveChoice? = receiveFolderServiceFor) {
-        if (choice == null || receiveFolderServiceFor !== choice) return
-        receiveFolderServiceFor = null
-        QuickTransferFolderService.stop(activity)
     }
 
     private fun selectReceiveFolder(choice: ReceiveChoice, uri: Uri, flags: Int) {
@@ -975,7 +954,6 @@ internal class QuickTransfer(
 
     private fun begin(status: String): QuickTransferRun {
         running?.close()
-        stopReceiveFolderService()
         val job = QuickTransferRun()
         running = job
         activeShare = null
@@ -987,6 +965,12 @@ internal class QuickTransfer(
         hotspotSelection.set(null)
         radarHotspots = emptyMap()
         publish(status)
+        return job
+    }
+
+    private fun transferJob(status: String, sending: Boolean = false): QuickTransferRun {
+        val job = begin(status)
+        QuickTransferForegroundService.protect(activity.applicationContext, sending)?.let { job.own(it) }
         return job
     }
 
@@ -1021,8 +1005,8 @@ internal class QuickTransfer(
     private fun publish(status: String, details: Map<String, Any?> = emptyMap()) {
         current = details + ("status" to status)
         sink?.success(current)
-        val keepOn = status in setOf("sharing", "hotspot_connected", "hotspot_sender_choice", "pairing_code",
-            "checking_conflicts", "receive_conflicts", "queued", "receiving")
+        val keepOn = status in setOf("hotspot_connected", "hotspot_sender_choice", "pairing_code",
+            "checking_conflicts", "receive_conflicts")
         val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
         if (keepOn && (activity.window.attributes.flags and flag) == 0) {
             keepsScreenOn = true
@@ -1117,7 +1101,7 @@ internal class QuickTransfer(
     }
 
     private fun discoverHotspotSender(hotspot: QuickTransferNetwork.RadarHotspot) {
-        val job = begin("finding_hotspot")
+        val job = transferJob("finding_hotspot")
         work(job, "hotspot_connect_failed") {
             val connection = try {
                 network.connectDiscoverableHotspot(job, hotspot)
@@ -1235,7 +1219,7 @@ internal class QuickTransfer(
     }
 
     private fun startSender(useHotspot: Boolean, systemHotspotOnly: Boolean = false, pairingCode: String?) {
-        val job = begin("starting")
+        val job = transferJob("starting", sending = true)
         val selected = sources
         work(job, "send_failed") {
             val hotspot = if (useHotspot) {
@@ -1587,7 +1571,7 @@ internal class QuickTransfer(
     }
 
     private fun startReceiver(ticket: Ticket, useHotspot: Boolean) {
-        val job = begin(if (useHotspot) "joining_hotspot" else "connecting")
+        val job = transferJob(if (useHotspot) "joining_hotspot" else "connecting")
         work(job, "connect_failed", ticket) {
             val offer = ticket.offer
             val route = when (val host = offer.host) {
@@ -1712,7 +1696,6 @@ internal class QuickTransfer(
             throw IOException("offer_expired", error)
         } finally {
             destination.compareAndSet(choice, null)
-            main.post { stopReceiveFolderService(choice) }
             if (previews != null) {
                 incomingThumbnails.compareAndSet(previews, null)
                 job.release(previews)
@@ -1943,7 +1926,9 @@ internal class QuickTransfer(
     }
 
     private class Progress(private val publish: (Map<String, Any?>) -> Unit) {
-        private val started = SystemClock.elapsedRealtime()
+        private var sampleTime = SystemClock.elapsedRealtime()
+        private var sampleBytes = 0L
+        private var speed = 0L
         private var lastReported = 0L
         var bytes = 0L
         var completed = 0
@@ -1952,8 +1937,14 @@ internal class QuickTransfer(
             val now = SystemClock.elapsedRealtime()
             if (!force && now - lastReported < 250) return
             lastReported = now
+            val elapsed = now - sampleTime
+            if (elapsed >= 1000 || (speed == 0L && elapsed >= 250)) {
+                speed = (bytes - sampleBytes) * 1000L / elapsed
+                sampleTime = now
+                sampleBytes = bytes
+            }
             publish(mapOf("transferred" to bytes, "completed" to completed,
-                "file" to file, "speed" to (bytes * 1_000.0 / (now - started).coerceAtLeast(1)).toLong()))
+                "file" to file, "speed" to speed))
         }
     }
 
@@ -2012,7 +2003,6 @@ internal class QuickTransfer(
         running = null
         activeShare = null
         job?.close()
-        stopReceiveFolderService()
         pairing.set(null)
         destination.set(null)
         receiveConflicts.set(null)

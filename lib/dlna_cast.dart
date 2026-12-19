@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 
 import 'android_storage.dart';
 import 'cast_server.dart';
+import 'cast_sdr.dart';
 import 'live_cast_transcoder.dart';
 import 'video_playlist.dart';
 import 'app_language.dart';
@@ -21,6 +22,7 @@ class CastDevice {
     required this.location,
     required this.controlUrl,
     required this.serviceType,
+    this.udn,
     this.transportDescriptionUrl,
     this.renderingControlUrl,
     this.renderingControlType,
@@ -32,16 +34,45 @@ class CastDevice {
   final Uri location;
   final Uri controlUrl;
   final String serviceType;
+  final String? udn;
   final Uri? transportDescriptionUrl;
   final Uri? renderingControlUrl;
   final String? renderingControlType;
 
   String get host => controlUrl.host;
 
+  Future<bool> _sdrPreference([bool? enabled]) async {
+    if (!Platform.isAndroid) return false;
+    try {
+      return await androidDownloads.invokeMethod<bool>('castColorPreference', {
+            'id': udn?.isNotEmpty == true
+                ? udn
+                : jsonEncode([manufacturer, model, name, host]),
+            if (enabled != null) 'enabled': enabled,
+          }) ??
+          false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  Future<void> _applyColor(CastServer server, Duration? position) async {
+    if (server.direct || !await _sdrPreference()) return;
+    try {
+      await server.enableSdr(position ?? Duration.zero);
+    } catch (_) {
+      // An unsupported decoder must not block playback or playlist advance.
+      debugPrint('SDR export unavailable; keeping the source stream');
+    }
+  }
+
   Map<String, Object?> toJson() => {
     'name': name,
     'model': model,
     'manufacturer': manufacturer,
+    if (udn != null) 'udn': udn,
     'location': location.toString(),
     'controlUrl': controlUrl.toString(),
     'serviceType': serviceType,
@@ -63,6 +94,7 @@ class CastDevice {
       name: json['name'] as String? ?? '',
       model: json['model'] as String? ?? '',
       manufacturer: json['manufacturer'] as String? ?? '',
+      udn: json['udn'] as String?,
       location: Uri.tryParse(json['location'] as String? ?? '') ?? control,
       controlUrl: control,
       serviceType:
@@ -339,6 +371,7 @@ CastDevice? parseDeviceDescription(String xml, String location) {
     name: name == null || name.isEmpty ? base.host : name,
     model: _unescape(_tag(xml, 'modelName')) ?? '',
     manufacturer: _unescape(_tag(xml, 'manufacturer')) ?? '',
+    udn: _unescape(_tag(xml, 'UDN'))?.trim(),
     location: base,
     controlUrl: control,
     serviceType: transportType,
@@ -982,6 +1015,36 @@ class CastSession extends ChangeNotifier {
 
   CastDevice get device => _controller.device;
   String get mediaUrl => _server.playUrl;
+  CastColor get sourceColor => _server.color;
+  bool get sdrOutput => _server.converting;
+
+  Future<void> setSdrOutput(bool enabled) async {
+    if (live || !active || switching || enabled == sdrOutput) return;
+    final target = device;
+    final applied = await _changeColor(
+      enabled,
+      await _readPosition() ?? Duration.zero,
+    );
+    if (applied != null) await target._sdrPreference(enabled);
+  }
+
+  Future<Duration?> _changeColor(bool enabled, Duration at) =>
+      CastManager.instance._replaceCastServer(this, (previous) async {
+        final next = await CastServer.start(
+          media: media,
+          page: previous.sourcePage,
+          title: title,
+          host: device.host,
+          userAgent: previous.sourceUserAgent,
+        );
+        try {
+          if (enabled && !await next.enableSdr(at)) throw CastSdrFailure();
+          return next;
+        } catch (_) {
+          await next.close();
+          rethrow;
+        }
+      }, resumeAt: at);
   String get media => _media;
   String get title => _title;
   bool get backgroundEnabled => _backgroundEnabled;
@@ -1146,6 +1209,7 @@ class CastSession extends ChangeNotifier {
 
   Future<Duration> seek(Duration position) async {
     if (!active || switching) return position;
+    if (sdrOutput) return await _changeColor(true, position) ?? position;
     final server = _server;
     final controller = _controller;
     final relative = position - server.playbackOffset;
@@ -1212,7 +1276,9 @@ class CastSession extends ChangeNotifier {
       position: raw.position == null
           ? null
           : raw.position! + server.playbackOffset,
-      duration: server.originalDuration ?? raw.duration,
+      duration:
+          server.originalDuration ??
+          (server.converting ? _lastDuration : raw.duration),
     );
     if (identical(server, _server) && !_switching) {
       if (info.position case final position?
@@ -1591,13 +1657,14 @@ class CastManager {
             debugPrint('Live cast setup: ${failure.runtimeType}');
           }
         } else {
+          await device._applyColor(server, startPosition);
           await controller.setMedia(
             url: server.playUrl,
             title: title,
-            mime: mime ?? server.mime,
+            mime: server.converting ? server.mime : mime ?? server.mime,
             dlnaContentFeatures: server.dlnaContentFeatures,
           );
-          await controller.play(from: startPosition);
+          await controller.play(from: server.converting ? null : startPosition);
         }
         _current.value = started;
         if (!live) unawaited(started._checkPlaybackSpeedCapabilities());
@@ -1640,15 +1707,18 @@ class CastManager {
       final controller = DlnaController(device);
       var accepted = false;
       try {
+        if (!expected.live) await device._applyColor(server, position);
         await controller.setMedia(
           url: server.playUrl,
           title: expected.title,
           dlnaContentFeatures: server.dlnaContentFeatures,
-          mime: expected._mime ?? server.mime,
+          mime: server.converting ? server.mime : expected._mime ?? server.mime,
         );
         accepted = true;
         await controller.play(
-          from: position == null ? null : position - server.playbackOffset,
+          from: position == null || server.converting
+              ? null
+              : position - server.playbackOffset,
         );
         if (paused) await controller.pause();
       } catch (_) {
@@ -1691,6 +1761,7 @@ class CastManager {
     CastSession session,
     Future<CastServer?> Function(CastServer) replacement, {
     int? liveChannelIndex,
+    Duration? resumeAt,
   }) async {
     if (_changingSession || !session.active) return null;
     _changingSession = true;
@@ -1698,7 +1769,9 @@ class CastManager {
     session._setSwitching(true);
     final previous = session._server;
     final controller = session._controller;
-    final mime = session._mime ?? previous.mime;
+    final mime = previous.converting
+        ? previous.mime
+        : session._mime ?? previous.mime;
     final previousPosition = session._lastPosition ?? previous.playbackOffset;
     final previousSpeed = session._playbackSpeed;
     final channel = liveChannelIndex == null
@@ -1724,11 +1797,15 @@ class CastManager {
         await controller.setMedia(
           url: next.playUrl,
           title: title,
-          mime: session._mime ?? next.mime,
+          mime: next.converting ? next.mime : session._mime ?? next.mime,
           dlnaContentFeatures: next.dlnaContentFeatures,
         );
         changedMedia = true;
-        speed = await _playAtSavedSpeed(controller, previousSpeed);
+        speed = await _playAtSavedSpeed(
+          controller,
+          previousSpeed,
+          from: next.converting ? null : resumeAt,
+        );
         if (next.liveTranscoder case final liveTranscoder?) {
           await liveTranscoder.started.timeout(const Duration(seconds: 12));
         }
@@ -1743,13 +1820,15 @@ class CastManager {
           backgroundEnabled = await _setBackgroundCast(title);
         }
       }
-      final newPosition = next.playbackOffset;
+      final newPosition = resumeAt ?? next.playbackOffset;
       session
         .._server = next
         .._backgroundEnabled = backgroundEnabled
         .._directStartFailed = false
         .._lastPosition = newPosition
-        .._lastDuration = next.originalDuration
+        .._lastDuration = resumeAt == null
+            ? next.originalDuration
+            : session._lastDuration
         .._rendererReportedPlayback = false
         .._lastTransport = null
         .._paused = channel == null && paused
@@ -1786,7 +1865,9 @@ class CastManager {
           await _playAtSavedSpeed(
             controller,
             previousSpeed,
-            from: previousPosition - previous.playbackOffset,
+            from: previous.converting
+                ? null
+                : previousPosition - previous.playbackOffset,
           );
           if (paused) await controller.pause();
         } catch (_) {
@@ -1988,6 +2069,7 @@ class CastManager {
           : Duration(
               milliseconds: session._playlistSession!.resumePosition(item.path),
             );
+      await session.device._applyColor(source, resume);
       Future<double> startEpisode() async {
         await session._controller.setMedia(
           url: source.playUrl,
@@ -1998,7 +2080,7 @@ class CastManager {
         return _playAtSavedSpeed(
           session._controller,
           session._playbackSpeed,
-          from: resume,
+          from: source.converting ? null : resume,
         );
       }
 

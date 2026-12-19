@@ -26,7 +26,8 @@
     <string name="authorized_folder">已授權資料夾</string>
     <string name="download_task">下載任務</string>
     <string name="quick_transfer_notification">檔案快傳</string>
-    <string name="quick_transfer_select_destination">檔案快傳 · 正在選擇儲存資料夾</string>
+    <string name="quick_transfer_send_active">檔案快傳 · 傳送中</string>
+    <string name="quick_transfer_receive_active">檔案快傳 · 接收中</string>
     <string name="downloading_app_title">轻 · 正在下載</string>
     <string name="tap_to_view_downloads">點此查看下載任務</string>
     <string name="lock_playback_controls">鎖定播放控件</string>

@@ -361,6 +361,7 @@ void main() {
           'address': '192.168.1.12',
           'status': 'receiving',
           'transferred': 65,
+          'speed': 2048,
         },
         {'id': 3, 'name': '荣耀', 'address': '192.168.1.13', 'status': 'queued'},
         {'id': 4, 'name': '测试手机', 'status': 'choosing_location'},
@@ -376,6 +377,8 @@ void main() {
       expect(find.text('荣耀 · 192.168.1.13'), findsOneWidget);
       expect(find.text('已完成'), findsOneWidget);
       expect(find.text('正在接收 65%'), findsOneWidget);
+      expect(find.text('65 B / 100 B'), findsOneWidget);
+      expect(find.text('2.0 KB/s'), findsOneWidget);
       expect(find.text('排队中'), findsOneWidget);
       expect(find.text('等待选择保存位置'), findsOneWidget);
       expect(find.text('允许发送'), findsNothing);
@@ -1203,7 +1206,16 @@ void main() {
       await emit(tester, {...details, 'conflictId': 'skip'});
       await tester.tap(find.text('全部跳过'));
       expect(calls.last.arguments, {'id': 'skip', 'overwrite': <int>[]});
-      await emit(tester, {'status': 'receiving', 'files': 1, 'bytes': 120});
+      await emit(tester, {
+        'status': 'receiving',
+        'files': 1,
+        'bytes': 4194304,
+        'transferred': 1048576,
+        'speed': 1572864,
+      });
+      expect(find.text('1.0 MB / 4.0 MB'), findsOneWidget);
+      expect(find.text('1.5 MB/s'), findsOneWidget);
+      expect(find.textContaining('25%'), findsOneWidget);
       expect(find.text('正在接收'), findsOneWidget);
       expect(find.text('发现同名项目'), findsNothing);
       await emit(tester, {

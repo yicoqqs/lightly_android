@@ -43,13 +43,16 @@ internal fun readCastVideoFormat(
     val retriever = MetadataRetriever.Builder(context, media)
         .setMediaSourceFactory(sources)
         .build()
+    val duration = retriever.retrieveDurationUs()
     val tracks = retriever.retrieveTrackGroups()
     val handler = Handler(Looper.getMainLooper())
     val timeout = Runnable { tracks.cancel(false) }
     handler.postDelayed(timeout, 8000L)
     tracks.addListener({
         handler.removeCallbacks(timeout)
-        val format = runCatching { videoFormat(tracks.get()) }.getOrNull()
+        val format = runCatching { videoFormat(tracks.get()) }.getOrNull()?.toMutableMap()
+        if (duration.isDone) runCatching { duration.get() }.getOrNull()
+            ?.takeIf { it > 0 }?.let { format?.put("durationUs", it) }
         retriever.close()
         complete(format)
     }, ContextCompat.getMainExecutor(context))
@@ -67,6 +70,16 @@ private fun videoFormat(tracks: TrackGroupArray): Map<String, Number>? {
     val fps = formats.map { it.frameRate }.distinct().singleOrNull()
     val bitrate = formats.map { it.averageBitrate }.distinct().singleOrNull()
     return buildMap {
+        // Do not assume an adaptive playlist is HDR if variants disagree.
+        formats.map { format ->
+            when {
+                format.sampleMimeType == MimeTypes.VIDEO_DOLBY_VISION -> 4
+                format.colorInfo?.colorTransfer == C.COLOR_TRANSFER_HLG -> 3
+                format.colorInfo?.colorTransfer == C.COLOR_TRANSFER_ST2084 -> 2
+                format.colorInfo?.colorTransfer == C.COLOR_TRANSFER_SDR -> 1
+                else -> 0
+            }
+        }.distinct().singleOrNull()?.let { put("color", it) }
         if (size != null && size.first > 0 && size.second > 0) {
             put("width", size.first)
             put("height", size.second)

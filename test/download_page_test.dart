@@ -1525,14 +1525,31 @@ void main() {
       'folder': false,
     };
     final sharedVideos = [video('原有.mp4')];
+    var videoAccessRequests = 0;
+    MethodCall? systemPlayback;
     final messenger = tester.binding.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(androidDownloads, (call) async {
       switch (call.method) {
+        case 'requestLocalVideoAccess':
+          videoAccessRequests++;
+          return null;
+        case 'playMedia':
+          systemPlayback = call;
+          return null;
         case 'listDownloadFolders':
           final args = call.arguments as Map;
           if (args['treeUri'] == folderUri) return sharedVideos;
+          expect(args['includeVideos'], isTrue);
           return switch (args['relative']) {
-            'Downloads' => [video('下载目录.mp4')],
+            'Downloads' => [
+              video('下载目录.mp4'),
+              {
+                'name': '系统视频.mp4',
+                'uri': 'content://media/external_primary/video/media/123',
+                'folder': false,
+                'readOnly': true,
+              },
+            ],
             'Series' => [video('系列.mp4')],
             _ => [
               {'name': 'Series', 'folder': true},
@@ -1568,6 +1585,18 @@ void main() {
     await mountApp();
     await tap('本地播放');
     expect(find.text('下载目录.mp4'), findsOneWidget);
+    expect(find.text('系统视频.mp4'), findsOneWidget);
+    expect(videoAccessRequests, 1);
+    await _openTaskMenu(tester, find.byTooltip('操作 系统视频.mp4'));
+    expect(find.text('投屏到电视'), findsOneWidget);
+    expect(find.text('删除'), findsNothing);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tap('系统视频.mp4');
+    expect(
+      (systemPlayback!.arguments as Map)['source'],
+      'content://media/external_primary/video/media/123',
+    );
     await tap('手机 Download');
     await tap('Series');
     expect(find.text('系列.mp4'), findsOneWidget);

@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:flutter/services.dart';
 
 import 'android_storage.dart';
+import 'cast_sdr.dart';
 import 'hls_download.dart';
 import 'live_cast_transcoder.dart';
 import 'video_http.dart';
@@ -36,7 +37,7 @@ class CastServer {
     this._localAddress,
     this._document,
     this._offline,
-    this.dlnaContentFeatures,
+    this._features,
     this._hlsClip,
     this._transcoder,
   );
@@ -52,7 +53,7 @@ class CastServer {
       _localAddress = '',
       _document = null,
       _offline = null,
-      dlnaContentFeatures = null,
+      _features = null,
       _hlsClip = null,
       _transcoder = null;
 
@@ -65,7 +66,53 @@ class CastServer {
   final String _localAddress;
   final _CastDocument? _document;
   final OfflineHlsVideo? _offline;
-  final String? dlnaContentFeatures;
+  final String? _features;
+  String? get dlnaContentFeatures => converting
+      ? 'DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=01100000000000000000000000000000'
+      : _features;
+  CastSdrStream? _sdr;
+  bool get converting => _sdr != null;
+  CastColor color = CastColor.unknown;
+  Future<Map<String, num>?>? _metadata;
+
+  Future<Map<String, num>?> _probe() => _metadata ??= _probeSource();
+
+  Future<Map<String, num>?> _probeSource() async {
+    if (!Platform.isAndroid) return null;
+    final data = await androidDownloads
+        .invokeMapMethod<String, num>('readCastVideoFormat', {
+          'source': isDownloadPreview && !isHls ? _media : _sourceUrl,
+          'hls':
+              isHls || contentTypeFor(_name) == 'application/vnd.apple.mpegurl',
+        });
+    final code = data?['color']?.toInt() ?? 0;
+    final duration = data?['durationUs']?.toInt();
+    if (duration != null && duration > 0) {
+      _sourceDuration = Duration(microseconds: duration);
+    }
+    if (code >= 0 && code < CastColor.values.length) {
+      color = CastColor.values[code];
+    }
+    return data;
+  }
+
+  Future<bool> enableSdr(Duration position) async {
+    await _probe();
+    if (color != CastColor.pq && color != CastColor.hlg) return false;
+    final stream = CastSdrStream(_token, position);
+    try {
+      await stream.start(
+        Uri.parse(_sourceUrl).replace(host: '127.0.0.1'),
+        isHls || mime == 'application/vnd.apple.mpegurl',
+      );
+      _sdr = stream;
+      return true;
+    } catch (_) {
+      await stream.close();
+      throw CastSdrFailure();
+    }
+  }
+
   final _HlsCastClip? _hlsClip;
   final LiveCastTranscoder? _transcoder;
   int _activeRequests = 0;
@@ -157,7 +204,13 @@ class CastServer {
   }
 
   /// The URL that should be handed to the TV.
-  String get playUrl => direct
+  String get playUrl => converting
+      ? Uri.parse(_sourceUrl)
+            .replace(pathSegments: ['cast', _token, 'output', 'sdr.mp4'])
+            .toString()
+      : _sourceUrl;
+
+  String get _sourceUrl => direct
       ? _media
       : Uri(
           scheme: 'http',
@@ -167,9 +220,12 @@ class CastServer {
         ).toString();
 
   String get localAddress => _localAddress;
+  String get sourcePage => _page;
+  String? get sourceUserAgent => _browserUserAgent;
   bool get direct => _server == null;
   LiveCastTranscoder? get liveTranscoder => _transcoder;
   String get mime {
+    if (converting) return 'video/mp4';
     if (_transcoder != null) return LiveCastTranscoder.mime;
     final type = contentTypeFor(_name);
     return direct && type == 'application/octet-stream'
@@ -191,8 +247,11 @@ class CastServer {
         }.contains(source.pathSegments.firstOrNull);
   }
 
-  Duration get playbackOffset => _hlsClip?.offset ?? Duration.zero;
-  Duration? get originalDuration => _hlsClip?.duration;
+  Duration get playbackOffset =>
+      (_hlsClip?.offset ?? Duration.zero) + (_sdr?.offset ?? Duration.zero);
+  Duration? _sourceDuration;
+  Duration? get originalDuration =>
+      _hlsClip?.duration ?? (converting ? _sourceDuration : null);
 
   Future<CastVideoFormat?> readVideoFormat() =>
       _videoFormat ??= _readVideoFormat().then((format) {
@@ -208,20 +267,10 @@ class CastServer {
     final hls = isHls || mime == 'application/vnd.apple.mpegurl';
     final preview = isDownloadPreview && !hls;
     var sample = preview ? await _sampleVideoFormat(hls: false) : null;
-    if (sample case (
-      width: int(),
-      height: int(),
-      bitrate: int(),
-      fps: double(),
-    )) {
-      return sample;
-    }
     Map<String, num>? metadata;
     try {
-      metadata = await androidDownloads.invokeMapMethod<String, num>(
-        'readCastVideoFormat',
-        {'source': preview ? _media : playUrl, 'hls': hls},
-      );
+      metadata = await _probe();
+      if (preview && metadata == null) _metadata = null;
     } on PlatformException {
       // Some cast sources do not provide readable metadata.
     } on MissingPluginException {
@@ -249,7 +298,7 @@ class CastServer {
     CastServer? temporaryProxy;
     try {
       final preview = isDownloadPreview && !hls;
-      var source = Uri.parse(preview ? _media : playUrl);
+      var source = Uri.parse(preview ? _media : _sourceUrl);
       // The bundled FFmpeg reads HTTP. Keep any HTTPS access inside the app.
       if (direct && source.scheme == 'https') {
         temporaryProxy = await CastServer.start(
@@ -375,6 +424,11 @@ class CastServer {
   ]);
 
   Future<void> close() async {
+    try {
+      await _sdr?.close();
+    } on PlatformException {
+      // Still release sockets and document handles if Android already stopped.
+    }
     _transcoder?.close();
     _client.close(force: true);
     try {
@@ -536,6 +590,13 @@ class CastServer {
       authorized = true;
       _mediaRequests++;
       _lastMediaRequest = _elapsed.elapsed.inSeconds;
+      if (_sdr case final sdr?
+          when segments.length == 4 &&
+              segments[2] == 'output' &&
+              segments[3] == 'sdr.mp4') {
+        await sdr.serve(request, dlnaContentFeatures!);
+        return;
+      }
       if (_hlsClip case final clip?
           when segments.length == 3 && segments[2] == _name) {
         await _sendPlaylist(
