@@ -111,6 +111,9 @@ internal class QuickTransfer(
     private var selectedReceiveFolder: ReceiveTarget.Folder? = null
     @Volatile private var sendFolder = preferences.getString(lastSendFolder, null)?.let(Uri::parse)
     private var sendFolderVisit = 0L
+    private var downloadPreviews = emptySet<Uri>()
+    private val downloadRoot = mapOf("name" to "Download", "folder" to true,
+        "uri" to TransferDownloads.root.toString(), "parentNames" to emptyList<String>())
     private var sendCode: String? = null
     private var hotspotTicket: Ticket? = null
     private var pendingWifiSettings: (() -> Unit)? = null
@@ -189,18 +192,41 @@ internal class QuickTransfer(
             try {
                 when (call.method) {
                     "pickSendAlbum" -> pick(ALBUM)
+                    "pickDownloadFiles" -> {
+                        pick(DOWNLOAD_FILES, result)
+                        return@setMethodCallHandler
+                    }
+                    "openSendDownloads" -> {
+                        result.success(downloadRoot)
+                        return@setMethodCallHandler
+                    }
                     "pickSendFolder" -> {
                         pick(SEND_FOLDER, result, ancestor = call.argument<Int>("ancestor"))
                         return@setMethodCallHandler
                     }
                     "currentSendFolder" -> {
                         val folder = readableSendFolder()
-                        if (folder == null) result.success(null)
+                        if (folder == null || preferences.getBoolean("send_download_root", false)) result.success(downloadRoot)
                         else query(result, "read_failed") { restoreSendFolder(folder) }
                         return@setMethodCallHandler
                     }
                     "listSendFolder" -> {
                         val folder = Uri.parse(requireNotNull(call.argument<String>("uri")))
+                        if (TransferDownloads.contains(folder)) {
+                            val visit = ++sendFolderVisit
+                            query(result, "read_failed") {
+                                val entries = storage.downloads.entries(folder)
+                                main.post {
+                                    if (sendFolderVisit == visit) {
+                                        downloadPreviews = entries.filter { it["folder"] == false }
+                                            .mapTo(mutableSetOf()) { Uri.parse(it["uri"] as String) }
+                                        preferences.edit().putBoolean("send_download_root", true).apply()
+                                    }
+                                }
+                                entries
+                            }
+                            return@setMethodCallHandler
+                        }
                         val root = requireNotNull(readableSendFolder())
                         val ancestors = call.argument<List<String>>("ancestors").orEmpty().map(Uri::parse)
                         val path = ancestors + folder
@@ -211,6 +237,7 @@ internal class QuickTransfer(
                             main.post {
                                 if (sendFolderVisit == visit && sendFolder == root) {
                                     preferences.edit()
+                                        .putBoolean("send_download_root", false)
                                         .putString(lastSendFolder, root.toString())
                                         .putString(lastSendPath, JSONArray(path.drop(1).map(Uri::toString)).toString())
                                         .apply()
@@ -368,7 +395,7 @@ internal class QuickTransfer(
         receiveChoice: ReceiveChoice? = null,
     ) {
         check(pendingPicker == null)
-        val folder = request != ALBUM
+        val folder = request != ALBUM && request != DOWNLOAD_FILES
         val initialLocation = if (Build.VERSION.SDK_INT >= 29 && request == SEND_FOLDER) {
             activity.getSystemService(StorageManager::class.java)?.primaryStorageVolume?.createOpenDocumentTreeIntent()
         } else null
@@ -387,7 +414,11 @@ internal class QuickTransfer(
         }
         if (!folder) {
             intent.setType("*/*").addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-            intent.putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
+            if (request == ALBUM) intent.putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
+            if (request == DOWNLOAD_FILES && Build.VERSION.SDK_INT >= 26) {
+                intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, DocumentsContract.buildDocumentUri(
+                    "com.android.externalstorage.documents", "primary:Download"))
+            }
         }
         if (request == RECEIVE_FOLDER || receipt?.write == true) intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
         if (request == SEND_FOLDER || request == RECEIVE_FOLDER || request == RECEIPT_FOLDER) {
@@ -443,6 +474,7 @@ internal class QuickTransfer(
         }.filter { it.scheme == "content" }
         when {
             uris.isEmpty() -> picker.result?.success(null)
+            request == DOWNLOAD_FILES -> picker.result?.success(uris.map(Uri::toString))
             request == ALBUM -> collectSources { uris.map { QuickTransferStorage.Selection(it) } }
             request == SEND_FOLDER -> {
                 val folder = uris.first()
@@ -617,8 +649,7 @@ internal class QuickTransfer(
     private fun mediaSource(call: MethodCall): Pair<Uri, String> {
         call.argument<String>("entryUri")?.let { value ->
             val uri = Uri.parse(value)
-            val granted = requireNotNull(readableSendFolder())
-            require(inSendTree(granted, uri))
+            require(uri in downloadPreviews || readableSendFolder()?.let { inSendTree(it, uri) } == true)
             return uri to requireNotNull(call.argument<String>("name"))
         }
         val path = requireNotNull(call.argument<List<String>>("path"))
@@ -2048,7 +2079,8 @@ internal class QuickTransfer(
         const val ALBUM = 4196
         const val WRITE_ALBUM_PERMISSION = 4197
         const val HOTSPOT_SCAN_PERMISSION = 4199
-        val pickerRequests = setOf(ALBUM, RECEIPT_FOLDER, SEND_FOLDER, RECEIVE_FOLDER)
+        const val DOWNLOAD_FILES = 4198
+        val pickerRequests = setOf(ALBUM, DOWNLOAD_FILES, RECEIPT_FOLDER, SEND_FOLDER, RECEIVE_FOLDER)
         val archiveErrors = setOf("archive_invalid", "archive_limit", "destination_conflict", "cleanup_failed")
         val hotspotStartErrors = setOf("hotspot_unsupported", "hotspot_unavailable", "hotspot_busy", "hotspot_no_channel",
             "hotspot_disallowed", "hotspot_permission", "hotspot_stopped", "hotspot_start_timeout", "hotspot_address_unavailable")

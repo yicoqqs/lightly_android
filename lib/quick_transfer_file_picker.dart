@@ -75,12 +75,12 @@ class _QuickTransferFilePickerState extends State<QuickTransferFilePicker> {
     }
   }
 
-  Future<void> _pickFolder({int? ancestor}) async {
+  Future<void> _pickFolder({int? ancestor, bool downloads = false}) async {
     if (_busy) return;
     setState(() => _busy = true);
     try {
       final root = await widget.methods.invokeMapMethod<Object?, Object?>(
-        'pickSendFolder',
+        downloads ? 'openSendDownloads' : 'pickSendFolder',
         ancestor == null ? null : {'ancestor': ancestor},
       );
       if (!mounted || root == null) return;
@@ -94,6 +94,27 @@ class _QuickTransferFilePickerState extends State<QuickTransferFilePicker> {
           context,
         ).showSnackBar(SnackBar(content: Text(appText('无法读取所选文件，请重新选择'))));
       }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _pickFiles() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      final files = await widget.methods.invokeListMethod<String>(
+        'pickDownloadFiles',
+      );
+      if (!mounted || files == null || files.isEmpty) return;
+      for (final uri in files) {
+        _select({'uri': uri, 'folder': false}, {});
+      }
+    } on PlatformException {
+      if (mounted)
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(appText('无法读取所选文件，请重新选择'))));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -178,7 +199,9 @@ class _QuickTransferFilePickerState extends State<QuickTransferFilePicker> {
       onNavigate: _busy
           ? null
           : (index) {
-              if (index < prefix.length) {
+              if (index == 1 && prefix.length > 1 && prefix[1] == 'Download') {
+                _pickFolder(downloads: true);
+              } else if (index < prefix.length) {
                 _pickFolder(ancestor: index);
               } else {
                 _goToFolder(index - prefix.length);
@@ -220,9 +243,21 @@ class _QuickTransferFilePickerState extends State<QuickTransferFilePicker> {
           leading: BackButton(onPressed: _back),
           actions: [
             if (folder != null)
-              IconButton(
+              PopupMenuButton<String>(
                 tooltip: appText('打开其他文件夹'),
-                onPressed: _busy ? null : _pickFolder,
+                enabled: !_busy,
+                onSelected: (choice) =>
+                    _pickFolder(downloads: choice == 'downloads'),
+                itemBuilder: (_) => [
+                  const PopupMenuItem(
+                    value: 'downloads',
+                    child: Text('Download'),
+                  ),
+                  PopupMenuItem(
+                    value: 'folder',
+                    child: Text(appText('打开其他文件夹')),
+                  ),
+                ],
                 icon: const Icon(Icons.drive_folder_upload_outlined),
               ),
           ],
@@ -233,6 +268,13 @@ class _QuickTransferFilePickerState extends State<QuickTransferFilePicker> {
             children: [
               if (_busy) const LinearProgressIndicator(),
               if (folder != null) _addressBar(folder, covered),
+              if (folder != null &&
+                  _uri(folder).startsWith('lightly-download:'))
+                TextButton.icon(
+                  onPressed: _busy ? null : _pickFiles,
+                  icon: const Icon(Icons.note_add_outlined),
+                  label: Text(appText('找不到文件？从系统选择文件')),
+                ),
               Expanded(
                 child: _readFailed
                     ? Center(

@@ -17,6 +17,7 @@ import java.util.Locale
 
 internal class QuickTransferStorage(context: Context) {
     private val resolver = context.contentResolver
+    val downloads = TransferDownloads(context)
     private val overwriteJournal = QuickTransferOverwrites(context)
 
     fun recoverOverwrites() = overwriteJournal.recoverPending()
@@ -57,7 +58,9 @@ internal class QuickTransferStorage(context: Context) {
                     add(child.uri, path, child.folder, name, length.takeUnless { child.folder }, mimeType, child.children)
                 }
             } else if (directory) {
-                for (child in DownloadDocuments.entries(resolver, uri)) {
+                val entries = if (TransferDownloads.contains(uri)) downloads.entries(uri)
+                    else DownloadDocuments.entries(resolver, uri)
+                for (child in entries) {
                     val childUri = Uri.parse(child["uri"] as String)
                     val length = (child["size"] as Number).toLong().takeIf { it > 0 }
                     add(childUri, path, child["folder"] == true, child["name"] as? String, length, child["mime"] as? String)
@@ -66,10 +69,11 @@ internal class QuickTransferStorage(context: Context) {
         }
         for ((selection, folder, children) in selections) {
             checkActive()
-            require(selection.scheme == "content")
-            val uri = if (folder && children == null) DownloadDocuments.document(selection) else selection
+            val download = folder && TransferDownloads.contains(selection)
+            require(selection.scheme == "content" || download)
+            val uri = if (folder && children == null && !download) DownloadDocuments.document(selection) else selection
             if (!roots.add(sourceId(uri))) continue
-            val (displayName, size) = metadata(uri)
+            val (displayName, size) = if (download) uri.lastPathSegment to null else metadata(uri)
             val original = QuickTransferProtocol.checkName(requireNotNull(displayName))
             var name = original
             var number = 2

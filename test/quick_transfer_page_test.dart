@@ -545,6 +545,68 @@ void main() {
     expect(calls.where((call) => call.method == 'send'), isEmpty);
   });
 
+  testWidgets(
+    'Download breadcrumb and menu stay in-app and support system files',
+    (tester) async {
+      const root = 'lightly-download:/Download';
+      const child = 'content://test/tree/lightly/document/lightly';
+      messenger.setMockMethodCallHandler(methods, (call) async {
+        calls.add(call);
+        return switch (call.method) {
+          'currentSendFolder' => {
+            'name': 'Lightly',
+            'folder': true,
+            'uri': child,
+            'parentNames': ['Download'],
+          },
+          'openSendDownloads' => {
+            'name': 'Download',
+            'folder': true,
+            'uri': root,
+            'parentNames': <String>[],
+          },
+          'listSendFolder' when call.arguments['uri'] == root => [
+            {'name': 'Lightly', 'uri': '$root/Lightly', 'folder': true},
+            {'name': 'file.txt', 'uri': 'content://test/file', 'folder': false},
+          ],
+          'listSendFolder' => [],
+          'pickDownloadFiles' => ['content://test/a', 'content://test/b'],
+          _ => null,
+        };
+      });
+      await open(tester);
+      await focusSender(tester);
+      await tester.tap(find.text('选择文件'));
+      await tester.pumpAndSettle();
+      if (find.text('Download').evaluate().isEmpty) {
+        await tester.tap(find.byTooltip('跳转到文件夹'));
+        await tester.pumpAndSettle();
+      }
+      await tester.tap(find.text('Download'));
+      await tester.pumpAndSettle();
+      expect(find.text('file.txt'), findsOneWidget);
+      await tester.tap(find.text('Lightly'));
+      await tester.pumpAndSettle();
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.text('file.txt'), findsOneWidget);
+      await tester.tap(find.byTooltip('打开其他文件夹'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(PopupMenuItem<String>, 'Download'));
+      await tester.pumpAndSettle();
+      expect(calls.where((c) => c.method == 'openSendDownloads'), hasLength(2));
+      expect(calls.where((c) => c.method == 'pickSendFolder'), isEmpty);
+      await tester.tap(find.text('file.txt'));
+      await tester.tap(find.text('找不到文件？从系统选择文件'));
+      await tester.pumpAndSettle();
+      expect(find.text('已选 3 项'), findsOneWidget);
+      await tester.tap(find.text('添加所选项目'));
+      await tester.pumpAndSettle();
+      expect(calls.last.method, 'addSendSources');
+      expect(calls.last.arguments['entries'], hasLength(3));
+    },
+  );
+
   testWidgets('folder breadcrumbs navigate and expose hidden ancestors', (
     tester,
   ) async {
