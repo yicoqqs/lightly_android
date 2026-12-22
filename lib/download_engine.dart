@@ -222,6 +222,7 @@ class DownloadEngine {
     final response = await request.close().timeout(
       Duration(
         seconds: switch (method) {
+          'findPartialSource' => 60,
           'resolveMagnet' => 65,
           'resolveQuarkShareLink' => 25,
           'previewCloudShare' => 60,

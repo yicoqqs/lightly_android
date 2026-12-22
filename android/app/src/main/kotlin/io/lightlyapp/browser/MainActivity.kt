@@ -37,6 +37,7 @@ class MainActivity : FlutterActivity() {
         const val SHOW_DOWNLOADS = "io.lightlyapp.browser.SHOW_DOWNLOADS"
         const val STOP_CAST = "io.lightlyapp.browser.STOP_CAST"
         private const val SAVE_PHOTO_PERMISSION = 4122
+        private const val PICK_PARTIAL = 4115
         private const val PICK_LIVE_TV_PLAYLIST = 4113
     }
 
@@ -44,6 +45,7 @@ class MainActivity : FlutterActivity() {
     private var videoWebSessions: VideoWebSessions? = null
     private var browserCredentialVault: BrowserCredentialVault? = null
     private val webFullscreen = WebFullscreen(this)
+    private var partialDirectory: String? = null
     private var downloadFilePicker: MethodChannel.Result? = null
     private var pendingPhotoSave: Pair<() -> Unit, MethodChannel.Result>? = null
     private var pendingVideoAccess: MethodChannel.Result? = null
@@ -530,19 +532,20 @@ class MainActivity : FlutterActivity() {
                     } catch (_: IllegalArgumentException) {
                         result.success(null)
                     }
-                } else if (call.method == "pickTorrent" || call.method == "pickLiveTvPlaylist") {
+                } else if (call.method == "pickPartial" || call.method == "pickTorrent" || call.method == "pickLiveTvPlaylist") {
                     val playlist = call.method == "pickLiveTvPlaylist"
                     if (downloadFilePicker != null) {
                         result.error("busy", getString(if (playlist) R.string.file_picker_opened else R.string.selecting_a_torrent), null)
                         return@setMethodCallHandler
                     }
+                    partialDirectory = call.argument<String>("directory").takeIf { call.method == "pickPartial" }
                     downloadFilePicker = result
                     try {
                         startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                             addCategory(Intent.CATEGORY_OPENABLE)
                             type = "*/*"
-                            if (playlist) putExtra(Intent.EXTRA_LOCAL_ONLY, true)
-                        }, if (playlist) PICK_LIVE_TV_PLAYLIST else 4102)
+                            if (playlist || partialDirectory != null) putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+                        }, if (partialDirectory != null) PICK_PARTIAL else if (playlist) PICK_LIVE_TV_PLAYLIST else 4102)
                     } catch (_: android.content.ActivityNotFoundException) {
                         downloadFilePicker = null
                         result.error("picker_unavailable", getString(R.string.could_not_open_the_file_picker), null)
@@ -831,7 +834,9 @@ class MainActivity : FlutterActivity() {
                 return
             }
         }
-        if (requestCode != 4102 && requestCode != PICK_LIVE_TV_PLAYLIST) return
+        if (requestCode != PICK_PARTIAL && requestCode != 4102 && requestCode != PICK_LIVE_TV_PLAYLIST) return
+        val directory = partialDirectory
+        partialDirectory = null
         val playlist = requestCode == PICK_LIVE_TV_PLAYLIST
         val result = downloadFilePicker ?: return
         downloadFilePicker = null
@@ -845,6 +850,20 @@ class MainActivity : FlutterActivity() {
                 val name = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
                     ?.use { if (it.moveToFirst()) it.getString(0) else null }
                     ?: if (playlist) "playlist.m3u" else "download.torrent"
+                if (requestCode == PICK_PARTIAL) {
+                    require(name.endsWith(".clear-part", ignoreCase = true))
+                    val copy = File.createTempFile(".lightly-import-", ".clear-part", File(requireNotNull(directory)))
+                    try {
+                        requireNotNull(contentResolver.openInputStream(uri)).use { input ->
+                            copy.outputStream().use { output -> input.copyTo(output, 256 * 1024) }
+                        }
+                        runOnUiThread { result.success(copy.absolutePath) }
+                    } catch (error: Exception) {
+                        copy.delete()
+                        throw error
+                    }
+                    return@Thread
+                }
                 val bytes = requireNotNull(contentResolver.openInputStream(uri)).use { input ->
                     val output = ByteArrayOutputStream()
                     val buffer = ByteArray(8192)
@@ -859,7 +878,8 @@ class MainActivity : FlutterActivity() {
                 runOnUiThread { result.success(mapOf("name" to name, "bytes" to bytes)) }
             } catch (_: Exception) {
                 runOnUiThread {
-                    if (playlist) result.error("playlist_unreadable", null, null)
+                    if (requestCode == PICK_PARTIAL) result.error("partial_unreadable", "请选择可读取的 .clear-part 文件，并检查剩余空间", null)
+                    else if (playlist) result.error("playlist_unreadable", null, null)
                     else result.error("torrent_unreadable", getString(R.string.could_not_read_the_torrent), null)
                 }
             }

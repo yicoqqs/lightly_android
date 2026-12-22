@@ -187,6 +187,10 @@ pub(super) fn verify_ranges(
     http: &Client,
     download: &quark::Download,
 ) -> Result<Option<String>, String> {
+    compare_ranges(task,generation,original,http,Some(download))
+}
+
+pub(super) fn compare_ranges(task:&Shared,generation:u64,original:&Task,http:&Client,download:Option<&quark::Download>)->Result<Option<String>,String>{
     const INITIAL_REQUEST_BYTES: u64 = 8 * 1024 * 1024;
     const MIN_REQUEST_BYTES: u64 = 256 * 1024;
     let prefixes = completed_ranges(original)?;
@@ -202,8 +206,7 @@ pub(super) fn verify_ranges(
         while offset < end {
             report_verified(task, generation, verified)?;
             let requested_end = offset + request_bytes.min(end - offset) - 1;
-            let mut request = download
-                .request(http)
+            let mut request = super::request_source(http,&original.source,download)
                 .timeout(Duration::from_secs(30))
                 .header(RANGE, format!("bytes={offset}-{requested_end}"));
             if let Some(Some(value)) = &validator {
@@ -301,7 +304,7 @@ fn retry_read(failures: &mut u32, reason: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn report_verified(task: &Shared, generation: u64, verified: u64) -> Result<(), String> {
+pub(super) fn report_verified(task: &Shared, generation: u64, verified: u64) -> Result<(), String> {
     let mut current = task.lock().map_err(|error| error.to_string())?;
     if current.status != "active" || current.generation != generation {
         return Err("已停止校验新下载源".into());

@@ -22,6 +22,7 @@ mod cloud_share;
 mod quark;
 mod quark_account;
 mod quark_recovery;
+mod portable;
 
 const MAX_DOWNLOAD_TASKS: u64 = 50;
 const MAX_HTTP_CONNECTIONS: usize = 2048;
@@ -177,6 +178,12 @@ struct Task {
     quark_file: Option<quark::File>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quark_recovery: Option<quark_recovery::Source>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    import_check: Option<Value>,
+    #[serde(skip)]
+    skip_remote_generation: Option<u64>,
+    #[serde(skip)]
+    comparing_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cloud_file: Option<cloud_share::File>,
     #[serde(default)]
@@ -345,8 +352,9 @@ fn status(task: &Task) -> Value {
         "retryCount": task.retry_count,
         "rangeSupported": task.range_supported,
         "sourceUrl": task.source,
-        "verifyingSource": task.status == "active" && task.quark_recovery.as_ref().is_some_and(|source| source.needs_content_verification(task)),
+        "verifyingSource": task.status == "active" && (task.import_check.is_some() || task.quark_recovery.as_ref().is_some_and(|source| source.needs_content_verification(task))),
         "canSkipSourceVerification": quark_recovery::can_skip_verification(task),
+        "remoteVerificationGeneration": portable::remote_generation(task),
         "verifiedSourceBytes": task.verified_source_bytes,
         "provider": if task.source.starts_with("baidu-cloud:") { Some("baidu") } else if task.douyin_video { Some("douyin") } else if task.bilibili_video { Some("bilibili") } else if task.cloud_file.is_some() { cloud_share::provider(&task.source).map(cloud_share::Provider::key) } else { task.quark_file.as_ref().map(|_| "quark") },
         "expectedSha256": task.expected_sha256,
@@ -1187,6 +1195,9 @@ fn run_inner(task: Shared, generation: u64, state_dir: &Path) -> Result<(), Stri
             }
         }
     }
+    if let Some(m) = &prepared.import_check {
+        prepared.validator = portable::verify(&task, generation, &prepared, &http, m)?;
+    }
     let douyin_cdn = probe(&mut prepared, &http, quark_download.as_deref())?;
     {
         let _io_guard = prepared.io_lock.write().map_err(|e| e.to_string())?;
@@ -1202,6 +1213,11 @@ fn run_inner(task: Shared, generation: u64, state_dir: &Path) -> Result<(), Stri
             updated.validator = prepared.validator.clone();
             save(&updated, state_dir)?;
             *t = updated;
+        }
+        if let Some(m) = &t.import_check {
+            OpenOptions::new().write(true).open(&t.part_path)
+                .and_then(|f| f.set_len(m["length"].as_u64().unwrap())).map_err(|e| e.to_string())?;
+            t.import_check = None;
         }
         t.total = prepared.total;
         t.range_supported = prepared.range_supported;
@@ -1506,6 +1522,10 @@ fn rpc(
         return bt.rpc(method, params, order);
     }
     match method {
+        "inspectPartial" => {
+            let m = portable::inspect(Path::new(params.first().and_then(Value::as_str).ok_or("缺少文件")?))?;
+            Ok(json!({"token":portable::fingerprint(&m),"name":m["name"],"source":m["source"],"total":m["total"],"completed":m["completed"]}))
+        }
         "getBilibiliSession" => {
             let account = quark_account::load(&state_dir.join("bilibili"))
                 .map_err(|_| "无法读取 B 站登录会话")?;
@@ -1821,11 +1841,14 @@ fn rpc(
                 output = Path::new(dir).join(format!("{}-{}", gid, name));
             }
             let part = Path::new(dir).join(format!("{}.clear-part", gid));
-            let task = Task {
+            let mut task = Task {
                 gid: gid.clone(),
                 source: source.to_string(),
                 quark_file,
                 quark_recovery: None,
+                import_check: None,
+                skip_remote_generation: None,
+                comparing_generation: None,
                 cloud_file,
                 douyin_video: douyin_title.is_some(),
                 bilibili_video: bilibili_title.is_some(),
@@ -1861,7 +1884,21 @@ fn rpc(
                 preview_offset: None,
                 http_limit: http_limit.clone(),
             };
-            save(&task, state_dir)?;
+            if let Some(path) = options["partialPath"].as_str() {
+                if method != "addUri" || task.douyin_video || task.bilibili_video { return Err("仅支持普通直链".into()); }
+                let path = Path::new(path);
+                portable::restore(&mut task, path, options["partialToken"].as_str().unwrap_or_default())?;
+                if options["skipRemoteVerification"] == true {
+                    task.skip_remote_generation = Some(task.generation);
+                }
+                fs::rename(path, &part).map_err(|e|e.to_string())?;
+                if let Err(e) = save(&task, state_dir) {
+                    let _ = fs::rename(&part, path);
+                    return Err(e);
+                }
+            } else {
+                save(&task, state_dir)?;
+            }
             tasks.insert(gid.clone(), Arc::new(Mutex::new(task)));
             Ok(json!(gid))
         }
@@ -1928,6 +1965,22 @@ fn rpc(
                 .lock()
                 .map_err(|e| e.to_string())?;
             Ok(status(&task))
+        }
+        "skipHttpVerification" => {
+            let gid = params.first().and_then(Value::as_str).ok_or("缺少任务 ID")?;
+            let generation = params.get(1).and_then(Value::as_u64).ok_or("缺少核对版本")?;
+            let shared = tasks.get(gid).ok_or("任务不存在")?.clone();
+            let mut t = shared.lock().map_err(|e| e.to_string())?;
+            if portable::remote_generation(&t) != Some(generation) {
+                return Ok(json!(false));
+            }
+            // Invalidate the blocked network reader without waiting for its timeout.
+            let next = generation + 1;
+            launch(shared.clone(), next, state_dir.to_path_buf())?;
+            t.generation = next;
+            t.skip_remote_generation = Some(next);
+            t.verified_source_bytes = 0;
+            Ok(json!(true))
         }
         "changeConnections" => {
             let gid = params
@@ -2147,6 +2200,18 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                             json!({"error": {"message": "Unauthorized"}})
                         } else {
                             let user_params = params.map(|p| &p[1..]).unwrap_or(&[]);
+                            if method == "findPartialSource" {
+                                if let (Some(path), Some(token)) = (user_params.first().and_then(Value::as_str), user_params.get(1).and_then(Value::as_str)) {
+                                    let path = PathBuf::from(path);
+                                    let token = token.to_owned();
+                                    let candidates: Vec<_> = tasks.values().cloned().collect();
+                                    thread::spawn(move || {
+                                        let result = portable::find_source(&path, &token, &candidates).unwrap_or(Value::Null);
+                                        respond_json(request, json!({"result": result}));
+                                    });
+                                    continue;
+                                }
+                            }
                             if method == "resolveMagnet" {
                                 if let Some(source) = user_params.first().and_then(Value::as_str) {
                                     bt.resolve_magnet(request, source.to_string());

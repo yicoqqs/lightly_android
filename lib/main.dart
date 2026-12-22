@@ -46,6 +46,7 @@ import 'storage_file_operations.dart';
 import 'xunlei_share.dart';
 import 'task_history.dart';
 import 'task_folder.dart' show createDownloadSubdirectory;
+import 'partial_link_dialog.dart';
 import 'transfer_format.dart';
 import 'random_id.dart';
 import 'video_download_dialog.dart' show VideoSelection;
@@ -295,6 +296,7 @@ class DownloadTask {
   bool checkingLocalFiles = false;
   bool verifyingSource = false;
   bool canSkipSourceVerification = false;
+  int? remoteVerificationGeneration;
   int downloadBytesPerSecond = 0;
   final _downloadRate = DownloadRate();
   final _torrentFileRates = <int, DownloadRate>{};
@@ -2248,6 +2250,7 @@ class _DownloadHomeState extends State<DownloadHome> {
           task.checkingLocalFiles,
           task.verifyingSource,
           task.canSkipSourceVerification,
+          task.remoteVerificationGeneration,
           task.downloadBytesPerSecond,
           task.downloadedBytes,
           task.totalDownloadBytes,
@@ -2313,6 +2316,7 @@ class _DownloadHomeState extends State<DownloadHome> {
           final total = int.tryParse('${data['totalLength']}') ?? 0;
           final done = int.tryParse('${data['completedLength']}') ?? 0;
           task.verifyingSource = data['verifyingSource'] == true;
+          task.remoteVerificationGeneration = data['remoteVerificationGeneration'] as int?;
           task.canSkipSourceVerification = data['canSkipSourceVerification'] == true;
           if (data['sourceUrl'] case final String source
               when task.kind == CloudPlatform.quark.label &&
@@ -2493,6 +2497,7 @@ class _DownloadHomeState extends State<DownloadHome> {
               task.checkingLocalFiles,
               task.verifyingSource,
               task.canSkipSourceVerification,
+              task.remoteVerificationGeneration,
               task.downloadBytesPerSecond,
               task.downloadedBytes,
               task.totalDownloadBytes,
@@ -3487,6 +3492,98 @@ class _DownloadHomeState extends State<DownloadHome> {
     appVersion: appVersion,
     errorMessage: settingsError,
   );
+
+  bool _importingPartial = false;
+
+  Future<void> _importPartial() async {
+    if (_importingPartial || !await _requireDownloadNetwork() || !mounted) {
+      return;
+    }
+    setState(() => _importingPartial = true);
+    File? copy;
+    try {
+      final dir = _workingDownloadDirectory;
+      if (!isValidDownloadDirectory(dir)) {
+        throw StateError(appText('下载目录必须是绝对路径'));
+      }
+      final publish = _usePublicDownloads && !_writesDirectlyToPublic(dir);
+      final folder = settings.folder;
+      await Directory(dir).create(recursive: true);
+      final path = await androidDownloads.invokeMethod<String>('pickPartial', {
+        'directory': dir,
+      });
+      if (path == null) return;
+      copy = File(path);
+      final info = await engine.call('inspectPartial', [path]) as Map;
+      if (!mounted) return;
+      final name = info['name'] as String;
+      final done = info['completed'] as int;
+      final total = info['total'] as int;
+      String? recovered;
+      if (info['source'] == null) {
+        try {
+          recovered = await engine.call('findPartialSource', [path, info['token']]) as String?;
+        } on TimeoutException {
+          // A large local comparison should not prevent manual recovery.
+        }
+      }
+      if (!mounted) return;
+      final choice = await showPartialResumeDialog(context, manifest: info, recovered: recovered);
+      if (choice == null || !mounted || !await _requireDownloadNetwork() || !mounted) {
+        return;
+      }
+      final url = choice.url;
+      final gid =
+          await engine.call('addUri', [
+                [url],
+                {
+                  'dir': dir,
+                  'out': name,
+                  'split': '${settings.connections}',
+                  'partialPath': path,
+                  'partialToken': info['token'],
+                  if (choice.skipRemote) 'skipRemoteVerification': true,
+                },
+              ])
+              as String;
+      if (!mounted) return;
+      final task = DownloadTask(url, 'HTTP 文件')
+        ..gid = gid
+        ..filename = name
+        ..downloadDirectory = dir
+        ..saveToPublicDownloads = publish
+        ..connections = settings.connections
+        ..state = 'waiting'
+        ..progress = done / total
+        ..downloadedBytes = done
+        ..totalDownloadBytes = total;
+      if (publish) task.externalFolder = folder;
+      setState(() {
+        tasks.add(task);
+        _returnToTasks();
+      });
+      unawaited(_syncAndroidBackground());
+      unawaited(_requestDownloadNotifications());
+      await persistHistory();
+      if (mounted) await refresh();
+    } catch (error) {
+      if (mounted) {
+        final message = error is PlatformException
+            ? error.message ?? error.code
+            : error.toString();
+        _mobileMessage(message);
+      }
+    } finally {
+      if (copy != null && await copy.exists()) {
+        try {
+          await copy.delete();
+        } on FileSystemException {
+          /* Already moved by the engine. */
+        }
+      }
+      if (mounted) setState(() => _importingPartial = false);
+    }
+  }
 
   Future<void> pickTorrent() async {
     if (!await _requireDownloadNetwork() || !mounted) return;
@@ -4966,6 +5063,33 @@ class _DownloadHomeState extends State<DownloadHome> {
     }
   }
 
+  Future<void> _skipRemoteVerification(DownloadTask task) async {
+    final generation = task.remoteVerificationGeneration;
+    final gid = task.gid;
+    if (gid == null || generation == null || task.state != 'active') return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        scrollable: true,
+        title: Text(appText(skipRemoteLabel)),
+        content: Text('${task.displayName}\n\n${appText(skipRemoteWarning)}'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: Text(appText('取消'))),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(appText('直接续传'))),
+        ],
+      ),
+    );
+    if (!mounted || ok != true || !tasks.contains(task) || task.gid != gid) return;
+    try {
+      if (await engine.call('skipHttpVerification', [gid, generation]) != true) {
+        if (mounted) _mobileMessage(appText('本次远程核对已结束或任务状态已变化'));
+      }
+      if (mounted) await refresh();
+    } catch (error) {
+      if (mounted) _mobileMessage(appText('操作失败：{0}', [error]));
+    }
+  }
+
   bool _canSkipQuarkVerification(DownloadTask task) =>
       task.canSkipSourceVerification &&
       task.pendingAction == null &&
@@ -5468,6 +5592,13 @@ class _DownloadHomeState extends State<DownloadHome> {
             Icons.refresh,
             enabled: !batchBusy && available,
           ),
+        if (file == null && task.state == 'active' && task.remoteVerificationGeneration != null)
+          item(
+            'skipHttpVerification',
+            appText(skipRemoteLabel),
+            Icons.fast_forward_outlined,
+            enabled: !batchBusy,
+          ),
         if (file == null && _canSkipQuarkVerification(task))
           item(
             'skipQuarkVerification',
@@ -5551,6 +5682,9 @@ class _DownloadHomeState extends State<DownloadHome> {
         if (!batchBusy) await toggleTask(task);
       case 'refreshQuark':
         if (!batchBusy) await _recoverQuarkTask(task);
+      case 'skipHttpVerification':
+        await _skipRemoteVerification(task);
+        break;
       case 'skipQuarkVerification':
         await _skipQuarkVerification([task]);
       case 'folder':
@@ -5809,6 +5943,13 @@ class _DownloadHomeState extends State<DownloadHome> {
                   ],
                 ),
               ),
+              if (!batchMode && file == null && task.state == 'active' &&
+                  task.remoteVerificationGeneration != null)
+                IconButton(
+                  tooltip: appText(skipRemoteLabel),
+                  onPressed: () => _skipRemoteVerification(task),
+                  icon: const Icon(Icons.fast_forward_outlined),
+                ),
               if (!batchMode) ...[
                 const SizedBox(width: 2),
                 SizedBox(
@@ -5923,6 +6064,19 @@ class _DownloadHomeState extends State<DownloadHome> {
               style: Theme.of(context).textTheme.titleMedium,
             ),
           ),
+          if (inTasks && !batchMode)
+            IconButton(
+              tooltip: appText('导入续传文件'),
+              onPressed: historyLoaded && !_importingPartial
+                  ? _importPartial
+                  : null,
+              icon: _importingPartial
+                  ? const SizedBox.square(
+                      dimension: 20,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.file_download_outlined),
+            ),
           if (inTasks)
             IconButton(
               tooltip: batchMode ? appText('完成编辑') : appText('编辑下载任务'),
